@@ -48,6 +48,25 @@ def list_call_library(
     return cls.get_call_library_for_org(db, oid, limit=limit, offset=offset)
 
 
+@router.get("/sales-dashboard")
+def get_sales_dashboard(
+    days: int = Query(90, ge=0, le=3650, description="Lookback window in days; 0 = all time"),
+    salesperson: str | None = Query(None, max_length=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Objections, hang-up stages and closer weaknesses rolled up from completed sales-call audits."""
+    _require_call_library_tab(db, current_user)
+    from app.services.sales_dashboard_service import build_sales_dashboard
+
+    # Same lazy column guards the list endpoint runs; old DBs may lack these columns.
+    cls._ensure_call_title_override_column(db)
+    cls._ensure_call_deal_columns(db)
+    cls._ensure_fathom_meeting_title_column(db)
+    cls._ensure_call_analysis_kind_column(db)
+    return build_sales_dashboard(db, _org_id(current_user), days=days or None, salesperson=salesperson or None)
+
+
 @router.patch("/{report_id}")
 def patch_call_library_report(
     report_id: str,
