@@ -112,6 +112,16 @@ def test_is_sales_report_filters_glance_and_low_signal():
     assert not is_sales_report(None, "sales")
 
 
+def test_other_objections_relabelled_from_text():
+    from app.services.sales_dashboard_service import infer_objection_label
+
+    assert infer_objection_label("other", "", "Gabe: 'The price was unaffordable'") == "too_expensive"
+    assert infer_objection_label("other", "I need to ask my wife about the price") == "need_partner"
+    assert infer_objection_label("other", "Let me think about it") == "think_about_it"
+    assert infer_objection_label("other", "Spoke about the weather") == "other"
+    assert infer_objection_label("bad_timing", "the price is high") == "bad_timing"  # explicit label wins
+
+
 def test_empty():
     out = aggregate_sales_dashboard([])
     assert out["totals"]["sales_calls"] == 0 and out["totals"]["close_rate"] is None

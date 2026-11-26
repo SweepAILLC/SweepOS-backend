@@ -63,6 +63,31 @@ WEAKNESS_BUCKETS: List[Tuple[str, str, Tuple[str, ...]]] = [
     ("call_control", "Call control / structure", ("control", "structure", "agenda", "frame", "talk", "interrupt", "rushed")),
 ]
 
+# The audit LLM often tags clear objections as "other"; recover the label from their text.
+# Ordered: first match wins. Partner beats money ("ask my wife about the price" is a partner stall).
+_OBJECTION_INFER: List[Tuple[str, Tuple[str, ...]]] = [
+    ("need_partner", ("partner", "spouse", "wife", "husband", "parent", "family", "approval", "talk to my", "ask my")),
+    (
+        "too_expensive",
+        ("price", "afford", "expensive", "cost", "money", "fund", "budget", "financ", "savings", "cash", "payment", "invest", "loan", "$"),
+    ),
+    ("bad_timing", ("timing", "not the right time", "busy", "later", "next month", "move", "schedule")),
+    ("think_about_it", ("think about", "think it over", "sleep on", "not sure", "consider")),
+    ("wont_work", ("won't work", "wont work", "skeptic", "doubt", "tried before", "past experience", "not for me")),
+]
+
+
+def infer_objection_label(raw_label: Any, *texts: Any) -> str:
+    key = str(raw_label or "other").lower().strip()
+    if key in OBJECTION_LABELS and key != "other":
+        return key
+    hay = " ".join(_norm_text(t) for t in texts).lower()
+    for label, needles in _OBJECTION_INFER:
+        if any(n in hay for n in needles):
+            return label
+    return "other"
+
+
 _EXAMPLES_PER_GROUP = 4
 
 
@@ -151,9 +176,9 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
         for o in objections if isinstance(objections, list) else []:
             if not isinstance(o, dict):
                 continue
-            key = str(o.get("objection_label") or "other").lower()
-            if key not in OBJECTION_LABELS:
-                key = "other"
+            key = infer_objection_label(
+                o.get("objection_label"), o.get("surface_quote"), o.get("quote"), o.get("summary")
+            )
             g = obj_groups.setdefault(
                 key,
                 {
