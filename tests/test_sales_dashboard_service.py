@@ -45,6 +45,7 @@ def test_objections_ranked_and_handled_counts():
     out = aggregate_sales_dashboard(calls)
     objs = out["objections"]
     assert objs[0]["key"] == "too_expensive"
+    # Only call "b" closed, so only its too_expensive objection counts as handled well.
     assert objs[0]["count"] == 2 and objs[0]["handled_well"] == 1 and objs[0]["on_closed_calls"] == 1
     assert objs[0]["classification"]["fear"] == 1
     assert objs[0]["examples"][0]["quote"] == "It's a lot"
@@ -53,7 +54,20 @@ def test_objections_ranked_and_handled_counts():
     assert out["hang_ups"]["missed_steps"] == [{"step": "Isolate the objection", "count": 2}]
     assert out["hang_ups"]["calls_with_unhandled_objection"] == 2
     assert out["totals"]["objections_raised"] == 4
-    assert out["totals"]["objections_unhandled"] == 2
+    # need_partner on call "a" was flagged handled_well, but the deal did not close.
+    need = next(o for o in objs if o["key"] == "need_partner")
+    assert need["handled_well"] == 0
+    assert out["totals"]["objections_handled_well"] == 1
+    assert out["totals"]["objections_unhandled"] == 3
+
+
+def test_handled_well_requires_closed_deal():
+    flagged = [{"objection_label": "too_expensive", "handled_well": True, "surface_quote": "pricey"}]
+    out = aggregate_sales_dashboard([_call("a", objections=flagged), _call("b", closed=True, objections=flagged)])
+    assert out["totals"]["objections_handled_well"] == 1
+    assert out["totals"]["objections_unhandled"] == 1
+    ex = {e["call_id"]: e["handled_well"] for e in out["objections"][0]["examples"]}
+    assert ex == {"a": False, "b": True}
 
 
 def test_hang_up_stage_uses_weakest_score_on_unclosed_calls_only():

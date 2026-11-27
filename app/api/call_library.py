@@ -50,13 +50,16 @@ def list_call_library(
 
 @router.get("/sales-dashboard")
 def get_sales_dashboard(
-    days: int = Query(90, ge=0, le=3650, description="Lookback window in days; 0 = all time"),
+    days: int = Query(90, ge=0, le=3650, description="Lookback window in days; 0 = all time. Ignored when `end` is set."),
+    start: str | None = Query(None, description="Inclusive org-local YYYY-MM-DD (shared date-range filter)."),
+    end: str | None = Query(None, description="Inclusive org-local YYYY-MM-DD; with or without `start`, overrides `days`."),
     salesperson: str | None = Query(None, max_length=200),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Objections, hang-up stages and closer weaknesses rolled up from completed sales-call audits."""
     _require_call_library_tab(db, current_user)
+    from app.services.date_window import explicit_window
     from app.services.sales_dashboard_service import build_sales_dashboard
 
     # Same lazy column guards the list endpoint runs; old DBs may lack these columns.
@@ -64,7 +67,11 @@ def get_sales_dashboard(
     cls._ensure_call_deal_columns(db)
     cls._ensure_fathom_meeting_title_column(db)
     cls._ensure_call_analysis_kind_column(db)
-    return build_sales_dashboard(db, _org_id(current_user), days=days or None, salesperson=salesperson or None)
+    org_id = _org_id(current_user)
+    window = explicit_window(db, org_id, start, end)
+    return build_sales_dashboard(
+        db, org_id, days=days or None, salesperson=salesperson or None, window=window
+    )
 
 
 @router.patch("/{report_id}")

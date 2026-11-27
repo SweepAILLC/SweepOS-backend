@@ -193,7 +193,10 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
             )
             g["count"] += 1
             objections_raised += 1
-            if o.get("handled_well"):
+            # An objection only counts as handled well if the deal closed on that call; the
+            # audit's own handled_well flag alone is not enough.
+            handled = bool(o.get("handled_well")) and bool(c.get("deal_closed"))
+            if handled:
                 g["handled_well"] += 1
                 objections_handled += 1
             else:
@@ -206,7 +209,7 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
             summary = _norm_text(o.get("summary"))
             if (quote or summary) and len(g["examples"]) < _EXAMPLES_PER_GROUP:
                 g["examples"].append(
-                    {**ref, "quote": quote or None, "summary": summary, "handled_well": bool(o.get("handled_well"))}
+                    {**ref, "quote": quote or None, "summary": summary, "handled_well": handled}
                 )
             for step in o.get("steps_missed") or []:
                 s = _norm_text(step).rstrip(".")
@@ -296,15 +299,25 @@ def build_sales_dashboard(
     org_id: uuid.UUID,
     days: Optional[int] = 90,
     salesperson: Optional[str] = None,
+    window: Optional[Tuple[datetime, datetime]] = None,
 ) -> Dict[str, Any]:
-    """Load the org's completed sales-call audits in the window and aggregate them."""
+    """Load the org's completed sales-call audits in the window and aggregate them.
+
+    `window` is a naive-UTC half-open [lo, hi) from the shared date-range filter
+    (app.services.date_window.explicit_window); when given it overrides `days`.
+    """
     rows = (
         db.query(CallLibraryReport)
         .options(joinedload(CallLibraryReport.fathom_call_record))
         .filter(CallLibraryReport.org_id == org_id, CallLibraryReport.report_json.isnot(None))
         .all()
     )
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    if window is not None:
+        lo = window[0].replace(tzinfo=timezone.utc)
+        hi = window[1].replace(tzinfo=timezone.utc)
+    else:
+        lo = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+        hi = None
 
     calls: List[Dict[str, Any]] = []
     salespeople: Counter = Counter()
@@ -317,7 +330,7 @@ def build_sales_dashboard(
         when = (rec.meeting_at if rec and rec.meeting_at else None) or row.created_at
         if when is not None and when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        if cutoff and when and when < cutoff:
+        if when and ((lo and when < lo) or (hi and when >= hi)):
             continue
         person = salesperson_of(report)
         if person:
@@ -343,7 +356,7 @@ def build_sales_dashboard(
         )
 
     out = aggregate_sales_dashboard(calls)
-    out["window_days"] = days
+    out["window_days"] = None if window is not None else days
     out["salesperson"] = salesperson or None
     out["salespeople"] = [name for name, _ in salespeople.most_common()]
     return out
