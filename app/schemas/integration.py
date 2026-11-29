@@ -86,6 +86,11 @@ class CalComBooking(BaseModel):
 class CalComEventType(BaseModel):
     id: int
     title: str
+    # Team event types (collective / round robin / managed); None for personal ones.
+    teamId: Optional[int] = None
+    teamName: Optional[str] = None
+    schedulingType: Optional[str] = None
+    hosts: Optional[List[dict]] = None
     slug: Optional[str] = None  # Make slug optional in case API doesn't return it
     description: Optional[str] = None
     length: Optional[int] = None  # Duration in minutes (mapped from 'lengthInMinutes') - make optional

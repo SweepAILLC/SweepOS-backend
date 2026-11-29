@@ -23,7 +23,13 @@ from app.models.oauth_token import OAuthProvider, OAuthToken
 
 LOG = logging.getLogger("app.calendar_webhook_onboard")
 
-CALCOM_TRIGGERS = ["BOOKING_CREATED", "BOOKING_CANCELLED", "BOOKING_RESCHEDULED"]
+CALCOM_TRIGGERS = [
+    "BOOKING_CREATED",
+    "BOOKING_CANCELLED",
+    "BOOKING_RESCHEDULED",
+    # Round-robin host changes: keeps the check-in's host (and closer attribution) current.
+    "BOOKING_REASSIGNED",
+]
 CALENDLY_EVENTS = ["invitee.created", "invitee.canceled"]
 
 
@@ -101,7 +107,12 @@ def ensure_calendar_webhook_for_org(
     *,
     db: Optional[Session] = None,
     force: bool = False,
+    calcom_scope: str = "auto",
 ) -> dict[str, Any]:
+    """Register the org's calendar webhook. For Cal.com this also covers team bookings.
+
+    ``calcom_scope`` is ``auto`` (detect Teams vs Organization), ``teams`` or ``organization``.
+    """
     provider = (provider or "").strip().lower()
     if provider not in ("calcom", "calendly"):
         return {"success": False, "webhook_active": False, "error": "provider must be calcom or calendly"}
@@ -134,7 +145,7 @@ def ensure_calendar_webhook_for_org(
 
         if not force and token.webhook_endpoint_id and token.webhook_secret:
             if _is_public_destination(destination) or _allow_calendar_webhook_register():
-                return {
+                skipped = {
                     "success": True,
                     "webhook_active": True,
                     "skipped": True,
@@ -142,6 +153,15 @@ def ensure_calendar_webhook_for_org(
                     "destination_url": destination,
                     "message": "Calendar webhook already registered.",
                 }
+                if provider == "calcom":
+                    # Team event types may have been added since; the sync is idempotent.
+                    skipped["team_webhooks"] = _sync_calcom_team_webhooks(
+                        decrypt_token(token.access_token),
+                        destination,
+                        decrypt_token(token.webhook_secret),
+                        calcom_scope,
+                    )
+                return skipped
 
         access = decrypt_token(token.access_token)
         if provider == "calcom":
@@ -161,13 +181,18 @@ def ensure_calendar_webhook_for_org(
             token.webhook_endpoint_id,
             org_id,
         )
-        return {
+        response = {
             "success": True,
             "webhook_active": True,
             "webhook_id": token.webhook_endpoint_id,
             "destination_url": destination,
             "message": f"{provider} webhook active — new bookings ingest instantly.",
         }
+        if provider == "calcom":
+            response["team_webhooks"] = _sync_calcom_team_webhooks(
+                access, destination, result["secret"], calcom_scope
+            )
+        return response
     except Exception as exc:
         LOG.exception("calendar_webhook_onboard failed provider=%s org=%s", provider, org_id)
         try:
@@ -178,6 +203,21 @@ def ensure_calendar_webhook_for_org(
     finally:
         if owns_db:
             db.close()
+
+
+def _sync_calcom_team_webhooks(
+    access_token: str, destination: str, secret: str, scope: str
+) -> dict[str, Any]:
+    """Best effort: a Cal.com team lookup failure must never fail the personal webhook."""
+    from app.services.calcom_teams import register_team_webhooks
+
+    try:
+        return register_team_webhooks(
+            access_token, destination, CALCOM_TRIGGERS, secret, requested_scope=scope
+        )
+    except Exception as exc:
+        LOG.warning("calendar_webhook_onboard: calcom team webhook sync failed: %s", exc)
+        return {"mode": None, "created": 0, "updated": 0, "failed": 1, "teams": 0}
 
 
 def _register_calcom(access_token: str, destination: str, existing_id: Optional[str]) -> dict[str, Any]:
