@@ -39,6 +39,13 @@ class FathomCallRecord(Base):
     attendees_json = Column(JSON, nullable=True)
     related_client_ids = Column(JSON, nullable=True)
 
+    # Which connected Fathom account fed this call, and the closer who owns it.
+    # Null for calls from the org-level key (legacy single-account path).
+    connection_id = Column(
+        UUID(as_uuid=True), ForeignKey("fathom_account_connections.id", ondelete="SET NULL"), nullable=True
+    )
+    closer_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 

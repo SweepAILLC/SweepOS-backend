@@ -25,6 +25,7 @@ from app.models.user_organization import UserOrganization
 from app.models.audit_log import AuditLog, AuditEventType
 from app.models.calendar_booking_sales import CalendarBookingSales, EventTypeSalesCall
 from app.models.fathom_call_record import FathomCallRecord
+from app.models.fathom_account_connection import FathomAccountConnection
 from app.models.client_health_score_cache import ClientHealthScoreCache
 from app.models.health_outcome_snapshot import HealthOutcomeSnapshot
 from app.models.client_ai_recommendation_state import ClientAIRecommendationState
@@ -77,7 +78,7 @@ __all__ = [
     "OrganizationTabPermission", "UserTabPermission", "UserOrganization",
     "AuditLog", "AuditEventType",
     "CalendarBookingSales", "EventTypeSalesCall",
-    "FathomCallRecord", "ClientHealthScoreCache", "HealthOutcomeSnapshot",
+    "FathomCallRecord", "FathomAccountConnection", "ClientHealthScoreCache", "HealthOutcomeSnapshot",
     "ClientAIRecommendationState",
     "ClientCallInsight", "ClientInsightSummary",
     "OrgSalesContentTheme",

@@ -269,9 +269,14 @@ def ingest_meeting_payload(
     db: Session,
     org_id: uuid.UUID,
     meeting: Dict[str, Any],
+    connection: Optional[Any] = None,
 ) -> Tuple[str, Optional[uuid.UUID], Optional[uuid.UUID]]:
     """
     Process a Fathom Meeting JSON object (webhook or list API).
+
+    With ``connection`` (a closer's FathomAccountConnection) the call is only
+    stored when it matches one of the org's team sales-call bookings, and it is
+    attributed to that closer. Returns ``skipped_not_team_call`` otherwise.
 
     All meetings are stored for marketing insights. Client-linked calls also get
     health-score invalidation; unlinked calls relink when a matching client appears.
@@ -284,10 +289,23 @@ def ingest_meeting_payload(
     except (TypeError, ValueError):
         return "bad_recording_id", None, None
 
+    booking = None
+    closer_user_id = None
+    if connection is not None:
+        from app.services.fathom_connections import connection_closer, match_team_sales_booking
+
+        closer = connection_closer(db, connection)
+        booking = match_team_sales_booking(db, org_id, meeting, closer_email=getattr(closer, "email", None))
+        if booking is None:
+            return "skipped_not_team_call", None, None
+        closer_user_id = connection.user_id
+
     primary_cid, attendees_payload, related_strs, recording_url = resolve_clients_for_meeting(db, org_id, meeting)
     client_id = primary_cid
     if client_id is None:
         client_id = find_client_for_invitees(db, org_id, meeting)
+    if client_id is None and booking is not None:
+        client_id = booking.client_id
 
     # --- Parse common fields (needed for all calls, matched or not) ---
     summary_md = ""
@@ -312,7 +330,12 @@ def ingest_meeting_payload(
             except Exception:
                 pass
 
-    fathom_key = resolve_fathom_api_key(db, org_id)
+    if connection is not None:
+        from app.services.fathom_connections import connection_api_key
+
+        fathom_key = connection_api_key(connection) or resolve_fathom_api_key(db, org_id)
+    else:
+        fathom_key = resolve_fathom_api_key(db, org_id)
     if (not summary_md or not transcript_text) and fathom_key:
         try:
             if not summary_md:
@@ -336,6 +359,10 @@ def ingest_meeting_payload(
     rec = upsert_call_record(
         db, org_id, client_id, rid, summary_md, transcript_text, meeting_at, **common_upsert_kwargs
     )
+    if connection is not None:
+        rec.connection_id = connection.id
+        rec.closer_user_id = closer_user_id
+        connection.last_call_at = datetime.now(timezone.utc)
     apply_sentiment_to_record(db, rec)
     if client_id is not None:
         invalidate_health_score_cache(db, client_id, org_id, do_commit=False)
@@ -464,7 +491,14 @@ def run_fathom_webhook_enrichment_and_followups(
         if not rec:
             return
 
-        api_key = resolve_fathom_api_key(db, org_id)
+        api_key = None
+        if getattr(rec, "connection_id", None):
+            from app.models.fathom_account_connection import FathomAccountConnection
+            from app.services.fathom_connections import connection_api_key
+
+            conn = db.query(FathomAccountConnection).filter(FathomAccountConnection.id == rec.connection_id).first()
+            api_key = connection_api_key(conn) if conn else None
+        api_key = api_key or resolve_fathom_api_key(db, org_id)
         content_refreshed = _refresh_fathom_row_from_api(db, rec, api_key)
         # Re-run sentiment only when content changed or sentiment is incomplete.
         apply_sentiment_to_record(db, rec, force=content_refreshed)
