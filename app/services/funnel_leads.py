@@ -302,6 +302,42 @@ def _already_captured_for_funnel(client: Client, funnel: Funnel, captured_at: da
     return abs(_to_naive_utc(captured_at) - _to_naive_utc(prev_captured)) <= _DUPLICATE_SUBMISSION_WINDOW
 
 
+_STAGE_RANK = {"partial": 1, "complete": 2}
+
+
+def _lead_stage(client: Client, lead: FunnelLeadIn) -> str:
+    """"complete" once the lead is reachable by email AND phone, or has quiz answers.
+
+    Everything earlier (handle only, email only, ...) is "partial". Each stage
+    notifies at most once per capture so a multi-step form pings when it starts
+    and again when it finishes.
+    """
+    has_email = bool((client.email or "").strip())
+    has_phone = bool((client.phone or "").strip())
+    prospect = client.meta.get("prospect") if isinstance(client.meta, dict) else None
+    quiz = (prospect or {}).get("quiz_answers") if isinstance(prospect, dict) else None
+    if (has_email and has_phone) or quiz or lead.quiz_answers:
+        return "complete"
+    return "partial"
+
+
+def _notified_rank(client: Client, funnel: Funnel) -> int:
+    prospect = client.meta.get("prospect") if isinstance(client.meta, dict) else None
+    if not isinstance(prospect, dict) or prospect.get("funnel_id") != str(funnel.id):
+        return 0
+    # Captures from before stage tracking were notified once: treat as partial.
+    return _STAGE_RANK.get(prospect.get("notified_stage") or "partial", 1)
+
+
+def _record_notified_stage(db: Session, client: Client, stage: str) -> None:
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    prospect = dict(meta.get("prospect") or {})
+    prospect["notified_stage"] = stage
+    client.meta = {**meta, "prospect": prospect}
+    flag_modified(client, "meta")
+    db.commit()
+
+
 def _can_reattribute(client: Client) -> bool:
     return (
         client.source_funnel_id is None
@@ -310,7 +346,16 @@ def _can_reattribute(client: Client) -> bool:
     )
 
 
-def _notify(db: Session, *, client: Client, funnel: Funnel, lead: FunnelLeadIn, is_new_client: bool) -> None:
+def _notify(
+    db: Session,
+    *,
+    client: Client,
+    funnel: Funnel,
+    lead: FunnelLeadIn,
+    is_new_client: bool,
+    stage: str = "partial",
+    discord_only: bool = False,
+) -> None:
     try:
         from app.services.funnel_lead_notifications import enqueue_funnel_lead_notification
 
@@ -321,6 +366,8 @@ def _notify(db: Session, *, client: Client, funnel: Funnel, lead: FunnelLeadIn, 
             funnel=funnel,
             lead=lead,
             is_new_client=is_new_client,
+            stage=stage,
+            discord_only=discord_only,
         )
     except Exception as e:
         LOG.warning("funnel lead notification enqueue skipped: %s", e)
@@ -452,8 +499,20 @@ def upsert_funnel_lead(
                 client_id=client.id,
             )
         invalidate_health_score_cache(db, client.id, org_id)
-        if notify and (not duplicate or gains_contact):
-            _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=gains_contact)
+        if notify:
+            stage = _lead_stage(client, lead)
+            # A fresh capture notifies at its stage. Within one capture, only a
+            # step up (partial -> complete) notifies again, Discord only.
+            prior_rank = 0 if not duplicate else _notified_rank(client, funnel)
+            if not duplicate or gains_contact:
+                _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=gains_contact, stage=stage)
+                _record_notified_stage(db, client, stage)
+            elif _STAGE_RANK[stage] > prior_rank:
+                _notify(
+                    db, client=client, funnel=funnel, lead=lead, is_new_client=False,
+                    stage=stage, discord_only=True,
+                )
+                _record_notified_stage(db, client, stage)
         return FunnelLeadResult(client=client, created=False, tagged_now=tagged_now, duplicate=duplicate)
 
     # Create new client (require at least one identifier for a useful record)
@@ -486,5 +545,7 @@ def upsert_funnel_lead(
     db.refresh(client)
     invalidate_health_score_cache(db, client.id, org_id)
     if notify:
-        _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=True)
+        stage = _lead_stage(client, lead)
+        _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=True, stage=stage)
+        _record_notified_stage(db, client, stage)
     return FunnelLeadResult(client=client, created=True, tagged_now=True)
