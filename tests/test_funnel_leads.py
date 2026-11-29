@@ -126,12 +126,18 @@ class TestPartialSubmitDedupe:
         first_captured_at = r1.client.meta["prospect"]["captured_at"]
 
         client = r1.client
-        for step in ("step2", "step3"):
+        for i, step in enumerate(("step2", "step3")):
             with _env(by_email=client) as notify_n:
                 fl.upsert_funnel_lead(
                     MagicMock(), f, _lead(f, email="p2@example.com", quiz_answers={step: "ok"})
                 )
-            notify_n.assert_not_called()
+            if i == 0:
+                # Quiz answers arrive: partial -> complete, one Discord-only ping.
+                notify_n.assert_called_once()
+                assert notify_n.call_args.kwargs["stage"] == "complete"
+                assert notify_n.call_args.kwargs["discord_only"] is True
+            else:
+                notify_n.assert_not_called()
 
         assert client.meta["prospect"]["captured_at"] == first_captured_at
         assert client.meta["prospect"]["quiz_answers"] == {"step3": "ok"}
@@ -160,7 +166,10 @@ class TestPartialSubmitDedupe:
                 opted_in_at=OPTED + timedelta(days=3),
             )
         assert r2.client is client and r2.duplicate and not r2.created
-        notify.assert_not_called()
+        # Email-only partial -> email+phone complete: separate Discord ping.
+        notify.assert_called_once()
+        assert notify.call_args.kwargs["stage"] == "complete"
+        assert notify.call_args.kwargs["discord_only"] is True
         assert client.email == "partial@example.com"
         assert client.phone == "+15551212"
         assert client.meta["prospect"]["opt_in_data"] == {"goal": "leads", "budget": "2k"}

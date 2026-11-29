@@ -207,6 +207,8 @@ def enqueue_funnel_lead_notification(
     funnel: Funnel,
     lead: Any,
     is_new_client: bool,
+    stage: str = "partial",
+    discord_only: bool = False,
 ) -> Optional[uuid.UUID]:
     """Insert a notification queue row. Returns id or None if skipped."""
     if not table_exists(db, "funnel_lead_notifications"):
@@ -225,7 +227,7 @@ def enqueue_funnel_lead_notification(
     cfg = get_funnel_lead_settings(org)
     if not cfg.get("enabled", True):
         return None
-    if not is_new_client and not cfg.get("include_returning_leads", True):
+    if not is_new_client and not cfg.get("include_returning_leads", True) and not discord_only:
         return None
 
     email = (getattr(lead, "email", None) or client.email or "").strip() or None
@@ -279,7 +281,11 @@ def enqueue_funnel_lead_notification(
             discord_notify.send_discord_event_background(
                 org_id,
                 "new_lead",
-                title=f"New lead: {row.lead_name or 'Unnamed lead'}",
+                title=(
+                    f"Lead completed form: {row.lead_name or 'Unnamed lead'}"
+                    if stage == "complete"
+                    else f"New lead (partial): {row.lead_name or 'Unnamed lead'}"
+                ),
                 description="Returning lead" if not row.is_new_client else "New client",
                 fields=fields,
             )
@@ -287,6 +293,9 @@ def enqueue_funnel_lead_notification(
             LOG.warning("discord_notify new_lead skipped", exc_info=True)
 
     row = _build_row()
+    if discord_only:
+        _notify_discord_new_lead(row)
+        return None
     try:
         db.add(row)
         db.commit()
