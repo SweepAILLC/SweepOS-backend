@@ -441,14 +441,20 @@ def get_calcom_status(
 @router.post("/calcom/webhook/setup")
 def setup_calcom_webhook(
     force: bool = Query(True),
+    scope: str = Query("auto", pattern="^(auto|teams|organization)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_or_owner),
 ):
-    """Register or repair the live Cal.com booking webhook for this org."""
+    """Register or repair the live Cal.com booking webhook for this org.
+
+    Also registers team-event webhooks. ``scope`` picks the Cal.com plan shape:
+    ``auto`` detects it, ``teams`` registers one webhook per team event type,
+    ``organization`` registers a single org-level webhook.
+    """
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
     from app.services.calendar_webhook_onboard import ensure_calendar_webhook_for_org
 
-    result = ensure_calendar_webhook_for_org(org_id, "calcom", db=db, force=force)
+    result = ensure_calendar_webhook_for_org(org_id, "calcom", db=db, force=force, calcom_scope=scope)
     if not result.get("success"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -968,7 +974,24 @@ def get_calcom_event_types(
             if not isinstance(event_types_data, list):
                 print(f"[CALCOM EVENT TYPES] Warning: event_types_data is not a list, it's {type(event_types_data)}")
                 event_types_data = []
-            
+
+            # Personal list excludes team (collective / round-robin / managed) event types.
+            # Merge them in so team calls can be marked as sales calls. Best effort.
+            try:
+                from app.services.calcom_teams import detect_scope, fetch_team_event_types, list_teams
+
+                bearer = str(headers.get("Authorization", "")).removeprefix("Bearer ").strip()
+                with httpx.Client(timeout=20.0) as team_http:
+                    scope = detect_scope(list_teams(team_http, bearer))
+                    team_types = fetch_team_event_types(team_http, bearer, scope)
+                known_ids = {et.get("id") for et in event_types_data if isinstance(et, dict)}
+                event_types_data = list(event_types_data) + [
+                    et for et in team_types if et.get("id") not in known_ids
+                ]
+                print(f"[CALCOM EVENT TYPES] Added {len(team_types)} team event types (mode={scope['mode']})")
+            except Exception as e:
+                print(f"[CALCOM EVENT TYPES] Warning: team event types unavailable: {e}")
+
             # Parse event types, handling any validation errors gracefully
             event_types = []
             for idx, et in enumerate(event_types_data):

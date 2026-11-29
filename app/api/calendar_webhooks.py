@@ -184,8 +184,13 @@ def _upsert_check_in(
     cancelled: bool,
     raw_payload: Dict[str, Any],
     host_email: Optional[str] = None,
+    refresh_host: bool = False,
 ) -> Tuple[ClientCheckIn, bool]:
-    """Insert or refresh a ClientCheckIn row. Returns (row, is_new)."""
+    """Insert or refresh a ClientCheckIn row. Returns (row, is_new).
+
+    ``refresh_host`` lets a round-robin reassignment replace the stored host; otherwise the
+    first host seen wins.
+    """
     host_user_id = _resolve_host_user_id(db, org_id, host_email)
     is_sales_call, sale_closed = get_sales_call_flags(
         db, org_id, provider, event_id, event_type_id
@@ -225,9 +230,9 @@ def _upsert_check_in(
             from app.services.sale_close_stamp import stamp_sale_closed
 
             stamp_sale_closed(existing, sale_closed)
-        if host_email and not existing.host_email:
+        if host_email and (refresh_host or not existing.host_email):
             existing.host_email = host_email
-        if host_user_id and not existing.host_user_id:
+        if host_user_id and (refresh_host or not existing.host_user_id):
             existing.host_user_id = host_user_id
         existing.updated_at = datetime.now(timezone.utc)
         existing.raw_event_data = json.dumps(raw_payload)
@@ -605,7 +610,7 @@ def _ingest_and_process_calcom(db: Session, org_uuid: uuid.UUID, body: Dict[str,
 
 def process_calcom_webhook_payload(db: Session, org_uuid: uuid.UUID, body: Dict[str, Any]) -> Dict[str, Any]:
     trigger = str(body.get("triggerEvent") or body.get("type") or "").upper()
-    if trigger not in ("BOOKING_CREATED", "BOOKING_CANCELLED", "BOOKING_RESCHEDULED"):
+    if trigger not in ("BOOKING_CREATED", "BOOKING_CANCELLED", "BOOKING_RESCHEDULED", "BOOKING_REASSIGNED"):
         return {"ok": True, "skipped": True, "reason": f"unsupported_event:{trigger or 'unknown'}"}
 
     payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
@@ -679,6 +684,7 @@ def process_calcom_webhook_payload(db: Session, org_uuid: uuid.UUID, body: Dict[
         cancelled=cancelled,
         raw_payload=body,
         host_email=host_email,
+        refresh_host=trigger == "BOOKING_REASSIGNED",
     )
     db.commit()
     invalidate_terminal_monthly_trends_cache(org_uuid)
