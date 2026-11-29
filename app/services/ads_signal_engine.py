@@ -26,7 +26,7 @@ from app.models.meta_ad_insight_daily import MetaAdInsightDaily
 from app.models.meta_ad_set import MetaAdSet
 from app.models.meta_campaign import MetaCampaign
 from app.services import meta_ads_client as mac
-from app.services.ad_attribution import attach_attribution
+from app.services.ad_attribution import attach_attribution, attribute_ads
 from app.services.ads_targets import effective_targets
 
 logger = logging.getLogger(__name__)
@@ -63,7 +63,35 @@ THRESHOLDS: Dict[str, float] = {
     "scale_test_pass_cpr_rise": 0.20,
     # Under one optimization event a day the pixel has too little to learn from.
     "min_daily_events": 1.0,
+    # Level checks (CPM, link CTR, cost per result / lead vs target) read the last
+    # abs_window_days COMPLETE days. Today is partial and its conversions are still
+    # arriving, and a full week evens out the weekday/weekend auction cycle, where
+    # CPM alone swings 20-40% day to day.
+    "abs_window_days": 7,
+    "abs_min_days": 3,
+    # CPM is judged against the rest of the account over the same days, so market-wide
+    # moves (Q4, holidays, auction-wide surges) cancel out. No fixed dollar CPM: it
+    # depends on geo and audience too much to mean anything across accounts.
+    "cpm_min_impressions": 5000,
+    "cpm_peer_multiple": 1.5,
+    "cpm_peer_critical": 2.0,
+    # Link CTR (inline link clicks / impressions, percent). ~3,000 impressions keeps the
+    # sampling error near +/-0.3 points at a 1% CTR.
+    "ctr_min_impressions": 3000,
+    "link_ctr_floor": 0.6,
+    "link_ctr_critical": 0.4,
+    "ctr_peer_ratio": 0.5,
+    # Cost vs target: over by 25% (warn) or 2x (critical), only once spend reaches 3x the
+    # target, so the window would have held ~3 results at target. Fewer than that and one
+    # extra or missing result swings the cost per result more than the threshold.
+    "target_over": 1.25,
+    "target_critical": 2.0,
+    "target_min_spend_multiple": 3.0,
 }
+
+# Ad set goals whose Meta "result" is a lead (OFFSITE_CONVERSIONS is left out: its result
+# can be a lead, a purchase or a booking depending on the pixel event).
+LEAD_GOALS = {"LEAD_GENERATION", "QUALITY_LEAD"}
 
 TRIGGER_TYPES = {"creative_fatigue", "fatigue_crossover", "messaging_ceiling"}
 JUDGED_TYPES = {"ceiling_confirmed", "fatigue_confirmed"}
@@ -80,6 +108,10 @@ REEVALUATED = {
     "scale_test_passed",
     "roas_below_floor",
     "roas_below_breakeven",
+    "cpm_high",
+    "ctr_low",
+    "cpr_above_target",
+    "cpl_above_target",
 }
 _INACTIVE = {"PAUSED", "ARCHIVED", "DELETED", "CAMPAIGN_PAUSED", "ADSET_PAUSED"}
 _SEV_RANK = {"critical": 0, "warn": 1, "info": 2}
@@ -100,6 +132,7 @@ class DayPoint:
     ctr: Optional[float] = None
     reach: int = 0
     frequency: Optional[float] = None
+    link_ctr: Optional[float] = None
 
 
 def _utcnow() -> datetime:
@@ -738,6 +771,265 @@ def detect_creative_bench(
     )
 
 
+# ---------------------------------------------------------------------------
+# Level checks: is the number itself bad, not just moving? All read the last
+# abs_window_days complete days (see THRESHOLDS for why).
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WindowTotals:
+    days: int = 0
+    spend_cents: int = 0
+    results: int = 0
+    impressions: int = 0
+    # sum(link_ctr * impressions) over days that report link CTR, and those impressions.
+    link_ctr_weighted: float = 0.0
+    link_ctr_impressions: int = 0
+
+    def add(self, other: "WindowTotals") -> None:
+        self.days = max(self.days, other.days)
+        self.spend_cents += other.spend_cents
+        self.results += other.results
+        self.impressions += other.impressions
+        self.link_ctr_weighted += other.link_ctr_weighted
+        self.link_ctr_impressions += other.link_ctr_impressions
+
+    def minus(self, other: "WindowTotals") -> "WindowTotals":
+        return WindowTotals(
+            days=self.days,
+            spend_cents=max(0, self.spend_cents - other.spend_cents),
+            results=max(0, self.results - other.results),
+            impressions=max(0, self.impressions - other.impressions),
+            link_ctr_weighted=max(0.0, self.link_ctr_weighted - other.link_ctr_weighted),
+            link_ctr_impressions=max(0, self.link_ctr_impressions - other.link_ctr_impressions),
+        )
+
+    @property
+    def cpm_cents(self) -> Optional[float]:
+        if self.spend_cents > 0 and self.impressions > 0:
+            return self.spend_cents / self.impressions * 1000
+        return None
+
+    @property
+    def link_ctr(self) -> Optional[float]:
+        if self.link_ctr_impressions > 0:
+            return self.link_ctr_weighted / self.link_ctr_impressions
+        return None
+
+    @property
+    def cpr_cents(self) -> Optional[float]:
+        if self.spend_cents > 0 and self.results > 0:
+            return self.spend_cents / self.results
+        return None
+
+
+def complete_window(points: Sequence[DayPoint], today: date) -> List[DayPoint]:
+    """Points in the last abs_window_days complete days (today excluded)."""
+    start = today - timedelta(days=int(THRESHOLDS["abs_window_days"]))
+    return [p for p in points if start <= p.day < today]
+
+
+def window_totals(points: Sequence[DayPoint]) -> WindowTotals:
+    t = WindowTotals()
+    for p in points:
+        imps = int(p.impressions or 0)
+        if imps > 0 or (p.spend_cents or 0) > 0:
+            t.days += 1
+        t.spend_cents += int(p.spend_cents or 0)
+        t.results += int(p.results or 0)
+        t.impressions += imps
+        if p.link_ctr is not None and imps > 0:
+            t.link_ctr_weighted += float(p.link_ctr) * imps
+            t.link_ctr_impressions += imps
+    return t
+
+
+def _money(cents: float) -> str:
+    return f"${cents / 100:,.2f}" if cents < 10_000 else f"${cents / 100:,.0f}"
+
+
+def detect_cpm_high(own: WindowTotals, peers: WindowTotals, *, active: bool) -> Optional[Dict[str, Any]]:
+    """Ad set level. 7-day CPM vs the rest of the account on the same days."""
+    if not active or own.days < THRESHOLDS["abs_min_days"]:
+        return None
+    min_imps = THRESHOLDS["cpm_min_impressions"]
+    if own.impressions < min_imps or peers.impressions < min_imps:
+        return None
+    mine, theirs = own.cpm_cents, peers.cpm_cents
+    if not mine or not theirs:
+        return None
+    ratio = mine / theirs
+    if ratio < THRESHOLDS["cpm_peer_multiple"]:
+        return None
+    severity = "critical" if ratio >= THRESHOLDS["cpm_peer_critical"] else "warn"
+    evidence = f"CPM {_money(mine)} vs {_money(theirs)} for the rest of the account, last 7 days ({ratio:.1f}x)"
+    return _signal(
+        "cpm_high",
+        severity,
+        "auction",
+        (
+            f"{evidence}. Same days, same market, so this is not seasonality: this ad set pays more per "
+            "impression than its siblings. Usually the audience is too narrow or overlaps another ad set, "
+            "or its ads have below-average quality rankings. Broaden or merge the audience and check the "
+            "ads' quality ranking before changing budget. Judge it on the week, not a single day."
+        ),
+        {
+            "evidence": evidence,
+            "cpm_cents": round(mine),
+            "peer_cpm_cents": round(theirs),
+            "ratio": round(ratio, 2),
+            "impressions_7": own.impressions,
+            "window_days": int(THRESHOLDS["abs_window_days"]),
+        },
+    )
+
+
+def detect_ctr_low(own: WindowTotals, peers: WindowTotals, *, active: bool) -> Optional[Dict[str, Any]]:
+    """Ad level. 7-day link CTR vs a fixed floor and vs the rest of the account."""
+    if not active or own.days < THRESHOLDS["abs_min_days"]:
+        return None
+    min_imps = THRESHOLDS["ctr_min_impressions"]
+    ctr = own.link_ctr
+    if ctr is None or own.link_ctr_impressions < min_imps:
+        return None
+    peer_ctr = peers.link_ctr if peers.link_ctr_impressions >= min_imps else None
+    below_floor = ctr < THRESHOLDS["link_ctr_floor"]
+    below_peers = peer_ctr is not None and peer_ctr > 0 and ctr < peer_ctr * THRESHOLDS["ctr_peer_ratio"]
+    if not below_floor and not below_peers:
+        return None
+    severity = "critical" if ctr < THRESHOLDS["link_ctr_critical"] else "warn"
+    reasons: List[str] = []
+    if below_floor:
+        reasons.append(f"under the {THRESHOLDS['link_ctr_floor']:.1f}% floor")
+    if below_peers:
+        reasons.append(f"under half the account's {peer_ctr:.2f}%")
+    evidence = (
+        f"link CTR {ctr:.2f}% on {own.link_ctr_impressions:,} impressions, last 7 days — " + " and ".join(reasons)
+    )
+    return _signal(
+        "ctr_low",
+        severity,
+        "creative",
+        (
+            f"Link CTR {ctr:.2f}% over the last 7 days ({' and '.join(reasons)}). The hook is not earning "
+            "the click. Keep the angle, test a new first 3 seconds, thumbnail or headline, and let the new "
+            "version run a full week before comparing."
+        ),
+        {
+            "evidence": evidence,
+            "link_ctr": round(ctr, 2),
+            "peer_link_ctr": round(peer_ctr, 2) if peer_ctr is not None else None,
+            "floor": THRESHOLDS["link_ctr_floor"],
+            "impressions_7": own.link_ctr_impressions,
+            "window_days": int(THRESHOLDS["abs_window_days"]),
+        },
+    )
+
+
+def _over_target(
+    alert_type: str,
+    label: str,
+    *,
+    spend_cents: int,
+    count: int,
+    target_cents: Optional[int],
+    learning_stage: Optional[str],
+    active: bool,
+    source_note: str,
+) -> Optional[Dict[str, Any]]:
+    if not active or not target_cents or target_cents <= 0 or count <= 0:
+        return None  # zero results is the kill rule's job
+    if (learning_stage or "").upper() == "LEARNING":
+        return None  # costs swing too much in learning to judge against a target
+    if spend_cents < THRESHOLDS["target_min_spend_multiple"] * target_cents:
+        return None
+    cost = spend_cents / count
+    ratio = cost / target_cents
+    if ratio < THRESHOLDS["target_over"]:
+        return None
+    critical = ratio >= THRESHOLDS["target_critical"]
+    evidence = (
+        f"{label} {_money(cost)} vs {_money(target_cents)} target ({ratio:.1f}x), "
+        f"{count} on {_money(spend_cents)} over the last 7 days"
+    )
+    if critical:
+        action = (
+            f"{evidence}. At twice the target this loses money on every result. Cut the budget hard or turn "
+            "it off and move the spend to ad sets under target."
+        )
+    else:
+        action = (
+            f"{evidence}. Pull the budget back about 20% or shift it to ad sets under target, then check "
+            "again in 3–4 days. If it is still over, turn it off."
+        )
+    return _signal(
+        alert_type,
+        "critical" if critical else "warn",
+        "pull_back",
+        action + source_note,
+        {
+            "evidence": evidence,
+            "cost_cents": round(cost),
+            "target_cents": target_cents,
+            "ratio": round(ratio, 2),
+            "count_7": count,
+            "spend_cents_7": spend_cents,
+            "window_days": int(THRESHOLDS["abs_window_days"]),
+        },
+    )
+
+
+def detect_cpr_above_target(
+    own: WindowTotals,
+    *,
+    target_cpr_cents: Optional[int],
+    learning_stage: Optional[str],
+    active: bool,
+) -> Optional[Dict[str, Any]]:
+    """Ad set level. 7-day cost per result over target, with results (zero is the kill rule)."""
+    return _over_target(
+        "cpr_above_target",
+        "Cost per result",
+        spend_cents=own.spend_cents,
+        count=own.results,
+        target_cents=target_cpr_cents,
+        learning_stage=learning_stage,
+        active=active,
+        source_note="",
+    )
+
+
+def detect_cpl_above_target(
+    *,
+    spend_cents: int,
+    leads: int,
+    target_cpl_cents: Optional[int],
+    leads_source: str,
+    learning_stage: Optional[str],
+    active: bool,
+) -> Optional[Dict[str, Any]]:
+    """Ad set level. 7-day cost per lead vs the planner's target cost per lead."""
+    note = (
+        " Leads are funnel opt-ins tied to these ads by UTM."
+        if leads_source == "attribution"
+        else " Leads are Meta-reported lead results (no UTM-tracked opt-ins yet)."
+    )
+    sig = _over_target(
+        "cpl_above_target",
+        "Cost per lead",
+        spend_cents=spend_cents,
+        count=leads,
+        target_cents=target_cpl_cents,
+        learning_stage=learning_stage,
+        active=active,
+        source_note=note,
+    )
+    if sig:
+        sig["metrics"]["leads_source"] = leads_source
+    return sig
+
+
 def campaign_pill(sweep_status: Optional[str], alert_types: Set[str]) -> str:
     if alert_types & {"creative_fatigue", "fatigue_crossover", "fatigue_confirmed"}:
         return "fatigued"
@@ -747,6 +1039,8 @@ def campaign_pill(sweep_status: Optional[str], alert_types: Set[str]) -> str:
         "pullback_watch",
         "scale_test_failed",
         "roas_below_breakeven",
+        "cpr_above_target",
+        "cpl_above_target",
     }:
         return "pull_back"
     if "learning_limited" in alert_types:
@@ -796,8 +1090,13 @@ def _budget_quiet(updated_at: Optional[datetime], now: datetime) -> bool:
 
 def _rollup_ads_by_day(ads: Sequence[MetaAd], grouped: Dict[Tuple[str, str], List[DayPoint]]) -> List[DayPoint]:
     buckets: Dict[date, DayPoint] = {}
+    link_num: Dict[date, float] = defaultdict(float)
+    link_den: Dict[date, int] = defaultdict(int)
     for ad in ads:
         for p in grouped.get(("ad", ad.meta_ad_id), []):
+            if p.link_ctr is not None and p.impressions:
+                link_num[p.day] += float(p.link_ctr) * p.impressions
+                link_den[p.day] += p.impressions
             acc = buckets.get(p.day)
             if acc is None:
                 buckets[p.day] = DayPoint(
@@ -822,6 +1121,8 @@ def _rollup_ads_by_day(ads: Sequence[MetaAd], grouped: Dict[Tuple[str, str], Lis
             p.frequency = p.impressions / p.reach
         if p.impressions and p.spend_cents:
             p.cpm_cents = int(round(p.spend_cents / p.impressions * 1000))
+        if link_den.get(p.day):
+            p.link_ctr = link_num[p.day] / link_den[p.day]
         out.append(p)
     out.sort(key=lambda p: p.day)
     return out
@@ -850,6 +1151,7 @@ def _point_from_row(row: MetaAdInsightDaily) -> DayPoint:
         ctr=float(row.ctr) if row.ctr is not None else None,
         reach=int(row.reach or 0),
         frequency=float(row.frequency) if row.frequency is not None else None,
+        link_ctr=float(row.link_ctr) if row.link_ctr is not None else None,
     )
 
 
@@ -951,6 +1253,36 @@ def _notify(db: Session, org_id: uuid.UUID, rows: Sequence[MetaAdAlert]) -> None
             row.notified_at = stamp
 
 
+def _window_lead_counts(
+    db: Session, org_id: uuid.UUID, ads: Sequence[MetaAd], today: date
+) -> Optional[Dict[str, int]]:
+    """UTM-attributed funnel leads per meta_ad_id over the level-check window, or None
+    when the org has no UTM-tracked paid leads in it (then lead-goal ad sets fall back
+    to Meta's lead results)."""
+    start = today - timedelta(days=int(THRESHOLDS["abs_window_days"]))
+    try:
+        result = attribute_ads(db, org_id, ads, start, today - timedelta(days=1))
+    except Exception:
+        logger.exception("ads level checks: lead attribution failed org=%s", org_id)
+        return None
+    if not (result.get("coverage") or {}).get("attributed_leads"):
+        return None
+    return {ad_id: int(c.get("leads") or 0) for ad_id, c in (result.get("by_ad") or {}).items()}
+
+
+def _planner_target_cpl_cents(targets: Dict[str, Any]) -> Optional[int]:
+    """The planner's target cost per lead (booking target x lead-to-booking rate), only
+    while the Ads tab follows the planner."""
+    if not targets.get("follow_planner"):
+        return None
+    dollars = (targets.get("suggested") or {}).get("target_cost_per_lead")
+    try:
+        cents = int(round(float(dollars) * 100)) if dollars is not None else None
+    except (TypeError, ValueError):
+        return None
+    return cents if cents and cents > 0 else None
+
+
 def evaluate_org_alerts(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> None:
     """Recompute alerts from Postgres insights. Caller commits."""
     now = now or _utcnow()
@@ -975,6 +1307,20 @@ def evaluate_org_alerts(db: Session, org_id: uuid.UUID, *, now: Optional[datetim
         grouped[(row.level, row.entity_id)].append(_point_from_row(row))
     for key in grouped:
         grouped[key].sort(key=lambda p: p.day)
+
+    # Level checks read the last 7 complete days; each entity is compared with the rest
+    # of the account over the same days.
+    ad_window: Dict[str, WindowTotals] = {}
+    account_window = WindowTotals()
+    for ad in ads:
+        if not _delivering(ad.effective_status):
+            continue
+        totals = window_totals(complete_window(grouped.get(("ad", ad.meta_ad_id)) or [], today))
+        ad_window[ad.meta_ad_id] = totals
+        account_window.add(totals)
+    target_cpl = _planner_target_cpl_cents(targets)
+    lead_counts = _window_lead_counts(db, org_id, ads, today) if target_cpl else None
+    per_booking_target = targets.get("target_cpr_source") in ("planner", "business_numbers")
 
     campaigns_by_id = {c.id: c for c in campaigns}
     adsets_by_id = {a.id: a for a in adsets}
@@ -1001,9 +1347,11 @@ def evaluate_org_alerts(db: Session, org_id: uuid.UUID, *, now: Optional[datetim
         points_for[("ad", ad.meta_ad_id)] = pts
         adset = adsets_by_id.get(ad.ad_set_id)
         camp = campaigns_by_id.get(adset.campaign_id) if adset else None
+        own_ad = ad_window.get(ad.meta_ad_id) or WindowTotals()
         for sig in (
             detect_creative_fatigue(pts),
             detect_no_result_kill(pts, target_cpr_cents=target_cpr, active=True),
+            detect_ctr_low(own_ad, account_window.minus(own_ad), active=True),
         ):
             if not sig:
                 continue
@@ -1035,6 +1383,40 @@ def evaluate_org_alerts(db: Session, org_id: uuid.UUID, *, now: Optional[datetim
         )
         detectors.append(detect_learning_limited(pts, active=active, today=today))
         detectors.append(detect_scale_test(pts, active=active))
+
+        own = window_totals(complete_window(pts, today))
+        children = WindowTotals()
+        for ad in child_ads:
+            if ad.meta_ad_id in ad_window:
+                children.add(ad_window[ad.meta_ad_id])
+        detectors.append(detect_cpm_high(own, account_window.minus(children), active=active))
+        lead_goal = (adset.optimization_goal or "").upper() in LEAD_GOALS
+        # A planner target is per booked call; a lead-goal ad set's results are leads, so
+        # its cost is judged by the cost-per-lead check instead.
+        if not (lead_goal and per_booking_target):
+            detectors.append(
+                detect_cpr_above_target(
+                    own, target_cpr_cents=target_cpr, learning_stage=adset.learning_stage, active=active,
+                )
+            )
+        if target_cpl:
+            leads: Optional[int] = None
+            leads_source = "attribution"
+            if lead_counts is not None:
+                leads = sum(lead_counts.get(ad.meta_ad_id, 0) for ad in child_ads)
+            elif lead_goal:
+                leads, leads_source = own.results, "meta"
+            if leads is not None:
+                detectors.append(
+                    detect_cpl_above_target(
+                        spend_cents=own.spend_cents,
+                        leads=leads,
+                        target_cpl_cents=target_cpl,
+                        leads_source=leads_source,
+                        learning_stage=adset.learning_stage,
+                        active=active,
+                    )
+                )
         for detector in detectors:
             if detector:
                 fired[("adset", adset.meta_adset_id, detector["alert_type"])] = _with_context(detector, **ctx)
