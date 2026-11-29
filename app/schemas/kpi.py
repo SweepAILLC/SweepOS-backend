@@ -396,6 +396,9 @@ class KpiRepPerformanceMetrics(BaseModel):
     convo_to_booking_pct: Optional[float] = None  # calls booked ÷ respondents
     show_up_pct: Optional[float] = None
     closing_rate_pct: Optional[float] = None
+    # Call Library reviews of this closer's own Fathom-recorded team calls.
+    calls_reviewed: int = 0
+    avg_call_score: Optional[float] = None  # 0-100 mean of completed reviews
 
 
 class KpiRepPerformanceRow(BaseModel):

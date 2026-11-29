@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -146,6 +146,8 @@ app.include_router(funnels.router, prefix="/funnels", tags=["funnels"])
 app.include_router(users.router, prefix="/users", tags=["users"])
 app.include_router(organizations.router, prefix="/organizations", tags=["organizations"])
 app.include_router(oauth.router, prefix="/oauth", tags=["oauth"])
+# Specific /integrations/fathom/* routes before the general integrations router.
+app.include_router(fathom_connections.router, prefix="/integrations/fathom", tags=["fathom-connections"])
 app.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 app.include_router(finances.router, prefix="/integrations/finances", tags=["finances"])
 app.include_router(whop.router, prefix="/integrations/whop", tags=["whop"])
