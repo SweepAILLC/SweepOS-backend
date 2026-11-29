@@ -41,6 +41,16 @@ _PAGE_PROPS = {
     "page_size": {"type": "integer", "default": 25, "minimum": 1, "maximum": 100},
 }
 
+_INCLUDE_SERIES = {
+    "type": "boolean", "default": False,
+    "description": "Include each row's daily time series (large; only for trend questions)",
+}
+_ADS_ROW_PROPS = {
+    "limit": {"type": "integer", "default": 25, "minimum": 1, "maximum": 100,
+              "description": "Rows to return, highest spend first (<rows>_total has the full count)"},
+    "include_series": _INCLUDE_SERIES,
+}
+
 # Fields of the daily KPI ledger an agent may write (mirrors KpiDailyEntryUpdate).
 _EOD_INT_FIELDS = (
     "total_followers", "new_followers", "inboxes_checked", "outreach_sent", "respondents",
@@ -109,12 +119,13 @@ EXTRA_TOOLS: List[dict] = [
         "get_meta_ads_dashboard",
         "Meta Ads dashboard from the synced cache: account KPIs (spend, leads, CPL, CTR, ...), "
         "campaign table with signals, and active alerts, vs a comparison window. Optional "
-        "funnel_id narrows to that funnel's linked campaigns. Requires the Marketing Intel tab.",
+        "funnel_id narrows to that funnel's linked campaigns.",
         {
             "days": {"type": "integer", "default": 28, "minimum": 7, "maximum": 90},
             "start": _DATE, "end": _DATE,
             "compare_start": _DATE, "compare_end": _DATE,
             "funnel_id": {"type": "string", "description": "Funnel UUID (from list_funnels)"},
+            "include_series": _INCLUDE_SERIES,
         },
     ),
     _tool(
@@ -125,6 +136,7 @@ EXTRA_TOOLS: List[dict] = [
             "days": {"type": "integer", "default": 28, "minimum": 7, "maximum": 90},
             "start": _DATE, "end": _DATE,
             "campaign_ids": {"type": "string", "description": "Comma-separated campaign UUIDs"},
+            **_ADS_ROW_PROPS,
         },
     ),
     _tool(
@@ -136,6 +148,7 @@ EXTRA_TOOLS: List[dict] = [
             "start": _DATE, "end": _DATE,
             "ad_set_ids": {"type": "string", "description": "Comma-separated ad set UUIDs"},
             "campaign_ids": {"type": "string", "description": "Comma-separated campaign UUIDs"},
+            **_ADS_ROW_PROPS,
         },
     ),
     _tool("get_meta_ads_alerts", "Active Meta Ads alerts (fatigue, CPL spikes, delivery problems)."),
@@ -169,7 +182,7 @@ EXTRA_TOOLS: List[dict] = [
         "Synced Instagram posts with full metrics (views, reach, saves, shares, watch time, "
         "engagement/save/share rates), hook text, theme tags and transcript status. Sort and "
         "filter; set include_transcript=true for full spoken-word transcripts (otherwise a short "
-        "excerpt). Requires the Marketing Intel tab.",
+        "excerpt).",
         {
             "days": {"type": "integer", "default": 90, "minimum": 1, "maximum": 365},
             "media_product_type": {"type": "string", "enum": ["REELS", "FEED", "STORY"]},
@@ -190,22 +203,21 @@ EXTRA_TOOLS: List[dict] = [
     _tool(
         "get_instagram_post",
         "One Instagram post in full: caption, every metric and the complete transcript. Pass id "
-        "(UUID from list_instagram_posts) or ig_media_id. Requires the Marketing Intel tab.",
+        "(UUID from list_instagram_posts) or ig_media_id.",
         {"id": {"type": "string"}, "ig_media_id": {"type": "string"}},
     ),
     _tool(
         "get_instagram_account_history",
         "Daily Instagram account snapshots (followers, reach, views, profile views, accounts "
-        "engaged, follows/unfollows). Requires the Marketing Intel tab.",
+        "engaged, follows/unfollows).",
         {"days": {"type": "integer", "default": 90, "minimum": 1, "maximum": 365}},
     ),
     _tool(
         "transcribe_instagram_post",
-        "COSTS MONEY (OpenAI Whisper). Transcribe Instagram reels/videos that have no transcript "
-        "yet, then read them with get_instagram_post. Pass ids (post UUIDs or ig_media_ids from "
-        "list_instagram_posts). Limits: a few posts per call, a per-org daily attempt cap, video "
-        "posts only, files over 25MB are unavailable, already-transcribed posts are returned free, "
-        "and a failed post is not retried for an hour. Requires the Marketing Intel tab.",
+        "COSTS MONEY (OpenAI Whisper). Transcribe reels/videos with no transcript yet, then read "
+        "them with get_instagram_post. Pass ids (post UUIDs or ig_media_ids from "
+        "list_instagram_posts). A few posts per call, with a daily per-org cap; "
+        "already-transcribed posts are free.",
         {"ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
                  "description": "Post UUIDs or ig_media_ids"}},
         ["ids"],
@@ -213,19 +225,19 @@ EXTRA_TOOLS: List[dict] = [
     # ---- WRITE: organic EOD / daily KPI ledger --------------------------------------------
     _tool(
         "update_kpi_daily_entry",
-        "WRITE. Create/update one day of the organic KPI (EOD) ledger. Only the fields you pass "
-        "are touched. mode='set' (default) overwrites those fields; mode='add' adds numbers onto "
-        "the existing day (setter_context is appended). Omit rep_user_id for the org-aggregate "
-        "row, or pass a team member's user_id (from get_team_members) to write their own row; "
-        "writing a rep's row does NOT mark their EOD as submitted. Counts must be >= 0. Requires "
-        "the org to have enabled automated scorecard writes, and the connection to hold the "
-        "'funnels:write' scope.",
+        "WRITE. Create/update one day of the organic EOD ledger; only the fields you pass change."
+        " mode=set (default) overwrites, mode=add adds onto the day (setter_context appends). "
+        "Omit rep_user_id for the org row, or pass a user_id from get_team_members for that rep's"
+        " row (doesn't mark their EOD submitted). Counts >= 0. Gated: funnels:write scope + org "
+        "write opt-in.",
         {
             "entry_date": _DATE,
             "rep_user_id": {"type": "string"},
             "mode": {"type": "string", "enum": ["set", "add"], "default": "set"},
-            **{f: {"type": "integer", "minimum": 0, "maximum": 1000000000} for f in _EOD_INT_FIELDS},
-            **{f: {"type": "number", "minimum": 0, "maximum": 1000000000} for f in _EOD_MONEY_FIELDS},
+            # Bounds are enforced server-side (build_eod_payload); the schema stays lean
+            # because it is repeated in every conversation's tool list.
+            **{f: {"type": "integer"} for f in _EOD_INT_FIELDS},
+            **{f: {"type": "number"} for f in _EOD_MONEY_FIELDS},
             "content_posted": {"type": "boolean"},
             "best_content_type": {"type": "string", "maxLength": 512},
             "setter_context": {"type": "string", "maxLength": 5000},
@@ -272,6 +284,35 @@ def _scope(args: dict) -> Optional[str]:
 
 def _iso(value: Any) -> Optional[str]:
     return value.isoformat() if value is not None else None
+
+
+def slim_ad_rows(payload: Any, *, keep_series: bool = False, limit: Optional[int] = None, list_key: Optional[str] = None) -> Any:
+    """Shrink Meta Ads payloads for an AI reader: drop creative thumbnail URLs (long signed
+    CDN links) and, unless keep_series, the per-row daily series (the bulk of each row).
+    A top-level series (account trend) is kept. With list_key, sort that list by spend
+    (highest first) and keep `limit` rows, recording the full count as <list_key>_total."""
+
+    def walk(node: Any, in_list: bool) -> Any:
+        if isinstance(node, dict):
+            return {
+                k: walk(v, in_list)
+                for k, v in node.items()
+                if k != "thumbnail_url" and not (k == "series" and in_list and not keep_series)
+            }
+        if isinstance(node, list):
+            return [walk(v, True) for v in node]
+        return node
+
+    if not isinstance(payload, dict) or "error" in payload:
+        return payload
+    out = walk(payload, False)
+    rows = out.get(list_key) if list_key else None
+    if isinstance(rows, list):
+        rows.sort(key=lambda r: (r.get("spend_cents") or 0) if isinstance(r, dict) else 0, reverse=True)
+        out[f"{list_key}_total"] = len(rows)
+        if limit is not None:
+            out[list_key] = rows[:limit]
+    return out
 
 
 def _gate_content_studio(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID]) -> Optional[dict]:
@@ -775,23 +816,25 @@ def run_extra_tool(
 
             days = _int(args, "days", 28, 7, 90)
             start, end = _opt_date(args, "start"), _opt_date(args, "end")
+            keep_series = bool(args.get("include_series"))
+            limit = _int(args, "limit", 25, 1, 100)
             if name == "get_meta_ads_dashboard":
-                return _text_result(_call_api(
+                return _text_result(slim_ad_rows(_call_api(
                     db, ads.ads_dashboard, days=days, start=start, end=end,
                     compare_start=_opt_date(args, "compare_start"), compare_end=_opt_date(args, "compare_end"),
                     funnel_id=_opt_str(args, "funnel_id"), current_user=user,
-                ))
+                ), keep_series=keep_series))
             if name == "list_meta_ad_sets":
-                return _text_result(_call_api(
+                return _text_result(slim_ad_rows(_call_api(
                     db, ads.list_ad_set_rows, days=days, start=start, end=end,
                     campaign_ids=_opt_str(args, "campaign_ids"), current_user=user,
-                ))
+                ), keep_series=keep_series, limit=limit, list_key="ad_sets"))
             if name == "list_meta_ads":
-                return _text_result(_call_api(
+                return _text_result(slim_ad_rows(_call_api(
                     db, ads.list_ad_rows, days=days, start=start, end=end,
                     ad_set_ids=_opt_str(args, "ad_set_ids"), campaign_ids=_opt_str(args, "campaign_ids"),
                     current_user=user,
-                ))
+                ), keep_series=keep_series, limit=limit, list_key="ads"))
             return _text_result(_call_api(db, ads.list_ads_alerts, current_user=user))
 
         if name == "list_call_recordings":
