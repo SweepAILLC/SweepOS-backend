@@ -140,3 +140,34 @@ def test_empty():
     out = aggregate_sales_dashboard([])
     assert out["totals"]["sales_calls"] == 0 and out["totals"]["close_rate"] is None
     assert out["objections"] == [] and out["weaknesses"] == []
+
+
+def test_rep_scorecards():
+    from app.services.sales_dashboard_service import rep_scorecards
+
+    def rep_call(cid, person, **kw):
+        c = _call(cid, **kw)
+        c["salesperson"] = person
+        return c
+
+    calls = [
+        rep_call("a", "Ana", closed=True, disc=80, pitch=70, obj=90, score=82,
+                 objections=[{"objection_label": "too_expensive", "handled_well": True}]),
+        rep_call("b", "Ana", disc=30, pitch=60, obj=50, score=45,
+                 weaknesses=[{"title": "Missed Emotional Probing"}]),
+        rep_call("c", "Ben", disc=60, pitch=40, obj=70),
+        rep_call("d", ""),
+    ]
+    cards = rep_scorecards(calls)
+    assert [c["name"] for c in cards] == ["Ana", "Ben", "Unassigned"]
+    ana = cards[0]
+    assert ana["sales_calls"] == 2 and ana["closed"] == 1 and ana["close_rate"] == 0.5
+    assert ana["avg_call_score"] == 63.5
+    assert ana["stage_scores"]["discovery"] == 55.0
+    assert ana["weakest_stage"] == "Discovery"
+    assert ana["top_hang_up"] == "Discovery"
+    assert ana["objections_handled_well"] == 1
+    assert ana["top_weakness"]["label"] == "Shallow emotional discovery"
+    assert ana["issues_per_call"] == 0.5
+    assert cards[1]["weakest_stage"] == "Pitch"
+    assert cards[2]["unassigned"] is True

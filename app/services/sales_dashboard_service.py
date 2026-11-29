@@ -294,6 +294,63 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+UNASSIGNED_REP = "Unassigned"
+_RECENT_CALLS_PER_REP = 5
+
+
+def rep_scorecards(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One scorecard per closer (calls[i]["salesperson"]; blank = Unassigned), busiest first.
+
+    Each scorecard is the same rollup as the dashboard, cut down to the numbers a manager
+    compares across reps, plus the rep's most recent calls.
+    """
+    by_rep: Dict[str, List[Dict[str, Any]]] = {}
+    for c in calls:
+        by_rep.setdefault(c.get("salesperson") or UNASSIGNED_REP, []).append(c)
+
+    cards: List[Dict[str, Any]] = []
+    for name, rep_calls in by_rep.items():
+        agg = aggregate_sales_dashboard(rep_calls)
+        t = agg["totals"]
+        stages = {s["stage"]: s["avg_score"] for s in agg["stage_scores"]}
+        scored = [(v, k) for k, v in stages.items() if v is not None]
+        hang = max(agg["hang_ups"]["by_stage"], key=lambda s: s["count"])
+        top_weak = agg["weaknesses"][0] if agg["weaknesses"] else None
+        top_obj = agg["objections"][0] if agg["objections"] else None
+        recent = sorted(rep_calls, key=lambda c: c.get("meeting_at") or "", reverse=True)[:_RECENT_CALLS_PER_REP]
+        cards.append(
+            {
+                "name": name,
+                "unassigned": name == UNASSIGNED_REP,
+                "sales_calls": t["sales_calls"],
+                "closed": t["closed"],
+                "close_rate": t["close_rate"],
+                "avg_call_score": t["avg_call_score"],
+                "stage_scores": stages,
+                "weakest_stage": STAGE_LABELS[min(scored)[1]] if scored else None,
+                "top_hang_up": hang["label"] if hang["count"] else None,
+                "objections_raised": t["objections_raised"],
+                "objections_handled_well": t["objections_handled_well"],
+                "total_issues": t["total_issues"],
+                "issues_per_call": round(t["total_issues"] / t["sales_calls"], 1) if t["sales_calls"] else None,
+                "top_weakness": {"label": top_weak["label"], "count": top_weak["count"]} if top_weak else None,
+                "top_objection": {"label": top_obj["label"], "count": top_obj["count"]} if top_obj else None,
+                "recent_calls": [
+                    {
+                        "call_id": c.get("id"),
+                        "call_title": c.get("title"),
+                        "meeting_at": c.get("meeting_at"),
+                        "deal_closed": bool(c.get("deal_closed")),
+                        "call_score": c.get("call_score"),
+                    }
+                    for c in recent
+                ],
+            }
+        )
+    cards.sort(key=lambda r: (r["unassigned"], -r["sales_calls"], r["name"].lower()))
+    return cards
+
+
 def build_sales_dashboard(
     db: Session,
     org_id: uuid.UUID,
@@ -319,7 +376,7 @@ def build_sales_dashboard(
         lo = datetime.now(timezone.utc) - timedelta(days=days) if days else None
         hi = None
 
-    calls: List[Dict[str, Any]] = []
+    all_calls: List[Dict[str, Any]] = []
     salespeople: Counter = Counter()
     want = _norm_text(salesperson).lower() if salesperson else ""
     for row in rows:
@@ -335,8 +392,6 @@ def build_sales_dashboard(
         person = salesperson_of(report)
         if person:
             salespeople[person] += 1
-        if want and person.lower() != want:
-            continue
         attendees = row.attendees_json if row.attendees_json is not None else (rec.attendees_json if rec else None)
         title = (getattr(row, "call_title_override", None) or "").strip() or derive_call_library_title(
             meeting_title=getattr(rec, "meeting_title", None) if rec else None,
@@ -344,9 +399,10 @@ def build_sales_dashboard(
             meeting_at=rec.meeting_at if rec else None,
             recording_id=int(rec.fathom_recording_id) if rec and rec.fathom_recording_id is not None else None,
         )
-        calls.append(
+        all_calls.append(
             {
                 "id": str(row.id),
+                "salesperson": person,
                 "title": title,
                 "meeting_at": when.isoformat() if when else None,
                 "deal_closed": bool(row.deal_closed),
@@ -355,7 +411,10 @@ def build_sales_dashboard(
             }
         )
 
+    calls = [c for c in all_calls if c["salesperson"].lower() == want] if want else all_calls
     out = aggregate_sales_dashboard(calls)
+    # Scorecards always cover every rep in the window, so the closer filter never hides the comparison.
+    out["reps"] = rep_scorecards(all_calls)
     out["window_days"] = None if window is not None else days
     out["salesperson"] = salesperson or None
     out["salespeople"] = [name for name, _ in salespeople.most_common()]
