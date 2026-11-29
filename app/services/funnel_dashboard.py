@@ -215,8 +215,10 @@ def _utm_sources(
     return out
 
 
+# Anchored to a video_/vsl_ prefix so funnel steps such as `call_quiz_complete` or
+# `hero_quiz_complete` are not mistaken for video snippets and dropped from step counts.
 VIDEO_EVENT_SUFFIX_RE = re.compile(
-    r"_(?:play|pause|watch_heartbeat|complete|25|50|75|90|100)$",
+    r"^(?:video|vsl)_(?:.*_)?(?:play|pause|watch_heartbeat|complete|25|50|75|90|100)$",
     re.IGNORECASE,
 )
 
