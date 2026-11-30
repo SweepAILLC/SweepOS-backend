@@ -74,6 +74,19 @@ class FunnelUpdate(BaseModel):
     domain: Optional[str] = None
     env: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _name_not_blank(self):
+        # Renaming is allowed any time (events and leads key on funnel_id, not the name),
+        # but the column is NOT NULL, so a sent name must be real text.
+        if "name" in self.model_fields_set:
+            name = (self.name or "").strip()
+            if not name:
+                raise ValueError("Funnel name can't be empty")
+            if len(name) > 200:
+                raise ValueError("Funnel name must be at most 200 characters")
+            self.name = name
+        return self
+
 
 class Funnel(FunnelBase):
     id: UUID
