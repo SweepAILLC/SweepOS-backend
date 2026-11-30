@@ -151,7 +151,7 @@ EXTRA_TOOLS: List[dict] = [
             **_ADS_ROW_PROPS,
         },
     ),
-    _tool("get_meta_ads_alerts", "Active Meta Ads alerts (fatigue, CPL spikes, delivery problems)."),
+    _tool("get_meta_ads_alerts", "Active Meta Ads alerts (fatigue, high CPM vs account, low link CTR, cost per result or lead over target, kill and scale rules)."),
     # ---- call transcripts ----------------------------------------------------------------
     _tool(
         "list_call_recordings",
