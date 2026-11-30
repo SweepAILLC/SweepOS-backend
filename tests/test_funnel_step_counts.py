@@ -60,6 +60,9 @@ def test_video_tracking_names_are_detected():
     assert is_video_tracking_event_name("video_50")
     assert not is_video_tracking_event_name("form_submit")
     assert not is_video_tracking_event_name("page_view")
+    assert is_video_tracking_event_name("video_complete")
+    assert not is_video_tracking_event_name("call_quiz_complete")
+    assert not is_video_tracking_event_name("hero_quiz_complete")
 
 
 def test_video_steps_are_omitted_from_dropoff():
