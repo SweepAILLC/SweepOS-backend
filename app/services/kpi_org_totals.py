@@ -28,14 +28,22 @@ ACTIVITY_FIELDS = (
     "offers_made",
 )
 
-# Inbound DM activity the Closeloop sync owns on a day whose org row has
-# dm_source='closeloop'. Outbound (outreach, follow-ups, outbound bookings) and the
-# closer's offers_made stay manual: setters keep logging them in their EODs.
-# On those days setters' EOD values for these fields are ignored: Closeloop replaces
-# the logs (docs/integrations/CLOSELOOP.md).
+# Org-row fields the Closeloop sync writes on a day it marks dm_source='closeloop'
+# (docs/integrations/CLOSELOOP.md). Only the org row's own value is Closeloop's:
+# setters' EODs still add on top through the normal fold, so manual numbers append
+# to the synced ones. Bookings are one number (inbound_bookings; outbound is folded
+# into it). outreach_sent, inboxes_checked and offers_made stay fully manual.
 DM_SOURCE_CLOSELOOP = "closeloop"
-_MANUAL_WITH_CLOSELOOP = ("outreach_sent", "followups_sent", "outbound_bookings", "offers_made")
-CLOSELOOP_OWNED_FIELDS = tuple(f for f in ACTIVITY_FIELDS if f not in _MANUAL_WITH_CLOSELOOP)
+CLOSELOOP_OWNED_FIELDS = (
+    "respondents",
+    "conversations_nurtured",
+    "calls_pitched",
+    "followups_sent",
+    "inbound_bookings",
+    "outbound_bookings",
+    "new_conversations",
+    "inbound_icp_leads",
+)
 
 _ORG_ONLY_FIELDS = (
     "total_followers",
@@ -103,9 +111,6 @@ def fold_org_daily_totals(rows: Iterable[Any]) -> List[OrgDay]:
                     if v is not None and (cur is None or (ts == "created_at" and v < cur) or (ts == "updated_at" and v > cur)):
                         setattr(day, ts, v)
     for day in days.values():
-        if day.dm_source == DM_SOURCE_CLOSELOOP:
-            for f in CLOSELOOP_OWNED_FIELDS:
-                day.team_eod_totals.pop(f, None)
         for f, team in day.team_eod_totals.items():
             base = getattr(day, f)
             setattr(day, f, (int(base) if base is not None else 0) + team)
@@ -140,10 +145,7 @@ def fold_rep_rows_into_org(db: Any, rep_user_id: uuid.UUID) -> int:
         if org_row is None:
             org_row = OrgKpiDailyEntry(org_id=rep.org_id, entry_date=rep.entry_date)
             db.add(org_row)
-        closeloop_day = getattr(org_row, "dm_source", None) == DM_SOURCE_CLOSELOOP
         for f in ACTIVITY_FIELDS:
-            if closeloop_day and f in CLOSELOOP_OWNED_FIELDS:
-                continue  # Closeloop owns it; the fold already ignored this rep's value
             v = getattr(rep, f, None)
             if v is not None:
                 base = getattr(org_row, f, None)

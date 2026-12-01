@@ -104,9 +104,9 @@ class OrgKpiDailyEntry(Base):
     # Set only when a person submits their EOD (the Team KPIs accountability
     # signal). Calendar sync and CSV import create rows but never set it.
     submitted_at = Column(DateTime(timezone=True), nullable=True)
-    # 'closeloop' on an org row = the Closeloop sync owns that day's setter DM
-    # activity fields (CLOSELOOP_OWNED_FIELDS); the daily-ledger fold then ignores
-    # setters' EOD values for them. Null = normal EOD-driven day.
+    # 'closeloop' on an org row = the Closeloop sync wrote that day's org-level DM
+    # fields (CLOSELOOP_OWNED_FIELDS). Setters' EODs still add on top via the fold.
+    # Null = normal EOD-driven day.
     dm_source = Column(String(16), nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

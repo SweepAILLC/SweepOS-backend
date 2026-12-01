@@ -86,14 +86,15 @@ def _run(db, by_day, **kw):
 
 
 def test_mapping_nulls_unmapped_owned_fields():
-    vals = cs.kpi_values_from_stats(_stats(leads=4, convos=2, invited=1, booked=3))
+    vals = cs.kpi_values_from_stats(_stats(leads=4, convos=2, invited=1, booked=3, ai_active=7))
     assert vals["respondents"] == 4
     assert vals["conversations_nurtured"] == 2
     assert vals["calls_pitched"] == 1
+    assert vals["followups_sent"] == 7
     assert vals["inbound_bookings"] == 3
-    for f in ("new_conversations", "inbound_icp_leads", "inboxes_checked"):
+    for f in ("new_conversations", "inbound_icp_leads", "outbound_bookings"):
         assert vals[f] is None
-    for f in ("outreach_sent", "followups_sent", "outbound_bookings", "offers_made"):
+    for f in ("outreach_sent", "inboxes_checked", "offers_made"):
         assert f not in vals  # manual: never touched by the sync
 
 
@@ -133,13 +134,14 @@ def test_existing_eod_row_with_activity_is_taken_over(token):
     assert row.offers_made == 1 and row.calls_booked == 3
 
 
-def test_snapshot_fold_ignores_setter_eod_on_synced_day(token):
+def test_snapshot_fold_appends_setter_eod_to_synced_day(token):
     row = _org_row(TODAY)
-    setter = _org_row(TODAY, rep_user_id=uuid.uuid4(), respondents=11, new_conversations=3)
+    setter = _org_row(TODAY, rep_user_id=uuid.uuid4(), respondents=11, new_conversations=3, outbound_bookings=2)
     db = _FakeDb([row])
     _run(db, {TODAY: _stats(leads=4, booked=1)})
     [day] = fold_org_daily_totals([row, setter])
-    assert day.respondents == 4 and day.new_conversations is None
+    assert day.respondents == 15 and day.new_conversations == 3
+    assert (day.inbound_bookings or 0) + (day.outbound_bookings or 0) == 3
 
 
 def test_first_sync_backfills_and_stops_after_empty_run(token):

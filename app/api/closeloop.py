@@ -132,7 +132,7 @@ def disconnect_closeloop(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_or_owner),
 ):
-    # KPI rows already written keep their Closeloop numbers (and dm_source), so past
-    # days never double-count with setter EODs. New days go back to EOD logging.
+    # KPI rows already written keep their Closeloop numbers (and dm_source).
+    # New days go back to EOD logging only.
     deleted = cl.delete_closeloop_connection(db, _org_id(current_user))
     return {"ok": True, "deleted": deleted}

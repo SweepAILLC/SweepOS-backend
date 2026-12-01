@@ -95,14 +95,12 @@ def test_fold_with_no_rows_is_a_noop():
     assert len(db.rows) == 1
 
 
-def test_fold_into_closeloop_day_skips_owned_fields():
+def test_fold_into_closeloop_day_keeps_org_view():
     rows = [
-        _row(dm_source="closeloop", respondents=4, offers_made=1),  # org row owned by Closeloop
+        _row(dm_source="closeloop", respondents=4, offers_made=1),  # org row written by Closeloop
         _row(rep=REP, respondents=9, outreach_sent=20, offers_made=2),
     ]
+    before = _totals(rows)
     db = _FakeDb(rows)
     assert fold_rep_rows_into_org(db, REP) == 1
-    [org] = db.rows
-    assert org.respondents == 4  # not inflated by the departing setter
-    assert org.outreach_sent == 20  # outbound is manual, so it still folds
-    assert org.offers_made == 3  # closer field still folds
+    assert _totals(db.rows) == before  # appended EODs move onto the org row unchanged

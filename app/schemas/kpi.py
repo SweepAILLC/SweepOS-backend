@@ -117,7 +117,7 @@ class KpiDailyEntryRead(KpiDailyEntryBase):
     # Org days only: per-rep EOD contribution to each activity field (the one daily
     # ledger). Editors show "+N from team EODs" and edit only the org-only part.
     team_eod_totals: Dict[str, int] = Field(default_factory=dict)
-    # 'closeloop' = Closeloop owns this day's setter DM fields (read-only in editors).
+    # 'closeloop' = Closeloop wrote this day's org-level DM fields (setters' EODs add on top).
     dm_source: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -316,7 +316,8 @@ class KpiRepOptionsResponse(BaseModel):
     # True when the org has sales reps: the EOD form lists only them and a rep is required,
     # so every EOD is attributed (never silently written into the shared org row).
     require_rep: bool = False
-    # True when Closeloop feeds the org's DM numbers: the EOD form hides setter DM fields.
+    # True when Closeloop feeds the org's DM numbers: the EOD form notes that what a
+    # setter logs adds on top of Closeloop's synced numbers.
     closeloop_connected: bool = False
 
 

@@ -528,8 +528,9 @@ def _upsert_kpi_entry_for_org(
 
     payload = dict(payload)
     if rep_user_id is None and getattr(row, "dm_source", None) == DM_SOURCE_CLOSELOOP:
-        # Closeloop owns this day's DM fields; a manual edit would be reverted by
-        # the next sync, so it is ignored rather than silently lost later.
+        # The org row's DM fields are Closeloop's; a manual org-level edit would be
+        # reverted by the next sync, so it is ignored. Setters' own rows (EODs) are
+        # editable and add on top.
         for field in CLOSELOOP_OWNED_FIELDS:
             payload.pop(field, None)
     if additive:

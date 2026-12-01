@@ -1,10 +1,10 @@
 """Closeloop → KPI daily rows.
 
-While an org has Closeloop connected, Closeloop replaces setter EOD logs for DM
-activity: each day's Closeloop counts are written onto the org's KPI daily row
-(rep_user_id NULL) and the row is marked dm_source='closeloop', which makes the
-one-daily-ledger fold ignore setters' EOD values for the owned fields
-(app.services.kpi_org_totals.CLOSELOOP_OWNED_FIELDS). Every existing reader — KPI
+While an org has Closeloop connected, each day's Closeloop counts are written onto
+the org's KPI daily row (rep_user_id NULL), marked dm_source='closeloop'
+(owned fields: app.services.kpi_org_totals.CLOSELOOP_OWNED_FIELDS). Setters' EOD
+rows still add on top through the one-daily-ledger fold, so manual numbers append
+to the synced ones. Every existing reader — KPI
 snapshot (Total Leads, Convo→Book, series), Funnels Organic strip, bottleneck flags,
 MCP KPI tools — then picks the numbers up with no change.
 
@@ -46,13 +46,16 @@ BACKFILL_EMPTY_STOP = 60
 REQUEST_SPACING_SEC = 0.2
 COMMIT_EVERY = 30
 
-# KPI field ← Closeloop field. Every other owned field is written as None so stale
-# or duplicate EOD values can't leak in (and Total Leads isn't double-counted:
-# it sums new_conversations + respondents + inbound_icp_leads + paid opt-ins).
+# Org-row KPI field <- Closeloop field. The remaining owned fields are written as
+# None on the org row: Total Leads sums new_conversations + respondents +
+# inbound_icp_leads + paid opt-ins, so an org-level value there would double-count
+# Closeloop's leads, and bookings are one number (inbound_bookings). Setters' EOD
+# rows are never touched; their values add on top through the daily-ledger fold.
 FIELD_MAP = {
     "respondents": "total_leads",
     "conversations_nurtured": "conversations",
     "calls_pitched": "invited",
+    "followups_sent": "ai_active",
     "inbound_bookings": "booked",
 }
 
