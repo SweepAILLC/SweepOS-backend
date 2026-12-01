@@ -28,12 +28,14 @@ ACTIVITY_FIELDS = (
     "offers_made",
 )
 
-# Setter DM activity the Closeloop sync owns on a day whose org row has
-# dm_source='closeloop' (everything setters log except the closer's offers_made).
+# Inbound DM activity the Closeloop sync owns on a day whose org row has
+# dm_source='closeloop'. Outbound (outreach, follow-ups, outbound bookings) and the
+# closer's offers_made stay manual: setters keep logging them in their EODs.
 # On those days setters' EOD values for these fields are ignored: Closeloop replaces
 # the logs (docs/integrations/CLOSELOOP.md).
 DM_SOURCE_CLOSELOOP = "closeloop"
-CLOSELOOP_OWNED_FIELDS = tuple(f for f in ACTIVITY_FIELDS if f != "offers_made")
+_MANUAL_WITH_CLOSELOOP = ("outreach_sent", "followups_sent", "outbound_bookings", "offers_made")
+CLOSELOOP_OWNED_FIELDS = tuple(f for f in ACTIVITY_FIELDS if f not in _MANUAL_WITH_CLOSELOOP)
 
 _ORG_ONLY_FIELDS = (
     "total_followers",

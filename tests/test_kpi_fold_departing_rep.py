@@ -103,5 +103,6 @@ def test_fold_into_closeloop_day_skips_owned_fields():
     db = _FakeDb(rows)
     assert fold_rep_rows_into_org(db, REP) == 1
     [org] = db.rows
-    assert org.respondents == 4 and org.outreach_sent is None  # not inflated by the departing setter
+    assert org.respondents == 4  # not inflated by the departing setter
+    assert org.outreach_sent == 20  # outbound is manual, so it still folds
     assert org.offers_made == 3  # closer field still folds

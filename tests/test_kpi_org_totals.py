@@ -49,10 +49,11 @@ def test_closeloop_day_ignores_setter_eods_for_owned_fields():
     setter = _row(rep=uuid.uuid4(), respondents=9, new_conversations=5, outreach_sent=30, offers_made=2)
     [day] = fold_org_daily_totals([setter, org])
     assert (day.respondents, day.calls_pitched, day.inbound_bookings) == (4, 1, 1)
-    assert day.new_conversations is None and day.outreach_sent is None
+    assert day.new_conversations is None
+    assert day.outreach_sent == 30  # outbound stays manual: setters' EODs still count
     assert day.offers_made == 2  # the closer's field is not Closeloop's
     assert day.calls_booked == 3
-    assert day.team_eod_totals == {"offers_made": 2}
+    assert day.team_eod_totals == {"outreach_sent": 30, "offers_made": 2}
     assert day.dm_source == "closeloop"
 
 

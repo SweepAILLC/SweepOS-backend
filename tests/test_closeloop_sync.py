@@ -91,10 +91,10 @@ def test_mapping_nulls_unmapped_owned_fields():
     assert vals["conversations_nurtured"] == 2
     assert vals["calls_pitched"] == 1
     assert vals["inbound_bookings"] == 3
-    for f in ("new_conversations", "inbound_icp_leads", "outreach_sent", "followups_sent",
-              "inboxes_checked", "outbound_bookings"):
+    for f in ("new_conversations", "inbound_icp_leads", "inboxes_checked"):
         assert vals[f] is None
-    assert "offers_made" not in vals
+    for f in ("outreach_sent", "followups_sent", "outbound_bookings", "offers_made"):
+        assert f not in vals  # manual: never touched by the sync
 
 
 def test_refresh_writes_active_days_and_creates_rows(token):
@@ -128,7 +128,8 @@ def test_existing_eod_row_with_activity_is_taken_over(token):
     row = _org_row(TODAY, respondents=9, new_conversations=6, outreach_sent=30, offers_made=1, calls_booked=3)
     db = _FakeDb([row])
     _run(db, {TODAY: _stats(leads=4)})
-    assert row.respondents == 4 and row.new_conversations is None and row.outreach_sent is None
+    assert row.respondents == 4 and row.new_conversations is None
+    assert row.outreach_sent == 30  # outbound kept
     assert row.offers_made == 1 and row.calls_booked == 3
 
 

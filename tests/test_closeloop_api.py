@@ -114,7 +114,8 @@ class TestKpiWriteGuard:
     def test_owned_fields_ignored_on_closeloop_org_row(self):
         row = OrgKpiDailyEntry(org_id=ORG, entry_date=date(2026, 11, 30), dm_source="closeloop", respondents=4)
         self._upsert(row, {"respondents": 99, "outreach_sent": 50, "offers_made": 2, "revenue": 1000})
-        assert row.respondents == 4 and row.outreach_sent is None
+        assert row.respondents == 4
+        assert row.outreach_sent == 50  # outbound stays manually editable
         assert row.offers_made == 2 and row.revenue == 1000
 
     def test_eod_org_row_still_editable(self):
