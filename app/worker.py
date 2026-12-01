@@ -366,10 +366,10 @@ def _dispatcher_loop() -> None:
                     # SWEEP Setter clients take ~15 min to provision; advance them even
                     # when nobody has the tab open. Only touches provisioning rows.
                     try:
-                        from app.db.session import SessionLocal
+                        from app.db.session import SessionLocal as _SetterSession
                         from app.services.sweep_setter import refresh_provisioning_accounts
 
-                        _db = SessionLocal()
+                        _db = _SetterSession()
                         try:
                             refresh_provisioning_accounts(_db)
                         finally:
