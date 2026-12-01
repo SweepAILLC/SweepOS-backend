@@ -40,3 +40,29 @@ def test_untouched_fields_stay_none_and_days_are_ordered():
     days = fold_org_daily_totals([_row(day=D2, outreach_sent=1), _row(day=D1, followups_sent=2)])
     assert [d.entry_date for d in days] == [D1, D2]
     assert days[0].outreach_sent is None and days[0].followups_sent == 2
+
+
+def test_closeloop_day_ignores_setter_eods_for_owned_fields():
+    # Closeloop owns DM activity on this day: setters' EODs must not add on top.
+    org = _row(dm_source="closeloop", respondents=4, calls_pitched=1, inbound_bookings=1,
+               conversations_nurtured=2, new_conversations=None, calls_booked=3)
+    setter = _row(rep=uuid.uuid4(), respondents=9, new_conversations=5, outreach_sent=30, offers_made=2)
+    [day] = fold_org_daily_totals([setter, org])
+    assert (day.respondents, day.calls_pitched, day.inbound_bookings) == (4, 1, 1)
+    assert day.new_conversations is None and day.outreach_sent is None
+    assert day.offers_made == 2  # the closer's field is not Closeloop's
+    assert day.calls_booked == 3
+    assert day.team_eod_totals == {"offers_made": 2}
+    assert day.dm_source == "closeloop"
+
+
+def test_non_closeloop_day_still_sums_setter_eods():
+    org = _row(dm_source=None, respondents=4)
+    setter = _row(rep=uuid.uuid4(), respondents=9)
+    [day] = fold_org_daily_totals([org, setter])
+    assert day.respondents == 13 and day.dm_source is None
+
+
+def test_team_only_day_without_org_row_is_not_closeloop():
+    [day] = fold_org_daily_totals([_row(rep=uuid.uuid4(), respondents=7)])
+    assert day.respondents == 7 and day.dm_source is None

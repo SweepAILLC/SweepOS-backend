@@ -28,6 +28,13 @@ ACTIVITY_FIELDS = (
     "offers_made",
 )
 
+# Setter DM activity the Closeloop sync owns on a day whose org row has
+# dm_source='closeloop' (everything setters log except the closer's offers_made).
+# On those days setters' EOD values for these fields are ignored: Closeloop replaces
+# the logs (docs/integrations/CLOSELOOP.md).
+DM_SOURCE_CLOSELOOP = "closeloop"
+CLOSELOOP_OWNED_FIELDS = tuple(f for f in ACTIVITY_FIELDS if f != "offers_made")
+
 _ORG_ONLY_FIELDS = (
     "total_followers",
     "new_followers",
@@ -60,6 +67,7 @@ class OrgDay:
         self.created_at: Optional[datetime] = None
         self.updated_at: Optional[datetime] = None
         self.has_org_row = False
+        self.dm_source: Optional[str] = None
         # Per-rep contribution to each activity field (drives "+N from team EODs").
         self.team_eod_totals: Dict[str, int] = {}
         for f in ACTIVITY_FIELDS + _ORG_ONLY_FIELDS:
@@ -77,6 +85,7 @@ def fold_org_daily_totals(rows: Iterable[Any]) -> List[OrgDay]:
         if getattr(r, "rep_user_id", None) is None:
             day.has_org_row = True
             day.id = r.id
+            day.dm_source = getattr(r, "dm_source", None)
             for f in _ORG_ONLY_FIELDS + ACTIVITY_FIELDS:
                 setattr(day, f, getattr(r, f, None))
             day.created_at, day.updated_at = getattr(r, "created_at", None), getattr(r, "updated_at", None)
@@ -92,6 +101,9 @@ def fold_org_daily_totals(rows: Iterable[Any]) -> List[OrgDay]:
                     if v is not None and (cur is None or (ts == "created_at" and v < cur) or (ts == "updated_at" and v > cur)):
                         setattr(day, ts, v)
     for day in days.values():
+        if day.dm_source == DM_SOURCE_CLOSELOOP:
+            for f in CLOSELOOP_OWNED_FIELDS:
+                day.team_eod_totals.pop(f, None)
         for f, team in day.team_eod_totals.items():
             base = getattr(day, f)
             setattr(day, f, (int(base) if base is not None else 0) + team)
@@ -126,7 +138,10 @@ def fold_rep_rows_into_org(db: Any, rep_user_id: uuid.UUID) -> int:
         if org_row is None:
             org_row = OrgKpiDailyEntry(org_id=rep.org_id, entry_date=rep.entry_date)
             db.add(org_row)
+        closeloop_day = getattr(org_row, "dm_source", None) == DM_SOURCE_CLOSELOOP
         for f in ACTIVITY_FIELDS:
+            if closeloop_day and f in CLOSELOOP_OWNED_FIELDS:
+                continue  # Closeloop owns it; the fold already ignored this rep's value
             v = getattr(rep, f, None)
             if v is not None:
                 base = getattr(org_row, f, None)
