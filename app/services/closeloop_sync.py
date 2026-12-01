@@ -32,6 +32,7 @@ from app.services.closeloop_client import (
     fetch_day,
     fetch_stats,
     get_closeloop_token,
+    partner_client_id_from_source,
     token_subdomain,
 )
 from app.services.kpi_org_totals import CLOSELOOP_OWNED_FIELDS, DM_SOURCE_CLOSELOOP
@@ -92,7 +93,7 @@ def sync_closeloop_for_org(
     db: Session,
     org_id: uuid.UUID,
     *,
-    fetch: Callable[[str, date], Dict[str, Any]] = fetch_day,
+    fetch: Optional[Callable[[str, date], Dict[str, Any]]] = None,
     fetch_range: Optional[Callable[[str, date, date], Dict[str, Any]]] = None,
     today: Optional[date] = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -108,6 +109,17 @@ def sync_closeloop_for_org(
     if token is None:
         raise CloseloopNotConnectedError("Closeloop is not connected")
     subdomain = token_subdomain(token)
+    partner_id = partner_client_id_from_source(subdomain)
+    if partner_id is not None:
+        # SWEEP Setter: same counts, read through the partner API with our key.
+        from app.services import closeloop_partner
+
+        if fetch is None:
+            fetch = lambda _src, d: closeloop_partner.get_stats(partner_id, start=d, end=d)  # noqa: E731
+        if fetch_range is None:
+            fetch_range = lambda _src, a, b: closeloop_partner.get_stats(partner_id, start=a, end=b)  # noqa: E731
+    if fetch is None:
+        fetch = fetch_day
     if fetch_range is None:
         fetch_range = lambda sub, a, b: fetch_stats(sub, start=a, end=b)  # noqa: E731
     backfill = token.last_sync_at is None

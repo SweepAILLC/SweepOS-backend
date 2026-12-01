@@ -1,0 +1,272 @@
+"""SWEEP Setter: white-labelled Closeloop AI setter, sold through Sweep's Stripe buy button.
+
+Lifecycle (per org, one sweep_setter_accounts row):
+  checkout.session.completed (client_reference_id = org id) -> POST /clients  -> provisioning
+  provisioning, polled on status reads and by the worker      -> live (KPI sync connected)
+  invoice.payment_failed                                      -> POST /pause  -> paused
+  invoice.paid while paused                                   -> POST /resume -> live
+  customer.subscription.deleted                               -> DELETE       -> cancelled
+See docs/integrations/SWEEP_SETTER.md.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta
+from typing import Any, Dict, Optional
+
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models.organization import Organization
+from app.models.sweep_setter_account import SweepSetterAccount, SweepSetterStatus
+from app.services import closeloop_partner as partner
+from app.services.closeloop_client import (
+    CloseloopApiError,
+    delete_closeloop_connection,
+    get_closeloop_token,
+    partner_client_id_from_source,
+    token_subdomain,
+    upsert_partner_connection,
+)
+
+LOG = logging.getLogger(__name__)
+
+CLIENT_DOMAIN = "sweepai.site"
+# Status reads re-check a provisioning client at most this often.
+REFRESH_EVERY = timedelta(seconds=30)
+
+
+def client_host(slug: str) -> str:
+    return f"{slug}.{CLIENT_DOMAIN}"
+
+
+def slug_for_org(org: Organization) -> str:
+    """Stable, unique address slug. The partner API returns the existing client for a
+    repeated slug, so two orgs with the same name must never share one: suffix the org id."""
+    base = re.sub(r"[^a-z0-9]+", "-", (org.name or "").lower()).strip("-")[:40].strip("-") or "coach"
+    return f"{base}-{org.id.hex[:6]}"
+
+
+def get_account(db: Session, org_id: uuid.UUID) -> Optional[SweepSetterAccount]:
+    return db.query(SweepSetterAccount).filter(SweepSetterAccount.org_id == org_id).first()
+
+
+def _account_by_subscription(db: Session, subscription_id: Optional[str]) -> Optional[SweepSetterAccount]:
+    if not subscription_id:
+        return None
+    return (
+        db.query(SweepSetterAccount)
+        .filter(SweepSetterAccount.stripe_subscription_id == subscription_id)
+        .first()
+    )
+
+
+def _apply_partner_status(db: Session, acct: SweepSetterAccount, client: Dict[str, Any]) -> None:
+    if isinstance(client.get("id"), int):
+        acct.partner_client_id = client["id"]
+    remote = str(client.get("status") or "").lower()
+    if remote == "live" and acct.status in (SweepSetterStatus.PROVISIONING, SweepSetterStatus.FAILED):
+        acct.status = SweepSetterStatus.LIVE
+        acct.last_error = None
+        _connect_kpi_sync(db, acct)
+    elif remote == "failed":
+        acct.status = SweepSetterStatus.FAILED
+        acct.last_error = str(client.get("error") or "Provisioning failed")[:500]
+    acct.last_checked_at = datetime.utcnow()
+
+
+def _connect_kpi_sync(db: Session, acct: SweepSetterAccount) -> None:
+    """Live client: the hourly Closeloop KPI sync now reads it through the partner API."""
+    if acct.partner_client_id is None:
+        return
+    upsert_partner_connection(db, acct.org_id, acct.partner_client_id, client_host(acct.slug))
+    try:
+        from app.long_jobs import schedule_background_work
+        from app.services.closeloop_sync import run_closeloop_sync_background
+
+        schedule_background_work(run_closeloop_sync_background, None, acct.org_id)
+    except Exception:
+        LOG.exception("sweep setter: initial KPI sync schedule failed org=%s", acct.org_id)
+
+
+def _disconnect_kpi_sync(db: Session, org_id: uuid.UUID) -> None:
+    tok = get_closeloop_token(db, org_id)
+    if tok is not None and partner_client_id_from_source(token_subdomain(tok)) is not None:
+        delete_closeloop_connection(db, org_id)
+
+
+def provision(db: Session, acct: SweepSetterAccount, org: Organization) -> None:
+    """Create (or re-fetch: the call is idempotent per slug) the partner client. Commits."""
+    try:
+        client = partner.create_client(
+            slug=acct.slug,
+            bot_name=org.name or "SWEEP Setter",
+            customer_email=acct.customer_email,
+            customer_name=org.name,
+        )
+        acct.status = SweepSetterStatus.PROVISIONING
+        acct.last_error = None
+        _apply_partner_status(db, acct, client)
+    except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
+        LOG.error("sweep setter provision failed org=%s: %s", acct.org_id, e)
+        acct.status = SweepSetterStatus.FAILED
+        acct.last_error = str(e)[:500]
+        acct.last_checked_at = datetime.utcnow()
+    db.commit()
+
+
+def refresh_account(db: Session, acct: SweepSetterAccount, *, force: bool = False) -> SweepSetterAccount:
+    """Re-check a provisioning (or failed) client. No-op otherwise. Commits."""
+    if acct.status not in (SweepSetterStatus.PROVISIONING, SweepSetterStatus.FAILED):
+        return acct
+    if not force and acct.last_checked_at and datetime.utcnow() - acct.last_checked_at < REFRESH_EVERY:
+        return acct
+    if acct.partner_client_id is None:
+        org = db.query(Organization).filter(Organization.id == acct.org_id).first()
+        if org is not None:
+            provision(db, acct, org)
+        return acct
+    try:
+        _apply_partner_status(db, acct, partner.get_client(acct.partner_client_id))
+    except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
+        LOG.warning("sweep setter refresh failed org=%s: %s", acct.org_id, e)
+        acct.last_checked_at = datetime.utcnow()
+    db.commit()
+    return acct
+
+
+def refresh_provisioning_accounts(db: Session) -> Dict[str, int]:
+    """Worker: advance every provisioning account."""
+    rows = (
+        db.query(SweepSetterAccount)
+        .filter(SweepSetterAccount.status == SweepSetterStatus.PROVISIONING)
+        .all()
+    )
+    for acct in rows:
+        try:
+            refresh_account(db, acct, force=True)
+        except Exception:
+            db.rollback()
+            LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
+    return {"checked": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# Stripe events (Sweep's own Stripe account; the route verifies the signature)
+# ---------------------------------------------------------------------------
+
+
+def _parse_org_id(raw: Any) -> Optional[uuid.UUID]:
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def handle_checkout_completed(db: Session, session: Dict[str, Any]) -> str:
+    want_link = (settings.SWEEP_SETTER_PAYMENT_LINK_ID or "").strip()
+    if want_link and session.get("payment_link") != want_link:
+        return "ignored: other payment link"
+    org_id = _parse_org_id(session.get("client_reference_id"))
+    if org_id is None:
+        return "ignored: no client_reference_id"
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    if org is None:
+        return "ignored: unknown org"
+
+    session_id = session.get("id")
+    acct = get_account(db, org_id)
+    if acct is not None and session_id and acct.stripe_checkout_session_id == session_id:
+        return "duplicate"
+    details = session.get("customer_details") or {}
+    email = details.get("email") or session.get("customer_email")
+
+    if acct is not None and acct.status in (SweepSetterStatus.LIVE, SweepSetterStatus.PAUSED) and acct.partner_client_id:
+        # Second purchase on an org that already has a client: keep the client, adopt
+        # the new subscription, and switch the AI back on if it was paused.
+        if acct.status == SweepSetterStatus.PAUSED:
+            try:
+                partner.resume_client(acct.partner_client_id)
+                acct.status = SweepSetterStatus.LIVE
+            except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
+                acct.last_error = str(e)[:500]
+        acct.stripe_checkout_session_id = session_id
+        acct.stripe_customer_id = session.get("customer") or acct.stripe_customer_id
+        acct.stripe_subscription_id = session.get("subscription") or acct.stripe_subscription_id
+        db.commit()
+        return "updated"
+
+    if acct is None:
+        acct = SweepSetterAccount(org_id=org_id, slug=slug_for_org(org), status=SweepSetterStatus.PROVISIONING)
+        db.add(acct)
+    else:
+        # Cancelled (client deleted), failed or still provisioning: (re)create the client.
+        if acct.status == SweepSetterStatus.CANCELLED:
+            acct.partner_client_id = None
+        acct.status = SweepSetterStatus.PROVISIONING
+    acct.customer_email = email or acct.customer_email
+    acct.stripe_checkout_session_id = session_id
+    acct.stripe_customer_id = session.get("customer")
+    acct.stripe_subscription_id = session.get("subscription")
+    db.commit()
+    provision(db, acct, org)
+    return acct.status
+
+
+def _invoice_subscription(invoice: Dict[str, Any]) -> Optional[str]:
+    # Older API versions: invoice.subscription. Newer: invoice.parent.subscription_details.subscription.
+    sub = invoice.get("subscription")
+    if isinstance(sub, dict):
+        sub = sub.get("id")
+    if sub:
+        return sub
+    details = ((invoice.get("parent") or {}).get("subscription_details") or {})
+    sub = details.get("subscription")
+    return sub.get("id") if isinstance(sub, dict) else sub
+
+
+def handle_payment_failed(db: Session, invoice: Dict[str, Any]) -> str:
+    acct = _account_by_subscription(db, _invoice_subscription(invoice))
+    if acct is None or acct.partner_client_id is None or acct.status != SweepSetterStatus.LIVE:
+        return "ignored"
+    partner.pause_client(acct.partner_client_id)
+    acct.status = SweepSetterStatus.PAUSED
+    db.commit()
+    return "paused"
+
+
+def handle_invoice_paid(db: Session, invoice: Dict[str, Any]) -> str:
+    acct = _account_by_subscription(db, _invoice_subscription(invoice))
+    if acct is None or acct.partner_client_id is None or acct.status != SweepSetterStatus.PAUSED:
+        return "ignored"
+    partner.resume_client(acct.partner_client_id)
+    acct.status = SweepSetterStatus.LIVE
+    db.commit()
+    return "resumed"
+
+
+def handle_subscription_deleted(db: Session, subscription: Dict[str, Any]) -> str:
+    acct = _account_by_subscription(db, subscription.get("id"))
+    if acct is None or acct.status == SweepSetterStatus.CANCELLED:
+        return "ignored"
+    if acct.partner_client_id is not None:
+        try:
+            partner.delete_client(acct.partner_client_id)
+        except CloseloopApiError as e:
+            if e.status_code != 404:
+                raise
+    _disconnect_kpi_sync(db, acct.org_id)
+    acct.status = SweepSetterStatus.CANCELLED
+    acct.partner_client_id = None
+    db.commit()
+    return "cancelled"
+
+
+STRIPE_HANDLERS = {
+    "checkout.session.completed": handle_checkout_completed,
+    "invoice.payment_failed": handle_payment_failed,
+    "invoice.paid": handle_invoice_paid,
+    "customer.subscription.deleted": handle_subscription_deleted,
+}

@@ -172,6 +172,7 @@ def _dispatcher_loop() -> None:
         )
     # Check hourly for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (6 h).
     last_closeloop_sync = 0.0
+    last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
         getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 3600) or 3600
     )
@@ -361,6 +362,21 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("closeloop sync enqueue failed")
                     last_closeloop_sync = now
+                if now - last_sweep_setter_refresh >= 120:
+                    # SWEEP Setter clients take ~15 min to provision; advance them even
+                    # when nobody has the tab open. Only touches provisioning rows.
+                    try:
+                        from app.db.session import SessionLocal
+                        from app.services.sweep_setter import refresh_provisioning_accounts
+
+                        _db = SessionLocal()
+                        try:
+                            refresh_provisioning_accounts(_db)
+                        finally:
+                            _db.close()
+                    except Exception:
+                        LOG.exception("sweep setter provisioning refresh failed")
+                    last_sweep_setter_refresh = now
                 if attempted:
                     LOG.info("dispatcher: processed %d job(s)", attempted)
         except Exception:

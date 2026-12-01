@@ -199,6 +199,45 @@ def upsert_closeloop_connection(db: Session, org_id: uuid.UUID, subdomain: str) 
     return row
 
 
+# A token whose decrypted value starts with this is a SWEEP Setter (partner API)
+# client: `partner:<client_id>`. Otherwise the value is a public-dashboard subdomain.
+PARTNER_SOURCE_PREFIX = "partner:"
+
+
+def partner_client_id_from_source(source: str) -> Optional[int]:
+    if not source.startswith(PARTNER_SOURCE_PREFIX):
+        return None
+    try:
+        return int(source[len(PARTNER_SOURCE_PREFIX):])
+    except ValueError:
+        return None
+
+
+def upsert_partner_connection(db: Session, org_id: uuid.UUID, client_id: int, host: str) -> OAuthToken:
+    """Point the org's Closeloop KPI sync at its SWEEP Setter partner client.
+
+    Replaces any public-dashboard connection (one Closeloop source per org).
+    """
+    source = f"{PARTNER_SOURCE_PREFIX}{int(client_id)}"
+    row = get_closeloop_token(db, org_id)
+    if row is None:
+        row = OAuthToken(
+            org_id=org_id,
+            provider=OAuthProvider.CLOSELOOP,
+            account_id=host,
+            access_token=encrypt_token(source),
+        )
+        db.add(row)
+    else:
+        if decrypt_token(row.access_token) != source:
+            row.last_sync_at = None
+        row.access_token = encrypt_token(source)
+        row.account_id = host
+    db.commit()
+    db.refresh(row)
+    return row
+
+
 def delete_closeloop_connection(db: Session, org_id: uuid.UUID) -> bool:
     row = get_closeloop_token(db, org_id)
     if row is None:

@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -154,6 +154,7 @@ app.include_router(finances.router, prefix="/integrations/finances", tags=["fina
 app.include_router(whop.router, prefix="/integrations/whop", tags=["whop"])
 app.include_router(stripe.router, prefix="/integrations/stripe", tags=["stripe"])
 app.include_router(ghl.router, prefix="/integrations/ghl", tags=["ghl"])
+app.include_router(sweep_setter.webhook_router, prefix="/webhooks", tags=["sweep-setter"])
 app.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 app.include_router(fathom_webhooks.router, prefix="/webhooks", tags=["fathom"])
 app.include_router(calendar_webhooks.router, prefix="/webhooks", tags=["calendar-webhooks"])
@@ -167,6 +168,7 @@ app.include_router(portal.router, prefix="/portal", tags=["portal"])
 app.include_router(portal_funnel_simulator.router, prefix="/portal", tags=["portal"])
 app.include_router(content_angle_map.router, prefix="/portal", tags=["portal"])
 app.include_router(kpi.router, prefix="/kpi", tags=["kpi"])
+app.include_router(sweep_setter.router, prefix="/sweep-setter", tags=["sweep-setter"])
 app.include_router(team.router, prefix="/team", tags=["team"])
 app.include_router(close_survey.router, prefix="/close-survey", tags=["close-survey"])
 app.include_router(onboarding_survey.router, prefix="/onboarding-survey", tags=["onboarding-survey"])

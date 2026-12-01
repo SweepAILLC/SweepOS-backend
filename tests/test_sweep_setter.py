@@ -1,0 +1,344 @@
+"""SWEEP Setter: partner API client, Stripe lifecycle, KPI sync partner mode, webhook route."""
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+import uuid
+from datetime import date, datetime
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.api import sweep_setter as api
+from app.models.sweep_setter_account import SweepSetterAccount, SweepSetterStatus
+from app.services import closeloop_partner as partner
+from app.services import closeloop_sync as cs
+from app.services import sweep_setter as svc
+from app.services.closeloop_client import CloseloopApiError, partner_client_id_from_source
+
+ORG_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
+# ---------------------------------------------------------------- partner client
+
+
+@pytest.fixture
+def key(monkeypatch):
+    monkeypatch.setattr(partner.settings, "CLOSELOOP_PARTNER_API_KEY", "test-key", raising=False)
+    monkeypatch.setattr(partner.settings, "CLOSELOOP_PARTNER_BASE_URL", "https://partners.example/api/v1", raising=False)
+
+
+def _mock_client(handler):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_request_sends_bearer_and_parses(key):
+    seen = {}
+
+    def handler(req):
+        seen["auth"] = req.headers["authorization"]
+        seen["url"] = str(req.url)
+        return httpx.Response(202, json={"client": {"id": 12, "status": "provisioning"}, "job_id": 3})
+
+    data = partner._request("POST", "/clients", json={"slug": "x"}, client=_mock_client(handler))
+    assert seen["auth"] == "Bearer test-key"
+    assert seen["url"] == "https://partners.example/api/v1/clients"
+    assert partner._client_obj(data) == {"id": 12, "status": "provisioning"}
+
+
+def test_request_maps_errors(key):
+    c = _mock_client(lambda req: httpx.Response(401, json={"error": "bad key"}))
+    with pytest.raises(CloseloopApiError) as e:
+        partner._request("GET", "/clients", client=c)
+    assert e.value.status_code == 401
+    assert "bad key" in str(e.value)
+
+
+def test_request_requires_key(monkeypatch):
+    monkeypatch.setattr(partner.settings, "CLOSELOOP_PARTNER_API_KEY", None, raising=False)
+    with pytest.raises(partner.PartnerNotConfiguredError):
+        partner._request("GET", "/clients")
+
+
+def test_parse_partner_stats_shapes():
+    flat = partner.parse_partner_stats({"total_leads": 10, "invited": 4, "booked": 2, "closed": 1})
+    assert flat["total_leads"] == 10 and flat["closed"] == 1 and flat["showed_up"] == 0
+    nested = partner.parse_partner_stats({"stats": {"total_leads": 5, "booked": True}})
+    assert nested["total_leads"] == 5 and nested["booked"] == 0
+    with pytest.raises(CloseloopApiError):
+        partner.parse_partner_stats({"leads": 3})
+
+
+# ---------------------------------------------------------------- lifecycle
+
+
+def test_slug_is_unique_per_org():
+    a = svc.slug_for_org(SimpleNamespace(name="Knight Nakanishi Coaching!", id=ORG_ID))
+    b = svc.slug_for_org(SimpleNamespace(name="Knight Nakanishi Coaching!", id=uuid.uuid4()))
+    assert a.startswith("knight-nakanishi-coaching-") and a != b
+    assert svc.slug_for_org(SimpleNamespace(name="!!!", id=ORG_ID)).startswith("coach-")
+
+
+class _OrgQuery:
+    def __init__(self, org):
+        self.org = org
+
+    def filter(self, *_):
+        return self
+
+    def first(self):
+        return self.org
+
+
+class _Db:
+    def __init__(self, org=None):
+        self.org = org
+        self.added = []
+        self.commits = 0
+
+    def query(self, _model):
+        return _OrgQuery(self.org)
+
+    def add(self, row):
+        self.added.append(row)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        pass
+
+
+@pytest.fixture
+def org():
+    return SimpleNamespace(id=ORG_ID, name="Knight Coaching")
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    log = []
+    monkeypatch.setattr(svc.partner, "pause_client", lambda cid: log.append(("pause", cid)))
+    monkeypatch.setattr(svc.partner, "resume_client", lambda cid: log.append(("resume", cid)))
+    monkeypatch.setattr(svc.partner, "delete_client", lambda cid: log.append(("delete", cid)))
+    monkeypatch.setattr(
+        svc, "upsert_partner_connection", lambda db, org_id, cid, host: log.append(("connect", cid, host))
+    )
+    monkeypatch.setattr(svc, "_disconnect_kpi_sync", lambda db, org_id: log.append(("disconnect", org_id)))
+    monkeypatch.setattr(svc.settings, "SWEEP_SETTER_PAYMENT_LINK_ID", None, raising=False)
+    return log
+
+
+def _session(**kw):
+    base = {
+        "id": "cs_1",
+        "client_reference_id": str(ORG_ID),
+        "customer": "cus_1",
+        "subscription": "sub_1",
+        "customer_details": {"email": "coach@example.com"},
+        "payment_link": "plink_1",
+    }
+    base.update(kw)
+    return base
+
+
+def test_checkout_ignores_without_org_reference(org, calls, monkeypatch):
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id=None)).startswith("ignored")
+    assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id="nope")).startswith("ignored")
+    assert svc.handle_checkout_completed(_Db(None), _session()).startswith("ignored")
+
+
+def test_checkout_filters_payment_link(org, calls, monkeypatch):
+    monkeypatch.setattr(svc.settings, "SWEEP_SETTER_PAYMENT_LINK_ID", "plink_setter", raising=False)
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    assert svc.handle_checkout_completed(_Db(org), _session()) == "ignored: other payment link"
+
+
+def test_checkout_provisions_new_client(org, calls, monkeypatch):
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    created = {}
+
+    def create_client(**kw):
+        created.update(kw)
+        return {"id": 77, "status": "provisioning"}
+
+    monkeypatch.setattr(svc.partner, "create_client", create_client)
+    db = _Db(org)
+    assert svc.handle_checkout_completed(db, _session()) == SweepSetterStatus.PROVISIONING
+    acct = db.added[0]
+    assert acct.partner_client_id == 77
+    assert acct.stripe_subscription_id == "sub_1" and acct.customer_email == "coach@example.com"
+    assert created["slug"] == acct.slug and created["customer_email"] == "coach@example.com"
+    assert not any(c[0] == "connect" for c in calls)
+
+
+def test_checkout_live_client_connects_kpi_sync(org, calls, monkeypatch):
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(svc.partner, "create_client", lambda **kw: {"id": 9, "status": "live"})
+    db = _Db(org)
+    assert svc.handle_checkout_completed(db, _session()) == SweepSetterStatus.LIVE
+    assert ("connect", 9, svc.client_host(db.added[0].slug)) in calls
+
+
+def test_checkout_duplicate_session_is_noop(org, calls, monkeypatch):
+    acct = SweepSetterAccount(org_id=ORG_ID, slug="k", status=SweepSetterStatus.LIVE, partner_client_id=1,
+                              stripe_checkout_session_id="cs_1")
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: acct)
+    assert svc.handle_checkout_completed(_Db(org), _session()) == "duplicate"
+
+
+def test_checkout_failure_marks_failed(org, calls, monkeypatch):
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+
+    def boom(**kw):
+        raise CloseloopApiError("Closeloop partner API 409: not allowed", status_code=409)
+
+    monkeypatch.setattr(svc.partner, "create_client", boom)
+    db = _Db(org)
+    assert svc.handle_checkout_completed(db, _session()) == SweepSetterStatus.FAILED
+    assert "409" in db.added[0].last_error
+
+
+def test_rebuy_after_cancel_starts_fresh(org, calls, monkeypatch):
+    acct = SweepSetterAccount(org_id=ORG_ID, slug="k-123456", status=SweepSetterStatus.CANCELLED,
+                              partner_client_id=None, stripe_checkout_session_id="cs_old")
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: acct)
+    monkeypatch.setattr(svc.partner, "create_client", lambda **kw: {"id": 5, "status": "provisioning"})
+    assert svc.handle_checkout_completed(_Db(org), _session(id="cs_new", subscription="sub_2")) == "provisioning"
+    assert acct.partner_client_id == 5 and acct.stripe_subscription_id == "sub_2"
+
+
+def _acct(status, cid=4):
+    return SweepSetterAccount(org_id=ORG_ID, slug="k", status=status, partner_client_id=cid,
+                              stripe_subscription_id="sub_1")
+
+
+def test_payment_failed_pauses_then_paid_resumes(calls, monkeypatch):
+    acct = _acct(SweepSetterStatus.LIVE)
+    monkeypatch.setattr(svc, "_account_by_subscription", lambda db, sid: acct if sid == "sub_1" else None)
+    assert svc.handle_payment_failed(_Db(), {"subscription": "sub_1"}) == "paused"
+    assert acct.status == SweepSetterStatus.PAUSED
+    # Newer Stripe API: subscription under parent.subscription_details.
+    paid = {"parent": {"subscription_details": {"subscription": "sub_1"}}}
+    assert svc.handle_invoice_paid(_Db(), paid) == "resumed"
+    assert acct.status == SweepSetterStatus.LIVE
+    assert calls[:2] == [("pause", 4), ("resume", 4)]
+    # A routine renewal on a live client does nothing.
+    assert svc.handle_invoice_paid(_Db(), {"subscription": "sub_1"}) == "ignored"
+
+
+def test_unknown_subscription_ignored(calls, monkeypatch):
+    monkeypatch.setattr(svc, "_account_by_subscription", lambda db, sid: None)
+    assert svc.handle_payment_failed(_Db(), {"subscription": "sub_other"}) == "ignored"
+    assert svc.handle_subscription_deleted(_Db(), {"id": "sub_other"}) == "ignored"
+    assert calls == []
+
+
+def test_subscription_deleted_deletes_client(calls, monkeypatch):
+    acct = _acct(SweepSetterStatus.LIVE)
+    monkeypatch.setattr(svc, "_account_by_subscription", lambda db, sid: acct)
+    assert svc.handle_subscription_deleted(_Db(), {"id": "sub_1"}) == "cancelled"
+    assert acct.status == SweepSetterStatus.CANCELLED and acct.partner_client_id is None
+    assert ("delete", 4) in calls and ("disconnect", ORG_ID) in calls
+
+
+def test_refresh_moves_provisioning_to_live(calls, monkeypatch):
+    acct = _acct(SweepSetterStatus.PROVISIONING)
+    monkeypatch.setattr(svc.partner, "get_client", lambda cid: {"id": cid, "status": "live"})
+    svc.refresh_account(_Db(), acct, force=True)
+    assert acct.status == SweepSetterStatus.LIVE and ("connect", 4, "k.sweepai.site") in calls
+
+
+def test_refresh_throttled(calls, monkeypatch):
+    acct = _acct(SweepSetterStatus.PROVISIONING)
+    acct.last_checked_at = datetime.utcnow()
+    monkeypatch.setattr(svc.partner, "get_client", lambda cid: pytest.fail("should not poll"))
+    svc.refresh_account(_Db(), acct)
+
+
+# ---------------------------------------------------------------- KPI sync partner mode
+
+
+def test_partner_source_parse():
+    assert partner_client_id_from_source("partner:42") == 42
+    assert partner_client_id_from_source("knight") is None
+    assert partner_client_id_from_source("partner:x") is None
+
+
+def test_sync_uses_partner_api(monkeypatch):
+    tok = SimpleNamespace(org_id=ORG_ID, last_sync_at=datetime(2026, 11, 29), access_token="enc")
+    monkeypatch.setattr(cs, "get_closeloop_token", lambda db, org_id: tok)
+    monkeypatch.setattr(cs, "token_subdomain", lambda row: "partner:42")
+    seen = []
+
+    def get_stats(cid, start=None, end=None):
+        seen.append(cid)
+        leads = 1 if start == end == date(2026, 11, 30) else 0
+        return dict(total_leads=leads, ai_active=0, handed_off=0, invited=0, booked=0,
+                    showed_up=0, conversations=0, closed=0, lead_quality=None)
+
+    monkeypatch.setattr(partner, "get_stats", get_stats)
+
+    class _Q:
+        def filter(self, *_):
+            return self
+
+        def all(self):
+            return []
+
+    db = SimpleNamespace(query=lambda m: _Q(), add=lambda r: None, commit=lambda: None, rollback=lambda: None)
+    out = cs.sync_closeloop_for_org(db, ORG_ID, today=date(2026, 11, 30), sleep=lambda s: None)
+    assert out["days_written"] == 1
+    assert seen and all(c == 42 for c in seen)
+
+
+# ---------------------------------------------------------------- webhook route
+
+
+class _Req:
+    def __init__(self, body: bytes, headers):
+        self._body = body
+        self.headers = headers
+
+    async def body(self):
+        return self._body
+
+
+def _signed(payload: dict, secret: str):
+    body = json.dumps(payload).encode()
+    ts = int(time.time())
+    sig = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    return body, {"stripe-signature": f"t={ts},v1={sig}"}
+
+
+def test_webhook_requires_secret(monkeypatch):
+    monkeypatch.setattr(api.settings, "SWEEP_SETTER_STRIPE_WEBHOOK_SECRET", None, raising=False)
+    resp = asyncio.run(api.sweep_setter_stripe_webhook(_Req(b"{}", {"stripe-signature": "x"}), db=None))
+    assert resp.status_code == 503
+
+
+def test_webhook_rejects_bad_signature(monkeypatch):
+    monkeypatch.setattr(api.settings, "SWEEP_SETTER_STRIPE_WEBHOOK_SECRET", "whsec_test", raising=False)
+    body, headers = _signed({"id": "evt_1", "type": "x", "data": {"object": {}}}, "whsec_other")
+    resp = asyncio.run(api.sweep_setter_stripe_webhook(_Req(body, headers), db=None))
+    assert resp.status_code == 400
+
+
+def test_webhook_dispatches_verified_event(monkeypatch):
+    pytest.importorskip("stripe")
+    monkeypatch.setattr(api.settings, "SWEEP_SETTER_STRIPE_WEBHOOK_SECRET", "whsec_test", raising=False)
+    got = {}
+
+    def handler(db, obj):
+        got["obj"] = obj
+        return "provisioning"
+
+    monkeypatch.setitem(svc.STRIPE_HANDLERS, "checkout.session.completed", handler)
+    payload = {"id": "evt_1", "object": "event", "type": "checkout.session.completed",
+               "data": {"object": {"id": "cs_1", "object": "checkout.session", "client_reference_id": str(ORG_ID)}}}
+    body, headers = _signed(payload, "whsec_test")
+    resp = asyncio.run(api.sweep_setter_stripe_webhook(_Req(body, headers), db=None))
+    assert resp.status_code == 200
+    assert got["obj"]["client_reference_id"] == str(ORG_ID)
