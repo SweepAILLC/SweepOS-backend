@@ -21,6 +21,14 @@ Default arguments reproduce POST /funnels/leads exactly. GHL callers pass
   genuine returning-lead opt-in: it does move the captured-at timestamp and
   does queue a notification. This holds for POST /funnels/leads directly as
   well as the GHL/webhook paths.
+
+Abandoned-form captures (``FunnelLeadIn.partial``): a page can post a lead before
+the visitor submits (e.g. on blur of a valid email). It is stored like any other
+capture and listed on the Leads tab, but a client created this way carries
+``prospect.opt_in_pending`` and is left out of opt-in counts until a non-partial
+submission arrives. Partials ping Discord only ("New lead (partial)", once per
+capture) and never enter the lead digest; the submission that completes them
+sends the normal notification.
 """
 from __future__ import annotations
 
@@ -312,6 +320,9 @@ def _lead_stage(client: Client, lead: FunnelLeadIn) -> str:
     notifies at most once per capture so a multi-step form pings when it starts
     and again when it finishes.
     """
+    if lead.partial:
+        # Not submitted yet, however much of the form is filled in.
+        return "partial"
     has_email = bool((client.email or "").strip())
     has_phone = bool((client.phone or "").strip())
     prospect = client.meta.get("prospect") if isinstance(client.meta, dict) else None
@@ -336,6 +347,34 @@ def _record_notified_stage(db: Session, client: Client, stage: str) -> None:
     client.meta = {**meta, "prospect": prospect}
     flag_modified(client, "meta")
     db.commit()
+
+
+# Set on every partial arrival, cleared by the next non-partial one.
+PARTIAL_PENDING_KEY = "partial_pending"
+# Set only on a client that a partial created; opt-in counts skip it until cleared.
+OPT_IN_PENDING_KEY = "opt_in_pending"
+
+
+def _prospect_of(client: Client) -> Dict[str, Any]:
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    prospect = meta.get("prospect")
+    return prospect if isinstance(prospect, dict) else {}
+
+
+def _set_pending_flags(client: Client, *, partial: bool, opt_in_pending: Optional[bool] = None) -> None:
+    """Stamp or clear the partial markers on meta.prospect (None leaves opt_in_pending alone)."""
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    prospect = dict(meta.get("prospect") or {})
+    if partial:
+        prospect[PARTIAL_PENDING_KEY] = True
+    else:
+        prospect.pop(PARTIAL_PENDING_KEY, None)
+    if opt_in_pending is True:
+        prospect[OPT_IN_PENDING_KEY] = True
+    elif opt_in_pending is False:
+        prospect.pop(OPT_IN_PENDING_KEY, None)
+    client.meta = {**meta, "prospect": prospect}
+    flag_modified(client, "meta")
 
 
 def _can_reattribute(client: Client) -> bool:
@@ -433,6 +472,12 @@ def upsert_funnel_lead(
         )
         # Read before the merge below fills in email/phone.
         gains_contact = _gains_contact(client, email, phone)
+        # Prior partial markers, read before _apply_prospect_meta restamps prospect.
+        prior = _prospect_of(client)
+        had_partial = prior.get(PARTIAL_PENDING_KEY) is True
+        was_opt_in_pending = prior.get(OPT_IN_PENDING_KEY) is True
+        # A submission finishing an abandoned-form capture of this same funnel.
+        completing = (not lead.partial) and had_partial and prior.get("funnel_id") == str(funnel.id)
 
         if first_name is not None and first_name:
             client.first_name = first_name
@@ -475,6 +520,14 @@ def upsert_funnel_lead(
             client.source_funnel_id = funnel.id
             tagged_now = True
 
+        if lead.partial:
+            _set_pending_flags(client, partial=True)
+        elif had_partial or was_opt_in_pending:
+            _set_pending_flags(client, partial=False, opt_in_pending=False if was_opt_in_pending else None)
+            if was_opt_in_pending and client.opted_in_at is None:
+                # The opt-in counts from the real submission, not the abandoned capture.
+                client.opted_in_at = captured_at
+
         from app.services.client_automation import (
             apply_automatic_lifecycle_for_client,
             apply_funnel_lead_lifecycle,
@@ -504,7 +557,22 @@ def upsert_funnel_lead(
             # A fresh capture notifies at its stage. Within one capture, only a
             # step up (partial -> complete) notifies again, Discord only.
             prior_rank = 0 if not duplicate else _notified_rank(client, funnel)
-            if not duplicate or gains_contact:
+            if lead.partial:
+                # Abandoned form: one Discord heads-up per capture, no digest row.
+                if not duplicate:
+                    _notify(
+                        db, client=client, funnel=funnel, lead=lead, is_new_client=False,
+                        stage="partial", discord_only=True,
+                    )
+                    _record_notified_stage(db, client, "partial")
+            elif completing:
+                # The submission behind an earlier partial: the real opt-in notification.
+                _notify(
+                    db, client=client, funnel=funnel, lead=lead,
+                    is_new_client=was_opt_in_pending or gains_contact, stage=stage,
+                )
+                _record_notified_stage(db, client, stage)
+            elif not duplicate or gains_contact:
                 _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=gains_contact, stage=stage)
                 _record_notified_stage(db, client, stage)
             elif _STAGE_RANK[stage] > prior_rank:
@@ -540,12 +608,17 @@ def upsert_funnel_lead(
     _apply_prospect_meta(
         client, funnel, lead, utm, captured_at, ghl_contact_id, external_id, contact_ref
     )
+    if lead.partial:
+        _set_pending_flags(client, partial=True, opt_in_pending=True)
     db.add(client)
     db.commit()
     db.refresh(client)
     invalidate_health_score_cache(db, client.id, org_id)
     if notify:
         stage = _lead_stage(client, lead)
-        _notify(db, client=client, funnel=funnel, lead=lead, is_new_client=True, stage=stage)
+        _notify(
+            db, client=client, funnel=funnel, lead=lead, is_new_client=True,
+            stage=stage, discord_only=lead.partial,
+        )
         _record_notified_stage(db, client, stage)
     return FunnelLeadResult(client=client, created=True, tagged_now=True)

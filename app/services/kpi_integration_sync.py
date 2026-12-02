@@ -375,6 +375,8 @@ def collect_funnel_facts(
             Client.source_funnel_id,
             Client.created_at,
             Client.opted_in_at,
+            # Set while a client exists only from an abandoned-form partial capture.
+            Client.meta["prospect"]["opt_in_pending"].as_string(),
         )
         .filter(Client.org_id == org_id)
         .all()
@@ -382,7 +384,7 @@ def collect_funnel_facts(
     scope_ids: Optional[Set[uuid.UUID]] = None
     if channel in ("organic", "paid") or funnel_id is not None:
         scope_ids = set()
-        for cid, ch, fid, _created, _opted in client_rows:
+        for cid, ch, fid, _created, _opted, _pending in client_rows:
             if funnel_id is not None and fid != funnel_id:
                 continue
             if channel == "paid" and ch != "paid":
@@ -396,7 +398,10 @@ def collect_funnel_facts(
 
     opt_ins: Dict[uuid.UUID, datetime] = {}
     if channel != "organic":
-        for cid, ch, _fid, created, opted in client_rows:
+        for cid, ch, _fid, created, opted, pending in client_rows:
+            if pending == "true":
+                # Abandoned form, never submitted: captured, but not an opt-in yet.
+                continue
             # A lead tagged after its row existed (GHL sync, re-attribution) opted in at
             # opted_in_at, not when the row was created.
             opted_utc = _ensure_utc(opted or created)
