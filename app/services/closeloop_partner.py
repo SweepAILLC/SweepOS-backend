@@ -138,6 +138,25 @@ def parse_partner_stats(data: Dict[str, Any]) -> Dict[str, Any]:
         out[k] = max(0, int(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
     q = src.get("lead_quality")
     out["lead_quality"] = float(q) if isinstance(q, (int, float)) and not isinstance(q, bool) else None
+    usage = src.get("ai_usage") if isinstance(src.get("ai_usage"), dict) else data.get("ai_usage")
+    out["ai_usage"] = parse_ai_usage(usage)
+    return out
+
+
+AI_USAGE_COUNT_KEYS = ("calls", "input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens")
+
+
+def _num(v: Any) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def parse_ai_usage(raw: Any) -> Optional[Dict[str, Any]]:
+    """`ai_usage` block: call/token counts + estimated_cost_usd. None when absent."""
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, Any] = {k: max(0, int(_num(raw.get(k)) or 0)) for k in AI_USAGE_COUNT_KEYS}
+    cost = _num(raw.get("estimated_cost_usd"))
+    out["estimated_cost_usd"] = round(max(0.0, cost), 4) if cost is not None else None
     return out
 
 

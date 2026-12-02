@@ -342,3 +342,75 @@ def test_webhook_dispatches_verified_event(monkeypatch):
     resp = asyncio.run(api.sweep_setter_stripe_webhook(_Req(body, headers), db=None))
     assert resp.status_code == 200
     assert got["obj"]["client_reference_id"] == str(ORG_ID)
+
+
+# ---------------------------------------------------------------- ai_usage + owner preview
+
+
+def test_parse_ai_usage():
+    stats = partner.parse_partner_stats({
+        "total_leads": 3,
+        "ai_usage": {"calls": 1234, "input_tokens": 10, "output_tokens": 5, "cache_write_tokens": 2,
+                     "cache_read_tokens": 7, "estimated_cost_usd": 12.34567},
+    })
+    assert stats["ai_usage"] == {"calls": 1234, "input_tokens": 10, "output_tokens": 5,
+                                 "cache_write_tokens": 2, "cache_read_tokens": 7, "estimated_cost_usd": 12.3457}
+    assert partner.parse_partner_stats({"total_leads": 1})["ai_usage"] is None
+    # Top-level ai_usage next to a nested stats block.
+    nested = partner.parse_partner_stats({"stats": {"total_leads": 1}, "ai_usage": {"calls": 2}})
+    assert nested["ai_usage"]["calls"] == 2 and nested["ai_usage"]["estimated_cost_usd"] is None
+
+
+class _Rows:
+    def filter(self, *_):
+        return self
+
+    def all(self):
+        return []
+
+
+@pytest.fixture
+def dash(monkeypatch):
+    monkeypatch.setattr(api, "_org_today", lambda db, org_id: date(2026, 12, 1))
+    monkeypatch.setattr(api, "_org_id", lambda user: ORG_ID)
+    api._stats_cache.clear()
+    return SimpleNamespace(query=lambda *a: _Rows())
+
+
+def test_dashboard_requires_live_or_owner(dash, monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: False)
+    with pytest.raises(HTTPException) as e:
+        api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+    assert e.value.status_code == 409
+
+
+def test_owner_preview_sample_when_nothing_connected(dash, monkeypatch):
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
+    out = api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+    assert out.source == "sample" and len(out.series) == 30 and out.ai_usage.calls > 0
+
+
+def test_owner_preview_uses_public_closeloop(dash, monkeypatch):
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: object())
+    monkeypatch.setattr(api, "token_subdomain", lambda tok: "knight")
+    monkeypatch.setattr(api, "fetch_stats", lambda sub, start=None, end=None: dict(
+        total_leads=50, ai_active=1, handed_off=2, invited=6, booked=3, showed_up=1, conversations=9, lead_quality=4.0))
+    out = api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+    assert out.source == "closeloop" and out.total_leads == 50 and out.ai_usage is None
+    assert [s.count for s in out.stages] == [6, 3, 1, 0]
+
+
+def test_live_dashboard_returns_ai_usage(dash, monkeypatch):
+    acct = _acct(SweepSetterStatus.LIVE, cid=8)
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: acct)
+    monkeypatch.setattr(api.partner, "get_stats", lambda cid, start=None, end=None: partner.parse_partner_stats(
+        {"total_leads": 4, "closed": 1, "ai_usage": {"calls": 9, "estimated_cost_usd": 1.5}}))
+    out = api.get_dashboard(days=7, db=dash, current_user=SimpleNamespace())
+    assert out.source == "partner" and out.ai_usage.calls == 9 and out.ai_usage.estimated_cost_usd == 1.5

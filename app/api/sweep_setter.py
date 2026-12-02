@@ -11,21 +11,27 @@ import logging
 import time
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db, require_admin_or_owner
+from app.api.deps import get_current_user, get_db, require_admin_or_owner, user_is_system_owner
 from app.core.config import settings
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.sweep_setter_account import SweepSetterStatus
 from app.models.user import User
 from app.services import closeloop_partner as partner
 from app.services import sweep_setter as svc
-from app.services.closeloop_client import CloseloopApiError
+from app.services.closeloop_client import (
+    CloseloopApiError,
+    fetch_stats,
+    get_closeloop_token,
+    partner_client_id_from_source,
+    token_subdomain,
+)
 from app.services.kpi_org_totals import DM_SOURCE_CLOSELOOP
 from app.services.org_user_context import user_can_manage_org_integrations
 
@@ -34,7 +40,7 @@ router = APIRouter()
 webhook_router = APIRouter()
 
 _STATS_CACHE_TTL = 300.0
-_stats_cache: Dict[Tuple[str, int, str, str], Tuple[float, Dict[str, Any]]] = {}
+_stats_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
 
 
 def _org_id(user: User) -> uuid.UUID:
@@ -52,6 +58,8 @@ class SweepSetterStatusResponse(BaseModel):
     customer_email: Optional[str] = None
     # Admin/owner: may buy, and may open the setup link.
     can_manage: bool = False
+    # Sweep platform owner: sees the dashboard without buying (preview).
+    can_preview: bool = False
 
 
 class Stage(BaseModel):
@@ -65,6 +73,15 @@ class SeriesPoint(BaseModel):
     leads: int
 
 
+class AiUsage(BaseModel):
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+    estimated_cost_usd: Optional[float] = None
+
+
 class SweepSetterDashboardResponse(BaseModel):
     start: str
     end: str
@@ -75,6 +92,17 @@ class SweepSetterDashboardResponse(BaseModel):
     ai_active: int = 0
     conversations: int = 0
     handed_off: int = 0
+    ai_usage: Optional[AiUsage] = None
+    # partner = this org's SWEEP Setter; closeloop = its public Closeloop dashboard
+    # (owner preview); sample = illustrative numbers (owner preview, nothing connected).
+    source: str = "partner"
+
+
+def _can_preview(user: User, db: Session) -> bool:
+    try:
+        return bool(user_is_system_owner(user, db))
+    except Exception:
+        return False
 
 
 @router.get("/status", response_model=SweepSetterStatusResponse)
@@ -91,6 +119,7 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
         client_reference_id=str(org_id),
         customer_email=getattr(current_user, "email", None),
         can_manage=user_can_manage_org_integrations(current_user, db),
+        can_preview=_can_preview(current_user, db),
     )
 
 
@@ -100,13 +129,13 @@ def _org_today(db: Session, org_id: uuid.UUID) -> date:
     return datetime.now(org_tz(db, org_id)).date()
 
 
-def _cached_stats(org_id: uuid.UUID, client_id: int, start: date, end: date) -> Dict[str, Any]:
-    key = (str(org_id), client_id, start.isoformat(), end.isoformat())
+def _cached_stats(source: str, fetch: Callable[[], Dict[str, Any]], start: date, end: date) -> Dict[str, Any]:
+    key = (source, start.isoformat(), end.isoformat())
     hit = _stats_cache.get(key)
     now = time.monotonic()
     if hit and now - hit[0] < _STATS_CACHE_TTL:
         return hit[1]
-    stats = partner.get_stats(client_id, start=start, end=end)
+    stats = fetch()
     _stats_cache[key] = (now, stats)
     if len(_stats_cache) > 500:
         for k, (ts, _) in list(_stats_cache.items()):
@@ -122,17 +151,37 @@ def get_dashboard(
     current_user: User = Depends(get_current_user),
 ):
     org_id = _org_id(current_user)
-    acct = svc.get_account(db, org_id)
-    if acct is None or acct.partner_client_id is None or acct.status not in (
-        SweepSetterStatus.LIVE,
-        SweepSetterStatus.PAUSED,
-    ):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SWEEP Setter is not live for this organization.")
-
     end = _org_today(db, org_id)
     start = end - timedelta(days=days - 1)
+    acct = svc.get_account(db, org_id)
+    live = (
+        acct is not None
+        and acct.partner_client_id is not None
+        and acct.status in (SweepSetterStatus.LIVE, SweepSetterStatus.PAUSED)
+    )
+    if live:
+        source = "partner"
+        cid = acct.partner_client_id
+        key = f"partner:{cid}"
+        fetch = lambda: partner.get_stats(cid, start=start, end=end)  # noqa: E731
+    elif _can_preview(current_user, db):
+        # Owner preview: the org's own Closeloop connection if it has one, else sample data.
+        tok = get_closeloop_token(db, org_id)
+        if tok is None:
+            return _sample_dashboard(start, days)
+        src = token_subdomain(tok)
+        pid = partner_client_id_from_source(src)
+        source = "partner" if pid is not None else "closeloop"
+        key = src
+        if pid is not None:
+            fetch = lambda: partner.get_stats(pid, start=start, end=end)  # noqa: E731
+        else:
+            fetch = lambda: {**fetch_stats(src, start=start, end=end), "closed": 0, "ai_usage": None}  # noqa: E731
+    else:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SWEEP Setter is not live for this organization.")
+
     try:
-        stats = _cached_stats(org_id, acct.partner_client_id, start, end)
+        stats = _cached_stats(key, fetch, start, end)
     except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
         logger.warning("sweep setter stats failed org=%s: %s", org_id, e)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not load SWEEP Setter stats.") from e
@@ -169,6 +218,48 @@ def get_dashboard(
         ai_active=stats["ai_active"],
         conversations=stats["conversations"],
         handed_off=stats["handed_off"],
+        ai_usage=AiUsage(**stats["ai_usage"]) if stats.get("ai_usage") else None,
+        source=source,
+    )
+
+
+def _sample_dashboard(start: date, days: int) -> SweepSetterDashboardResponse:
+    """Illustrative numbers for an owner previewing an org with nothing connected."""
+    import math
+
+    series = []
+    for i in range(days):
+        v = 30 + 14 * math.sin(i / 9.0) + 8 * math.sin(i / 3.7 + 1)
+        series.append(SeriesPoint(date=(start + timedelta(days=i)).isoformat(), leads=max(0, int(round(v)))))
+    total = sum(p.leads for p in series)
+    invited = int(total * 0.12)
+    booked = int(invited * 0.35)
+    showed = int(booked * 0.6)
+    closed = int(showed * 0.38)
+    return SweepSetterDashboardResponse(
+        start=start.isoformat(),
+        end=series[-1].date if series else start.isoformat(),
+        total_leads=total,
+        stages=[
+            Stage(key="invited", label="Invited", count=invited),
+            Stage(key="booked", label="Booked", count=booked),
+            Stage(key="showed_up", label="Showed Up", count=showed),
+            Stage(key="closed", label="Closed", count=closed),
+        ],
+        series=series,
+        lead_quality=4.6,
+        ai_active=int(total * 0.4),
+        conversations=int(total * 0.55),
+        handed_off=int(total * 0.05),
+        ai_usage=AiUsage(
+            calls=total * 6,
+            input_tokens=total * 6 * 2100,
+            output_tokens=total * 6 * 90,
+            cache_write_tokens=total * 6 * 300,
+            cache_read_tokens=total * 6 * 1800,
+            estimated_cost_usd=round(total * 6 * 0.0021, 2),
+        ),
+        source="sample",
     )
 
 
