@@ -353,3 +353,58 @@ def test_ghl_contact_lookup_is_org_scoped():
     compiled = str(contact_clause.compile(compile_kwargs={"literal_binds": True}))
     assert "ghl_contact_id" in compiled
     assert fl.find_client_by_ghl_contact_id(db, ORG, "") is None
+
+
+class TestPartialCapture:
+    """FunnelLeadIn.partial: abandoned-form captures before the visitor submits."""
+
+    def test_new_partial_is_pending_and_pings_discord_only(self):
+        f = _funnel()
+        with _env() as notify:
+            r = fl.upsert_funnel_lead(MagicMock(), f, _lead(f, email="new@example.com", partial=True))
+        prospect = r.client.meta["prospect"]
+        assert prospect[fl.PARTIAL_PENDING_KEY] is True and prospect[fl.OPT_IN_PENDING_KEY] is True
+        assert r.client.opted_in_at is None
+        notify.assert_called_once()
+        assert notify.call_args.kwargs["discord_only"] is True
+        assert notify.call_args.kwargs["stage"] == "partial"
+
+    def test_second_partial_with_phone_stays_quiet(self):
+        f = _funnel()
+        existing = _client(source_channel="paid", source_funnel_id=f.id, meta={"prospect": {
+            "funnel_id": str(f.id), "captured_at": datetime.now(timezone.utc).isoformat(),
+            "notified_stage": "partial", fl.PARTIAL_PENDING_KEY: True, fl.OPT_IN_PENDING_KEY: True,
+        }})
+        with _env(by_email=existing) as notify:
+            r = fl.upsert_funnel_lead(
+                MagicMock(), f, _lead(f, email="ada@example.com", phone="5551234567", partial=True)
+            )
+        notify.assert_not_called()  # email + phone typed is still not a submitted form
+        assert r.client.meta["prospect"][fl.OPT_IN_PENDING_KEY] is True
+
+    def test_submit_completes_the_partial(self):
+        f = _funnel()
+        existing = _client(source_channel="paid", source_funnel_id=f.id, phone="5551234567", meta={"prospect": {
+            "funnel_id": str(f.id), "captured_at": datetime.now(timezone.utc).isoformat(),
+            "notified_stage": "partial", fl.PARTIAL_PENDING_KEY: True, fl.OPT_IN_PENDING_KEY: True,
+        }})
+        with _env(by_email=existing) as notify:
+            r = fl.upsert_funnel_lead(MagicMock(), f, _lead(f, email="ada@example.com", phone="5551234567"))
+        prospect = r.client.meta["prospect"]
+        assert fl.PARTIAL_PENDING_KEY not in prospect and fl.OPT_IN_PENDING_KEY not in prospect
+        assert r.client.opted_in_at is not None  # counts from the submission
+        notify.assert_called_once()
+        kw = notify.call_args.kwargs
+        assert kw.get("discord_only", False) is False and kw["stage"] == "complete" and kw["is_new_client"] is True
+
+    def test_partial_never_uncounts_an_earlier_opt_in(self):
+        f = _funnel()
+        opted = datetime(2026, 8, 1, tzinfo=timezone.utc)
+        existing = _client(source_channel="paid", source_funnel_id=f.id, opted_in_at=opted, meta={"prospect": {
+            "funnel_id": str(f.id), "captured_at": opted.isoformat(),
+        }})
+        with _env(by_email=existing) as notify:
+            r = fl.upsert_funnel_lead(MagicMock(), f, _lead(f, email="ada@example.com", partial=True))
+        assert fl.OPT_IN_PENDING_KEY not in r.client.meta["prospect"]
+        assert r.client.opted_in_at == opted
+        assert notify.call_args.kwargs["discord_only"] is True
