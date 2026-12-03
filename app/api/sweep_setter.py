@@ -123,6 +123,23 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
     )
 
 
+MAX_RANGE_DAYS = 366
+
+
+def _resolve_window(start: Optional[date], end: Optional[date], days: int, today: date) -> Tuple[date, date, int]:
+    """Inclusive window from the page's date range (start/end) or the legacy `days`."""
+    end = end or today
+    start = start or end - timedelta(days=days - 1)
+    if start > end:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="start must be on or before end.")
+    span = (end - start).days + 1
+    if span > MAX_RANGE_DAYS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Date range can be at most {MAX_RANGE_DAYS} days."
+        )
+    return start, end, span
+
+
 def _org_today(db: Session, org_id: uuid.UUID) -> date:
     from app.services.date_window import org_tz
 
@@ -146,13 +163,14 @@ def _cached_stats(source: str, fetch: Callable[[], Dict[str, Any]], start: date,
 
 @router.get("/dashboard", response_model=SweepSetterDashboardResponse)
 def get_dashboard(
-    days: int = Query(90, ge=1, le=366),
+    start: Optional[date] = Query(None, description="Inclusive YYYY-MM-DD (the tab's date range)"),
+    end: Optional[date] = Query(None, description="Inclusive YYYY-MM-DD; defaults to today (org timezone)"),
+    days: int = Query(90, ge=1, le=MAX_RANGE_DAYS, description="Used only when start is omitted"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     org_id = _org_id(current_user)
-    end = _org_today(db, org_id)
-    start = end - timedelta(days=days - 1)
+    start, end, days = _resolve_window(start, end, days, _org_today(db, org_id))
     acct = svc.get_account(db, org_id)
     live = (
         acct is not None

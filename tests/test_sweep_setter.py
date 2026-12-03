@@ -383,7 +383,7 @@ def test_dashboard_requires_live_or_owner(dash, monkeypatch):
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
     monkeypatch.setattr(api, "_can_preview", lambda user, db: False)
     with pytest.raises(HTTPException) as e:
-        api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+        api.get_dashboard(start=None, end=None, days=30, db=dash, current_user=SimpleNamespace())
     assert e.value.status_code == 409
 
 
@@ -391,7 +391,7 @@ def test_owner_preview_sample_when_nothing_connected(dash, monkeypatch):
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
     monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
     monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
-    out = api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+    out = api.get_dashboard(start=None, end=None, days=30, db=dash, current_user=SimpleNamespace())
     assert out.source == "sample" and len(out.series) == 30 and out.ai_usage.calls > 0
 
 
@@ -402,7 +402,7 @@ def test_owner_preview_uses_public_closeloop(dash, monkeypatch):
     monkeypatch.setattr(api, "token_subdomain", lambda tok: "knight")
     monkeypatch.setattr(api, "fetch_stats", lambda sub, start=None, end=None: dict(
         total_leads=50, ai_active=1, handed_off=2, invited=6, booked=3, showed_up=1, conversations=9, lead_quality=4.0))
-    out = api.get_dashboard(days=30, db=dash, current_user=SimpleNamespace())
+    out = api.get_dashboard(start=None, end=None, days=30, db=dash, current_user=SimpleNamespace())
     assert out.source == "closeloop" and out.total_leads == 50 and out.ai_usage is None
     assert [s.count for s in out.stages] == [6, 3, 1, 0]
 
@@ -412,5 +412,31 @@ def test_live_dashboard_returns_ai_usage(dash, monkeypatch):
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: acct)
     monkeypatch.setattr(api.partner, "get_stats", lambda cid, start=None, end=None: partner.parse_partner_stats(
         {"total_leads": 4, "closed": 1, "ai_usage": {"calls": 9, "estimated_cost_usd": 1.5}}))
-    out = api.get_dashboard(days=7, db=dash, current_user=SimpleNamespace())
+    out = api.get_dashboard(start=None, end=None, days=7, db=dash, current_user=SimpleNamespace())
     assert out.source == "partner" and out.ai_usage.calls == 9 and out.ai_usage.estimated_cost_usd == 1.5
+
+
+def test_dashboard_uses_page_date_range(dash, monkeypatch):
+    acct = _acct(SweepSetterStatus.LIVE, cid=8)
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: acct)
+    seen = {}
+
+    def get_stats(cid, start=None, end=None):
+        seen.update(start=start, end=end)
+        return partner.parse_partner_stats({"total_leads": 1})
+
+    monkeypatch.setattr(api.partner, "get_stats", get_stats)
+    out = api.get_dashboard(start=date(2026, 11, 1), end=date(2026, 11, 30), days=90, db=dash,
+                            current_user=SimpleNamespace())
+    assert seen == {"start": date(2026, 11, 1), "end": date(2026, 11, 30)}
+    assert len(out.series) == 30 and out.series[0].date == "2026-11-01"
+
+
+def test_dashboard_rejects_bad_window():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException):
+        api._resolve_window(date(2026, 12, 2), date(2026, 12, 1), 90, date(2026, 12, 3))
+    with pytest.raises(HTTPException):
+        api._resolve_window(date(2025, 1, 1), date(2026, 12, 1), 90, date(2026, 12, 3))
+    assert api._resolve_window(None, None, 7, date(2026, 12, 3)) == (date(2026, 11, 27), date(2026, 12, 3), 7)
