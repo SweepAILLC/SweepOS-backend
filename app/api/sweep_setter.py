@@ -60,6 +60,8 @@ class SweepSetterStatusResponse(BaseModel):
     can_manage: bool = False
     # Sweep platform owner: sees the dashboard without buying (preview).
     can_preview: bool = False
+    # The setter's own conversation dashboard (sign-in required there).
+    dashboard_url: Optional[str] = None
 
 
 class Stage(BaseModel):
@@ -120,7 +122,17 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
         customer_email=getattr(current_user, "email", None),
         can_manage=user_can_manage_org_integrations(current_user, db),
         can_preview=_can_preview(current_user, db),
+        dashboard_url=_dashboard_url(db, org_id, acct),
     )
+
+
+def _dashboard_url(db: Session, org_id: uuid.UUID, acct: Any) -> Optional[str]:
+    """This org's setter, or else its public Closeloop dashboard (owner preview source)."""
+    if acct is not None and acct.status != SweepSetterStatus.CANCELLED:
+        return f"https://{svc.client_host(acct.slug)}"
+    tok = get_closeloop_token(db, org_id)
+    host = getattr(tok, "account_id", None) if tok is not None else None
+    return f"https://{host}" if host else None
 
 
 MAX_RANGE_DAYS = 366
@@ -296,6 +308,29 @@ def create_setup_link(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not create a setup link.") from e
     if not url:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Closeloop returned no setup link.")
+    return {"url": url}
+
+
+@router.post("/login-link")
+def create_login_link(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin_or_owner),
+):
+    """One-click (2-minute) sign-in to the org's own conversation dashboard."""
+    acct = svc.get_account(db, _org_id(current_user))
+    if acct is None or acct.partner_client_id is None or acct.status not in (
+        SweepSetterStatus.LIVE,
+        SweepSetterStatus.PAUSED,
+    ):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SWEEP Setter is not live for this organization.")
+    try:
+        url = partner.login_link(acct.partner_client_id)
+    except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
+        logger.warning("sweep setter login link failed org=%s: %s", acct.org_id, e)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not open the conversation dashboard.") from e
+    if not url:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Closeloop returned no login link.")
+    logger.info("sweep setter login link issued org=%s user=%s", acct.org_id, getattr(current_user, "id", None))
     return {"url": url}
 
 

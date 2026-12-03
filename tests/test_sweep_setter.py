@@ -440,3 +440,29 @@ def test_dashboard_rejects_bad_window():
     with pytest.raises(HTTPException):
         api._resolve_window(date(2025, 1, 1), date(2026, 12, 1), 90, date(2026, 12, 3))
     assert api._resolve_window(None, None, 7, date(2026, 12, 3)) == (date(2026, 11, 27), date(2026, 12, 3), 7)
+
+
+def test_login_link_parses_and_requires_live(monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(partner, "_request", lambda method, path, **kw: {"login_url": "https://k.sweepai.site/x"})
+    assert partner.login_link(4) == "https://k.sweepai.site/x"
+    monkeypatch.setattr(partner, "_request", lambda method, path, **kw: {"url": "http://insecure"})
+    assert partner.login_link(4) is None
+
+    monkeypatch.setattr(api, "_org_id", lambda user: ORG_ID)
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: _acct(SweepSetterStatus.PROVISIONING))
+    with pytest.raises(HTTPException) as e:
+        api.create_login_link(db=None, current_user=SimpleNamespace())
+    assert e.value.status_code == 409
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: _acct(SweepSetterStatus.LIVE))
+    monkeypatch.setattr(api.partner, "login_link", lambda cid: "https://k.sweepai.site/go")
+    assert api.create_login_link(db=None, current_user=SimpleNamespace()) == {"url": "https://k.sweepai.site/go"}
+
+
+def test_dashboard_url(monkeypatch):
+    assert api._dashboard_url(None, ORG_ID, _acct(SweepSetterStatus.LIVE)) == "https://k.sweepai.site"
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: SimpleNamespace(account_id="knight.closeloopdm.com"))
+    assert api._dashboard_url(None, ORG_ID, None) == "https://knight.closeloopdm.com"
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
+    assert api._dashboard_url(None, ORG_ID, _acct(SweepSetterStatus.CANCELLED)) is None

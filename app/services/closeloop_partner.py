@@ -112,13 +112,21 @@ def delete_client(client_id: int) -> Dict[str, Any]:
     return _request("DELETE", f"/clients/{int(client_id)}")
 
 
-def setup_link(client_id: int) -> Optional[str]:
-    """POST /clients/<id>/setup-link: a new 7-day first sign-in link for the customer."""
-    data = _request("POST", f"/clients/{int(client_id)}/setup-link")
-    for k in ("url", "link", "setup_link", "setup_url"):
+def _link_from(data: Dict[str, Any], *keys: str) -> Optional[str]:
+    for k in ("url", "link", *keys):
         if isinstance(data.get(k), str) and data[k].startswith("https://"):
             return data[k]
     return None
+
+
+def setup_link(client_id: int) -> Optional[str]:
+    """POST /clients/<id>/setup-link: a new 7-day first sign-in link for the customer."""
+    return _link_from(_request("POST", f"/clients/{int(client_id)}/setup-link"), "setup_link", "setup_url")
+
+
+def login_link(client_id: int) -> Optional[str]:
+    """POST /clients/<id>/login-link: a 2-minute link straight into the client's dashboard."""
+    return _link_from(_request("POST", f"/clients/{int(client_id)}/login-link"), "login_link", "login_url")
 
 
 def _counts_dict(data: Dict[str, Any]) -> Dict[str, Any]:
