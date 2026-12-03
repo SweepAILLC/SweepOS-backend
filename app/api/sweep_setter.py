@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, get_db, require_admin_or_owner, user_is_system_owner
 from app.core.config import settings
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+from app.models.organization import Organization
 from app.models.sweep_setter_account import SweepSetterStatus
 from app.models.user import User
 from app.services import closeloop_partner as partner
@@ -64,6 +65,8 @@ class SweepSetterStatusResponse(BaseModel):
     dashboard_url: Optional[str] = None
     # Closeloop connected under Integrations: show its dashboard, never the sales page.
     closeloop_connected: bool = False
+    # Started by a platform owner without payment (owner demo); owners may reset it.
+    demo: bool = False
 
 
 class Stage(BaseModel):
@@ -126,6 +129,7 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
         can_preview=_can_preview(current_user, db),
         dashboard_url=_dashboard_url(db, org_id, acct),
         closeloop_connected=get_closeloop_token(db, org_id) is not None,
+        demo=bool(acct is not None and svc.is_unpaid(acct)),
     )
 
 
@@ -335,6 +339,47 @@ def create_login_link(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Closeloop returned no login link.")
     logger.info("sweep setter login link issued org=%s user=%s", acct.org_id, getattr(current_user, "id", None))
     return {"url": url}
+
+
+def _require_owner(user: User, db: Session) -> None:
+    if not _can_preview(user, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Sweep platform owners only.")
+
+
+@router.post("/demo/start")
+def start_demo(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Platform owner: onboard this org for real (partner client), skipping Stripe."""
+    _require_owner(current_user, db)
+    org_id = _org_id(current_user)
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
+    try:
+        acct = svc.start_without_payment(db, org, getattr(current_user, "email", None))
+    except svc.DemoError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    logger.info("sweep setter demo start org=%s user=%s", org_id, getattr(current_user, "id", None))
+    return {"status": acct.status}
+
+
+@router.post("/demo/reset")
+def reset_demo(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Platform owner: delete an unpaid (demo) setter and its partner client."""
+    _require_owner(current_user, db)
+    org_id = _org_id(current_user)
+    acct = svc.get_account(db, org_id)
+    if acct is None:
+        return {"status": None}
+    try:
+        svc.reset_unpaid(db, acct)
+    except svc.DemoError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    except CloseloopApiError as e:
+        logger.warning("sweep setter demo reset failed org=%s: %s", org_id, e)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Closeloop could not delete the client.") from e
+    _stats_cache.clear()
+    logger.info("sweep setter demo reset org=%s user=%s", org_id, getattr(current_user, "id", None))
+    return {"status": None}
 
 
 # ---------------------------------------------------------------------------

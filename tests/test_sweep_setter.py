@@ -104,6 +104,9 @@ class _Db:
     def add(self, row):
         self.added.append(row)
 
+    def delete(self, row):
+        self.deleted = row
+
     def commit(self):
         self.commits += 1
 
@@ -467,3 +470,45 @@ def test_dashboard_url(monkeypatch):
     assert api._dashboard_url(None, ORG_ID, None) == "https://knight.closeloopdm.com"
     monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
     assert api._dashboard_url(None, ORG_ID, _acct(SweepSetterStatus.CANCELLED)) is None
+
+
+# ---------------------------------------------------------------- owner demo (no payment)
+
+
+def test_demo_start_provisions_without_stripe(org, calls, monkeypatch):
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(svc.partner, "create_client", lambda **kw: {"id": 9, "status": "provisioning"})
+    db = _Db(org)
+    acct = svc.start_without_payment(db, org, "owner@example.com")
+    assert acct.status == SweepSetterStatus.PROVISIONING and acct.partner_client_id == 9
+    assert acct.stripe_subscription_id is None and svc.is_unpaid(acct)
+    assert db.added == [acct]
+
+
+def test_demo_start_refused_when_setter_exists(org, calls, monkeypatch):
+    acct = _acct(SweepSetterStatus.LIVE)
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: acct)
+    with pytest.raises(svc.DemoError):
+        svc.start_without_payment(_Db(org), org, None)
+
+
+def test_demo_reset_deletes_client_and_row(calls):
+    acct = SweepSetterAccount(org_id=ORG_ID, slug="k", status=SweepSetterStatus.LIVE, partner_client_id=9)
+    db = _Db()
+    svc.reset_unpaid(db, acct)
+    assert ("delete", 9) in calls and ("disconnect", ORG_ID) in calls and db.deleted is acct
+
+
+def test_demo_reset_never_touches_paid_setter(calls):
+    with pytest.raises(svc.DemoError):
+        svc.reset_unpaid(_Db(), _acct(SweepSetterStatus.LIVE))
+    assert calls == []
+
+
+def test_demo_endpoints_owner_only(monkeypatch):
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: False)
+    user = SimpleNamespace(org_id=ORG_ID, selected_org_id=ORG_ID)
+    for fn in (api.start_demo, api.reset_demo):
+        with pytest.raises(api.HTTPException) as e:
+            fn(db=_Db(), current_user=user)
+        assert e.value.status_code == 403

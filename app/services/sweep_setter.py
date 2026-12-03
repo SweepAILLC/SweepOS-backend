@@ -153,6 +153,57 @@ def refresh_provisioning_accounts(db: Session) -> Dict[str, int]:
     return {"checked": len(rows)}
 
 
+class DemoError(Exception):
+    """Owner demo start/reset refused (the message is safe to show)."""
+
+
+def is_unpaid(acct: SweepSetterAccount) -> bool:
+    """Started by a platform owner without Stripe (no checkout session, no subscription)."""
+    return not acct.stripe_checkout_session_id and not acct.stripe_subscription_id
+
+
+def start_without_payment(db: Session, org: Organization, email: Optional[str]) -> SweepSetterAccount:
+    """Owner demo: run the real onboarding (POST /clients and so on) with no Stripe
+    purchase. Refused when the org already has a setter. Commits."""
+    acct = get_account(db, org.id)
+    if acct is not None and acct.status in (
+        SweepSetterStatus.LIVE,
+        SweepSetterStatus.PAUSED,
+        SweepSetterStatus.PROVISIONING,
+    ):
+        raise DemoError("This organization already has SWEEP Setter.")
+    if acct is not None and not is_unpaid(acct):
+        raise DemoError("This organization has a paid SWEEP Setter record; reset is not available for it.")
+    if acct is None:
+        acct = SweepSetterAccount(org_id=org.id, slug=slug_for_org(org), status=SweepSetterStatus.PROVISIONING)
+        db.add(acct)
+    else:
+        acct.partner_client_id = None
+        acct.status = SweepSetterStatus.PROVISIONING
+    acct.customer_email = email or acct.customer_email
+    db.commit()
+    LOG.info("sweep setter demo started org=%s", org.id)
+    provision(db, acct, org)
+    return acct
+
+
+def reset_unpaid(db: Session, acct: SweepSetterAccount) -> None:
+    """Owner demo: delete the partner client and the account row, so the org is back to
+    the sales page. Never touches a paid setter. Commits."""
+    if not is_unpaid(acct):
+        raise DemoError("Only a setter started without payment can be reset.")
+    if acct.partner_client_id is not None:
+        try:
+            partner.delete_client(acct.partner_client_id)
+        except CloseloopApiError as e:
+            if e.status_code != 404:
+                raise
+    _disconnect_kpi_sync(db, acct.org_id)
+    db.delete(acct)
+    db.commit()
+    LOG.info("sweep setter demo reset org=%s", acct.org_id)
+
+
 # ---------------------------------------------------------------------------
 # Stripe events (Sweep's own Stripe account; the route verifies the signature)
 # ---------------------------------------------------------------------------
