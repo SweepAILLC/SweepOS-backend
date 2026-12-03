@@ -382,6 +382,7 @@ def test_dashboard_requires_live_or_owner(dash, monkeypatch):
 
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
     monkeypatch.setattr(api, "_can_preview", lambda user, db: False)
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
     with pytest.raises(HTTPException) as e:
         api.get_dashboard(start=None, end=None, days=30, db=dash, current_user=SimpleNamespace())
     assert e.value.status_code == 409
@@ -395,9 +396,9 @@ def test_owner_preview_sample_when_nothing_connected(dash, monkeypatch):
     assert out.source == "sample" and len(out.series) == 30 and out.ai_usage.calls > 0
 
 
-def test_owner_preview_uses_public_closeloop(dash, monkeypatch):
+def test_closeloop_integration_shows_dashboard_without_purchase(dash, monkeypatch):
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
-    monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: False)
     monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: object())
     monkeypatch.setattr(api, "token_subdomain", lambda tok: "knight")
     monkeypatch.setattr(api, "fetch_stats", lambda sub, start=None, end=None: dict(

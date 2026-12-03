@@ -62,6 +62,8 @@ class SweepSetterStatusResponse(BaseModel):
     can_preview: bool = False
     # The setter's own conversation dashboard (sign-in required there).
     dashboard_url: Optional[str] = None
+    # Closeloop connected under Integrations: show its dashboard, never the sales page.
+    closeloop_connected: bool = False
 
 
 class Stage(BaseModel):
@@ -95,8 +97,8 @@ class SweepSetterDashboardResponse(BaseModel):
     conversations: int = 0
     handed_off: int = 0
     ai_usage: Optional[AiUsage] = None
-    # partner = this org's SWEEP Setter; closeloop = its public Closeloop dashboard
-    # (owner preview); sample = illustrative numbers (owner preview, nothing connected).
+    # partner = this org's SWEEP Setter; closeloop = its Closeloop integration (public
+    # dashboard); sample = illustrative numbers (owner preview, nothing connected).
     source: str = "partner"
 
 
@@ -123,6 +125,7 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
         can_manage=user_can_manage_org_integrations(current_user, db),
         can_preview=_can_preview(current_user, db),
         dashboard_url=_dashboard_url(db, org_id, acct),
+        closeloop_connected=get_closeloop_token(db, org_id) is not None,
     )
 
 
@@ -194,11 +197,8 @@ def get_dashboard(
         cid = acct.partner_client_id
         key = f"partner:{cid}"
         fetch = lambda: partner.get_stats(cid, start=start, end=end)  # noqa: E731
-    elif _can_preview(current_user, db):
-        # Owner preview: the org's own Closeloop connection if it has one, else sample data.
-        tok = get_closeloop_token(db, org_id)
-        if tok is None:
-            return _sample_dashboard(start, days)
+    elif (tok := get_closeloop_token(db, org_id)) is not None:
+        # Closeloop already connected under Integrations: its numbers, no purchase needed.
         src = token_subdomain(tok)
         pid = partner_client_id_from_source(src)
         source = "partner" if pid is not None else "closeloop"
@@ -207,6 +207,9 @@ def get_dashboard(
             fetch = lambda: partner.get_stats(pid, start=start, end=end)  # noqa: E731
         else:
             fetch = lambda: {**fetch_stats(src, start=start, end=end), "closed": 0, "ai_usage": None}  # noqa: E731
+    elif _can_preview(current_user, db):
+        # Owner preview with nothing connected: sample data.
+        return _sample_dashboard(start, days)
     else:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SWEEP Setter is not live for this organization.")
 
