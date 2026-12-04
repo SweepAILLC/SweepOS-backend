@@ -1,7 +1,8 @@
 """Client roadmap maths: monthly ramp, week bucketing, weekly targets, pacing.
 
-Weekly targets reuse the funnel snapshot maths (``calculate_organic_dm``) so the
-roadmap, the Funnel Simulator and the MCP snapshot tools agree on the numbers.
+Weekly targets reverse one funnel-agnostic chain from the cash goal:
+leads -> (lead->book %) -> calls booked -> (book->show %) -> calls taken
+-> (qualified %) -> qualified calls -> (close %) -> new clients x AOV = cash.
 Everything here except the ``load_*`` functions is pure and unit-tested.
 """
 from __future__ import annotations
@@ -14,8 +15,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.mcp.growth_tools import calculate_organic_dm
-from app.models.client_roadmap import FUNNEL_MODE_PAID
 
 # Pacing bands: actual ÷ planned to date.
 AHEAD_AT = 1.10
@@ -29,23 +28,27 @@ PACE_BEHIND = "behind"
 PACE_NOT_STARTED = "not_started"
 
 # Rate keys stored in roadmap.rates / month.rate_overrides (percent values).
+# One chain for every funnel (organic DM, paid VSL, referrals...).
 RATE_KEYS = (
-    "closePct",
-    "showPct",
-    "qualifiedBookingsPct",
-    "pitchToBookPct",
-    "convoToBookPct",
-    "bookCallPct",
+    "leadToBookPct",  # leads -> calls booked
+    "showPct",  # calls booked -> calls taken
+    "qualifiedPct",  # calls taken -> qualified calls
+    "closePct",  # qualified calls -> new clients
 )
+# Keys from the earlier funnel-specific model, read as their generic equivalent.
+LEGACY_RATE_ALIASES = {
+    "bookCallPct": "leadToBookPct",
+    "convoToBookPct": "leadToBookPct",
+    "qualifiedBookingsPct": "qualifiedPct",
+}
 
 # Target keys a coach may override per week.
 TARGET_KEYS = (
     "revenue_cents",
     "closes",
+    "qualified",
     "calls_taken",
     "calls_booked",
-    "qualified_opportunities",
-    "conversations",
     "leads",
 )
 
@@ -133,18 +136,35 @@ def ramp_month_goals(baseline_cents: int, target_cents: int, months: int) -> Lis
     return [int(round(base * ratio ** (i / months))) for i in range(1, months + 1)]
 
 
+def normalize_rate_key(k: str) -> Optional[str]:
+    if k in RATE_KEYS:
+        return k
+    return LEGACY_RATE_ALIASES.get(k)
+
+
 def effective_rates(roadmap_rates: Optional[dict], month_overrides: Optional[dict]) -> Dict[str, float]:
+    """Roadmap rates, then month overrides on top. Legacy keys map to generic ones;
+    a generic key wins over a legacy alias in the same source."""
     out: Dict[str, float] = {}
     for src in (roadmap_rates or {}, month_overrides or {}):
-        for k in RATE_KEYS:
-            v = src.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                out[k] = float(v)
+        layer: Dict[str, float] = {}
+        for k, v in src.items():
+            key = normalize_rate_key(k)
+            if key is None or not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+                continue
+            if key in layer and k not in RATE_KEYS:
+                continue
+            layer[key] = float(v)
+        out.update(layer)
     return out
 
 
 def _r1(x: Optional[float]) -> Optional[float]:
     return None if x is None else round(x, 1)
+
+
+def _div(x: Optional[float], pct: Optional[float]) -> Optional[float]:
+    return x / (pct / 100) if x is not None and pct else None
 
 
 def weekly_targets(
@@ -153,68 +173,44 @@ def weekly_targets(
     weeks_in_month: int,
     aov_cents: int,
     rates: Dict[str, float],
-    funnel_mode: str,
     overrides: Optional[dict] = None,
 ) -> Dict[str, Optional[float]]:
-    """Reverse-engineer one week's funnel from its share of the month goal."""
+    """Reverse-engineer one week's funnel from its share of the month goal.
+
+    Qualified % defaults to 100 (every call taken counts) when unset; any other
+    missing rate stops the chain there and leaves the earlier stages as None.
+    """
     weeks_in_month = max(1, int(weeks_in_month))
     revenue_cents = int(round(month_goal_cents / weeks_in_month))
-    snap = calculate_organic_dm(
-        {
-            "daysInMonth": 7,
-            "aov": aov_cents / 100 if aov_cents else None,
-            "goalMode": "cash",
-            "cashCollectedGoal": revenue_cents / 100,
-            "closePct": rates.get("closePct"),
-            "showPct": rates.get("showPct"),
-            "qualifiedBookingsPct": rates.get("qualifiedBookingsPct", 100),
-            "pitchToBookPct": rates.get("pitchToBookPct"),
-            "convoToBookPct": rates.get("convoToBookPct"),
-        }
-    )
-    booked = snap["callsBooked"]
+    closes = revenue_cents / aov_cents if aov_cents else None
+    qualified = _div(closes, rates.get("closePct"))
+    taken = _div(qualified, rates.get("qualifiedPct", 100))
+    booked = _div(taken, rates.get("showPct"))
+    leads = _div(booked, rates.get("leadToBookPct"))
     out: Dict[str, Optional[float]] = {
         "revenue_cents": revenue_cents,
-        "closes": snap["closesNeeded"],
-        "calls_taken": snap["callsTaken"],
-        "calls_booked": booked,
-        # "Qualified opportunities" = calls pitched (organic) or leads (paid).
-        "qualified_opportunities": snap["callsPitched"],
-        "conversations": snap["convos"],
-        "leads": None,
+        "closes": _r1(closes),
+        "qualified": _r1(qualified),
+        "calls_taken": _r1(taken),
+        "calls_booked": _r1(booked),
+        "leads": _r1(leads),
     }
-    if funnel_mode == FUNNEL_MODE_PAID:
-        book = rates.get("bookCallPct")
-        leads = booked / (book / 100) if booked is not None and book else None
-        out["leads"] = _r1(leads)
-        out["qualified_opportunities"] = out["leads"]
-        out["conversations"] = None
     for k, v in (overrides or {}).items():
         if k in TARGET_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
             out[k] = v
-    days = 7
-    out["per_day_booked"] = _r1(out["calls_booked"] / days) if out["calls_booked"] is not None else None
-    out["per_day_opportunities"] = (
-        _r1(out["qualified_opportunities"] / days) if out["qualified_opportunities"] is not None else None
-    )
+    out["per_day_booked"] = _r1(out["calls_booked"] / 7) if out["calls_booked"] is not None else None
+    out["per_day_leads"] = _r1(out["leads"] / 7) if out["leads"] is not None else None
     return out
 
 
-def required_monthly_inputs(
-    *, target_cents: int, aov_cents: int, rates: Dict[str, float], funnel_mode: str
-) -> Dict[str, Optional[float]]:
+def required_monthly_inputs(*, target_cents: int, aov_cents: int, rates: Dict[str, float]) -> Dict[str, Optional[float]]:
     """Header strip: what the final month's goal needs per month."""
-    w = weekly_targets(
-        month_goal_cents=target_cents,
-        weeks_in_month=1,
-        aov_cents=aov_cents,
-        rates=rates,
-        funnel_mode=funnel_mode,
-    )
+    w = weekly_targets(month_goal_cents=target_cents, weeks_in_month=1, aov_cents=aov_cents, rates=rates)
     return {
         "new_clients": w["closes"],
-        "qualified_opportunities": w["qualified_opportunities"],
+        "qualified": w["qualified"],
         "calls_booked": w["calls_booked"],
+        "leads": w["leads"],
     }
 
 
@@ -321,8 +317,10 @@ def load_kpi_daily(db: Session, org_id, start: date, end: date) -> Dict[date, Di
             func.coalesce(func.sum(E.calls_booked), 0),
             func.coalesce(func.sum(E.calls_taken), 0),
             func.coalesce(func.sum(E.closes), 0),
-            func.coalesce(func.sum(E.calls_pitched), 0),
-            func.coalesce(func.sum(E.new_conversations), 0),
+            func.coalesce(func.sum(E.offers_made), 0),
+            func.coalesce(func.sum(E.new_conversations), 0)
+            + func.coalesce(func.sum(E.respondents), 0)
+            + func.coalesce(func.sum(E.inbound_icp_leads), 0),
         )
         .filter(E.org_id == org_id, E.entry_date >= start, E.entry_date <= end)
         .group_by(E.entry_date)
@@ -334,8 +332,10 @@ def load_kpi_daily(db: Session, org_id, start: date, end: date) -> Dict[date, Di
             "calls_booked": float(r[2]),
             "calls_taken": float(r[3]),
             "closes": float(r[4]),
-            "calls_pitched": float(r[5]),
-            "conversations": float(r[6]),
+            # Offers made on a call = a qualified call.
+            "qualified": float(r[5]),
+            # Same lead definition as the KPI snapshot: new convos + respondents + inbound ICP.
+            "leads": float(r[6]),
         }
         for r in rows
     }

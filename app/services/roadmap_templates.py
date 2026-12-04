@@ -82,7 +82,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "focus": "Find the bottleneck: compare your first weeks of data with the targets.",
                 "pro_tip": "The lowest conversion rate in your funnel is where the next month starts.",
                 "tasks": [
-                    _t("Review your funnel rates", "Conversation→book, show rate, close rate vs target.", 2),
+                    _t("Review your funnel rates", "Lead→book, show, qualified and close rates vs target.", 2),
                     _t("Learn the setting framework", "How conversations turn into booked calls.", 4, "setting-framework"),
                 ],
             },

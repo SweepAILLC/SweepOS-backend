@@ -10,7 +10,7 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.services.client_roadmap import RATE_KEYS, TARGET_KEYS
+from app.services.client_roadmap import TARGET_KEYS, normalize_rate_key
 
 FunnelMode = Literal["organic_dm", "paid_vsl"]
 
@@ -18,13 +18,14 @@ FunnelMode = Literal["organic_dm", "paid_vsl"]
 def _clean_rates(v: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
     if v is None:
         return v
-    bad = [k for k in v if k not in RATE_KEYS]
+    bad = [k for k in v if normalize_rate_key(k) is None]
     if bad:
         raise ValueError(f"Unknown rate keys: {', '.join(sorted(bad))}")
     for k, x in v.items():
         if x is not None and not (0 < float(x) <= 100):
             raise ValueError(f"{k} must be between 0 and 100")
-    return {k: float(x) for k, x in v.items() if x is not None}
+    # Store generic keys only (legacy funnel-specific keys are renamed).
+    return {normalize_rate_key(k): float(x) for k, x in v.items() if x is not None}
 
 
 class _Strict(BaseModel):
@@ -39,6 +40,7 @@ class RoadmapSettingsIn(_Strict):
     baseline_monthly_revenue_cents: Optional[int] = Field(None, ge=0, le=10**12)
     target_monthly_revenue_cents: Optional[int] = Field(None, ge=0, le=10**12)
     aov_cents: Optional[int] = Field(None, ge=0, le=10**11)
+    # Deprecated: the roadmap uses one funnel-agnostic chain. Accepted for old clients, ignored.
     funnel_mode: Optional[FunnelMode] = None
     rates: Optional[Dict[str, float]] = None
 

@@ -81,7 +81,7 @@ def _build(db, world, publish=True):
             "baseline_monthly_revenue_cents": 4_000_000,
             "target_monthly_revenue_cents": 10_000_000,
             "aov_cents": 400_000,
-            "rates": {"closePct": 25, "showPct": 70, "pitchToBookPct": 50},
+            "rates": {"closePct": 25, "showPct": 70, "bookCallPct": 50},
         },
     )
     assert r.status_code == 200, r.text
@@ -103,6 +103,11 @@ def test_coach_builds_and_client_sees_roadmap(db, world):
     assert v["week"]["tasks"], "current week has template tasks"
     assert v["week"]["targets"]["closes"] is not None
     assert v["header"]["required_inputs"]["new_clients"] == 25.0
+    # Legacy funnel-specific rate keys are stored under the generic chain.
+    assert v["roadmap"]["rates"] == {"closePct": 25.0, "showPct": 70.0, "leadToBookPct": 50.0}
+    # 25 closes / 25% close = 100 qualified = 100 taken / 70% show / 50% book.
+    assert v["header"]["required_inputs"]["leads"] == round(100 / 0.7 / 0.5, 1)
+    assert set(v["week"]["actuals"]) >= {"leads", "qualified", "calls_booked", "calls_taken", "closes", "revenue_cents"}
     assert v["pacing"]["status"] in {"ahead", "on_track", "behind"}
     # SOP links resolve to titles
     linked = [t for w in [v["week"]] for t in w["tasks"] if t["resource_doc_id"]]

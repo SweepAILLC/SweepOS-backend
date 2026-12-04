@@ -145,17 +145,25 @@ def build_view(
             weeks_in_month=w["weeks_in_month"],
             aov_cents=roadmap.aov_cents or 0,
             rates=rm.effective_rates(roadmap.rates, m.rate_overrides if m else None),
-            funnel_mode=roadmap.funnel_mode,
             overrides=row.target_overrides if row else None,
         )
 
     # Actuals.
     actual_end = min(today, end)
     daily = rm.load_kpi_daily(db, org_id, start, actual_end) if actual_end >= start else {}
+    # Paid funnel opt-ins count as leads too (matches the KPI snapshot).
+    if actual_end >= start:
+        from app.services.kpi_integration_sync import paid_leads_by_day
+
+        for d, n_paid in paid_leads_by_day(db, org_id, start, actual_end).items():
+            row = daily.setdefault(
+                d, {"cash_cents": 0, "calls_booked": 0.0, "calls_taken": 0.0, "closes": 0.0, "qualified": 0.0, "leads": 0.0}
+            )
+            row["leads"] = row.get("leads", 0.0) + float(n_paid or 0)
     processor = rm.load_processor_cash(db, org_id, start, actual_end) if actual_end >= start else {}
     cash_by_day = rm.merge_cash_sources({d: v["cash_cents"] for d, v in daily.items()}, processor)
     weekly_kpi = rm.sum_by_week(
-        daily, ("calls_booked", "calls_taken", "closes", "calls_pitched", "conversations")
+        daily, ("calls_booked", "calls_taken", "closes", "qualified", "leads")
     )
     weekly_cash: Dict[date, int] = {}
     for d, v in cash_by_day.items():
@@ -206,8 +214,8 @@ def build_view(
         "closes": sel_kpi.get("closes", 0),
         "calls_taken": sel_kpi.get("calls_taken", 0),
         "calls_booked": sel_kpi.get("calls_booked", 0),
-        "qualified_opportunities": sel_kpi.get("calls_pitched", 0),
-        "conversations": sel_kpi.get("conversations", 0),
+        "qualified": sel_kpi.get("qualified", 0),
+        "leads": sel_kpi.get("leads", 0),
     }
 
     month_payload: List[Dict[str, Any]] = []
@@ -283,7 +291,6 @@ def build_view(
                 target_cents=roadmap.target_monthly_revenue_cents or 0,
                 aov_cents=roadmap.aov_cents or 0,
                 rates=final_rates,
-                funnel_mode=roadmap.funnel_mode,
             ),
         },
         "pacing": pacing,

@@ -46,58 +46,62 @@ def test_effective_rates_month_overrides_roadmap():
     assert r == {"closePct": 30.0, "showPct": 70.0}
 
 
-def test_weekly_targets_organic_reverse_chain():
+def test_effective_rates_maps_legacy_funnel_keys():
+    r = rm.effective_rates({"bookCallPct": 20, "qualifiedBookingsPct": 80}, None)
+    assert r == {"leadToBookPct": 20.0, "qualifiedPct": 80.0}
+    # A generic key beats a legacy alias in the same source.
+    assert rm.effective_rates({"convoToBookPct": 10, "leadToBookPct": 30}, None) == {"leadToBookPct": 30.0}
+
+
+def test_weekly_targets_reverse_chain():
     # $10k month over 4 weeks = $2.5k/week; AOV $2.5k -> 1 close/week.
     t = rm.weekly_targets(
         month_goal_cents=1_000_000,
         weeks_in_month=4,
         aov_cents=250_000,
-        rates={"closePct": 25, "showPct": 50, "pitchToBookPct": 50, "convoToBookPct": 10},
-        funnel_mode="organic_dm",
+        rates={"closePct": 25, "qualifiedPct": 50, "showPct": 50, "leadToBookPct": 10},
     )
     assert t["revenue_cents"] == 250_000
     assert t["closes"] == 1.0
-    assert t["calls_taken"] == 4.0
-    assert t["calls_booked"] == 8.0
-    assert t["qualified_opportunities"] == 16.0
-    assert t["conversations"] == 80.0
-    assert t["per_day_booked"] == round(8 / 7, 1)
+    assert t["qualified"] == 4.0
+    assert t["calls_taken"] == 8.0
+    assert t["calls_booked"] == 16.0
+    assert t["leads"] == 160.0
+    assert t["per_day_booked"] == round(16 / 7, 1)
+    assert t["per_day_leads"] == round(160 / 7, 1)
 
 
-def test_weekly_targets_paid_uses_leads_and_overrides():
+def test_weekly_targets_qualified_defaults_to_all_calls_and_overrides_apply():
     t = rm.weekly_targets(
         month_goal_cents=1_000_000,
         weeks_in_month=4,
         aov_cents=250_000,
-        rates={"closePct": 25, "showPct": 50, "bookCallPct": 20},
-        funnel_mode="paid_vsl",
+        rates={"closePct": 25, "showPct": 50, "leadToBookPct": 20},
         overrides={"calls_booked": 10, "nonsense": 5, "closes": -1},
     )
-    assert t["leads"] == 40.0
-    assert t["qualified_opportunities"] == 40.0
-    assert t["conversations"] is None
+    assert t["qualified"] == 4.0 and t["calls_taken"] == 4.0
+    assert t["leads"] == 40.0  # from the modelled 8 booked, not the override
     assert t["calls_booked"] == 10
     assert t["closes"] == 1.0  # negative override ignored
     assert "nonsense" not in t
 
 
 def test_weekly_targets_missing_rates_degrade_to_none():
-    t = rm.weekly_targets(
-        month_goal_cents=1_000_000, weeks_in_month=4, aov_cents=0, rates={}, funnel_mode="organic_dm"
-    )
+    t = rm.weekly_targets(month_goal_cents=1_000_000, weeks_in_month=4, aov_cents=0, rates={})
     assert t["revenue_cents"] == 250_000
-    assert t["closes"] is None and t["calls_booked"] is None and t["per_day_booked"] is None
+    assert t["closes"] is None and t["calls_booked"] is None and t["leads"] is None and t["per_day_booked"] is None
 
 
 def test_required_monthly_inputs():
     r = rm.required_monthly_inputs(
         target_cents=10_000_000,
         aov_cents=400_000,
-        rates={"closePct": 25, "showPct": 100, "pitchToBookPct": 100},
-        funnel_mode="organic_dm",
+        rates={"closePct": 25, "showPct": 100, "leadToBookPct": 50},
     )
     assert r["new_clients"] == 25.0
-    assert r["qualified_opportunities"] == 100.0
+    assert r["qualified"] == 100.0
+    assert r["calls_booked"] == 100.0
+    assert r["leads"] == 200.0
 
 
 def test_planned_to_date_prorates():
