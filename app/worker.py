@@ -170,6 +170,12 @@ def _dispatcher_loop() -> None:
         meta_ads_sync_check_interval = float(
             getattr(settings, "META_ADS_SYNC_INTERVAL_SEC", 86400) or 86400
         )
+    # Check hourly for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (6 h).
+    last_closeloop_sync = 0.0
+    last_sweep_setter_refresh = 0.0
+    closeloop_sync_check_interval = float(
+        getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 3600) or 3600
+    )
     while not _SHUTDOWN:
         loop_started = time.time()
         try:
@@ -334,6 +340,43 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("meta_ads sync enqueue failed")
                     last_meta_ads_sync = now
+                if (
+                    closeloop_sync_check_interval > 0
+                    and now - last_closeloop_sync >= closeloop_sync_check_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.closeloop_sync import sync_closeloop_all_orgs_job
+
+                        # Offloaded: a backfill is up to 365 spaced GETs per org.
+                        schedule_background_work(
+                            sync_closeloop_all_orgs_job,
+                            None,
+                            prefer_rq=True,
+                            job_timeout=1800,
+                        )
+                        LOG.info(
+                            "closeloop sync check enqueued (check_interval=%ss)",
+                            int(closeloop_sync_check_interval),
+                        )
+                    except Exception:
+                        LOG.exception("closeloop sync enqueue failed")
+                    last_closeloop_sync = now
+                if now - last_sweep_setter_refresh >= 120:
+                    # SWEEP Setter clients take ~15 min to provision; advance them even
+                    # when nobody has the tab open. Only touches provisioning rows.
+                    try:
+                        from app.db.session import SessionLocal as _SetterSession
+                        from app.services.sweep_setter import refresh_provisioning_accounts
+
+                        _db = _SetterSession()
+                        try:
+                            refresh_provisioning_accounts(_db)
+                        finally:
+                            _db.close()
+                    except Exception:
+                        LOG.exception("sweep setter provisioning refresh failed")
+                    last_sweep_setter_refresh = now
                 if attempted:
                     LOG.info("dispatcher: processed %d job(s)", attempted)
         except Exception:

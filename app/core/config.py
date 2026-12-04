@@ -185,6 +185,15 @@ class Settings(BaseSettings):
     WHOP_CATCHUP_INTERVAL_SEC: int = 300
     # GHL lead reconcile pull per org without a live opt-in webhook (daily when one is live).
     GHL_LEAD_SYNC_INTERVAL_SEC: int = 900
+    # SWEEP Setter (white-labelled Closeloop partner API). Platform-level secrets, never per org.
+    CLOSELOOP_PARTNER_API_KEY: Optional[str] = None
+    CLOSELOOP_PARTNER_BASE_URL: str = "https://partners.closeloopdm.com/api/v1"
+    # Signing secret of the Stripe webhook endpoint (on Sweep's own Stripe account) that
+    # points at /webhooks/sweep-setter/stripe. Required: unsigned events are rejected.
+    SWEEP_SETTER_STRIPE_WEBHOOK_SECRET: Optional[str] = None
+    # Optional: only act on Checkout Sessions created from this Payment Link (plink_...),
+    # the one behind the SWEEP Setter buy button.
+    SWEEP_SETTER_PAYMENT_LINK_ID: Optional[str] = None
     # Worker: pipeline follow-up expiry sweep (qualified → nurturing → cold_lead). Also runs on boot.
     FOLLOW_UP_SWEEP_INTERVAL_SEC: int = 900
     

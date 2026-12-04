@@ -22,6 +22,10 @@ class OAuthProvider(str, enum.Enum):
     # account_id is the selected act_<id> ad account. See
     # docs/features/META_ADS_PERFORMANCE_PRD.md.
     META_ADS = "meta_ads"
+    # Closeloop AI DM setter — public stats endpoint, no API key. access_token is
+    # the encrypted dashboard subdomain, account_id the display host. See
+    # docs/integrations/CLOSELOOP.md.
+    CLOSELOOP = "closeloop"
 
 
 class OAuthToken(Base):

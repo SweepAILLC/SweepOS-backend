@@ -117,6 +117,8 @@ class KpiDailyEntryRead(KpiDailyEntryBase):
     # Org days only: per-rep EOD contribution to each activity field (the one daily
     # ledger). Editors show "+N from team EODs" and edit only the org-only part.
     team_eod_totals: Dict[str, int] = Field(default_factory=dict)
+    # 'closeloop' = Closeloop wrote this day's org-level DM fields (setters' EODs add on top).
+    dm_source: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -136,6 +138,7 @@ class KpiDailyEntryRead(KpiDailyEntryBase):
             "rep_user_id": getattr(row, "rep_user_id", None),
             "submitted_at": getattr(row, "submitted_at", None),
             "team_eod_totals": dict(getattr(row, "team_eod_totals", None) or {}),
+            "dm_source": getattr(row, "dm_source", None),
             "total_followers": row.total_followers,
             "new_followers": row.new_followers,
             "content_posted": row.content_posted,
@@ -313,6 +316,9 @@ class KpiRepOptionsResponse(BaseModel):
     # True when the org has sales reps: the EOD form lists only them and a rep is required,
     # so every EOD is attributed (never silently written into the shared org row).
     require_rep: bool = False
+    # True when Closeloop feeds the org's DM numbers: the EOD form notes that what a
+    # setter logs adds on top of Closeloop's synced numbers.
+    closeloop_connected: bool = False
 
 
 class KpiAutopopulateStatusResponse(BaseModel):

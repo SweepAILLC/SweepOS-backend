@@ -93,3 +93,14 @@ def test_fold_with_no_rows_is_a_noop():
     db = _FakeDb([_row(outreach_sent=1)])
     assert fold_rep_rows_into_org(db, REP) == 0
     assert len(db.rows) == 1
+
+
+def test_fold_into_closeloop_day_keeps_org_view():
+    rows = [
+        _row(dm_source="closeloop", respondents=4, offers_made=1),  # org row written by Closeloop
+        _row(rep=REP, respondents=9, outreach_sent=20, offers_made=2),
+    ]
+    before = _totals(rows)
+    db = _FakeDb(rows)
+    assert fold_rep_rows_into_org(db, REP) == 1
+    assert _totals(db.rows) == before  # appended EODs move onto the org row unchanged

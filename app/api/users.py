@@ -48,6 +48,7 @@ ALWAYS_ON_TABS = [
     'funnels',
     'call_library',
     'intelligence',
+    'sweep_setter',
 ]
 
 # Legacy DB tab_name → current tab (for resolving old org permission rows).
