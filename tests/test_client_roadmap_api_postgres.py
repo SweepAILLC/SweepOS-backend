@@ -221,6 +221,27 @@ def test_pacing_reads_kpi_cash(db, world):
     assert v["header"]["current_monthly_revenue_cents"] == 5_000_000
 
 
+def test_actuals_do_not_double_count_per_host_rows(db, world):
+    """Calendar sync writes org totals to the org row and per-host counts to each
+    closer's row; the roadmap must fold them, not sum them."""
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user, coach, base = _build(db, world)
+    day = START + timedelta(days=1)
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=day, cash_collected=1_000, calls_booked=4, calls_taken=3, closes=1, offers_made=1))
+    # Same calls again on the closer's row, plus the setter EOD activity that row logged.
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=day, rep_user_id=user.id, calls_booked=4, calls_taken=3, closes=1, offers_made=2, new_conversations=5))
+    db.flush()
+    v = coach.get(f"{base}?week={day.isoformat()}").json()
+    a = v["week"]["actuals"]
+    assert a["calls_booked"] == 4
+    assert a["calls_taken"] == 3
+    assert a["closes"] == 1
+    assert a["qualified"] == 3  # offers: org row + setter EOD
+    assert a["leads"] == 5
+    assert v["pacing"]["actual_to_date_cents"] == 100_000
+
+
 def test_duration_change_syncs_months(db, world):
     org, user, coach, base = _build(db, world)
     assert len(coach.put(base, json={"duration_months": 3}).json()["months"]) == 3

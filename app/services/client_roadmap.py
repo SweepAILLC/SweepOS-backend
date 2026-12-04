@@ -308,36 +308,33 @@ def merge_cash_sources(kpi_cash_by_day: Dict[date, int], processor_cash_by_day: 
 # Loaders (one grouped query each; always org-scoped)
 # ---------------------------------------------------------------------------
 def load_kpi_daily(db: Session, org_id, start: date, end: date) -> Dict[date, Dict[str, float]]:
-    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry as E
+    """Org totals per day, folded like every other org-level KPI reader.
 
-    rows = (
-        db.query(
-            E.entry_date,
-            func.coalesce(func.sum(E.cash_collected), 0),
-            func.coalesce(func.sum(E.calls_booked), 0),
-            func.coalesce(func.sum(E.calls_taken), 0),
-            func.coalesce(func.sum(E.closes), 0),
-            func.coalesce(func.sum(E.offers_made), 0),
-            func.coalesce(func.sum(E.new_conversations), 0)
-            + func.coalesce(func.sum(E.respondents), 0)
-            + func.coalesce(func.sum(E.inbound_icp_leads), 0),
-        )
-        .filter(E.org_id == org_id, E.entry_date >= start, E.entry_date <= end)
-        .group_by(E.entry_date)
-        .all()
-    )
+    Calendar sync writes org-wide calls/closes to the org row *and* per-host counts
+    to each closer's row, so a plain SUM double-counts them. fold_org_daily_totals
+    takes calendar counts and cash from the org row only and adds setters' EOD
+    activity (offers, conversations, respondents, inbound leads) from every row.
+    """
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry as E
+    from app.services.kpi_org_totals import fold_org_daily_totals
+
+    rows = db.query(E).filter(E.org_id == org_id, E.entry_date >= start, E.entry_date <= end).all()
+
+    def n(v: Any) -> float:
+        return float(v or 0)
+
     return {
-        r[0]: {
-            "cash_cents": int(round(float(r[1]) * 100)),
-            "calls_booked": float(r[2]),
-            "calls_taken": float(r[3]),
-            "closes": float(r[4]),
+        d.entry_date: {
+            "cash_cents": int(round(n(d.cash_collected) * 100)),
+            "calls_booked": n(d.calls_booked),
+            "calls_taken": n(d.calls_taken),
+            "closes": n(d.closes),
             # Offers made on a call = a qualified call.
-            "qualified": float(r[5]),
+            "qualified": n(d.offers_made),
             # Same lead definition as the KPI snapshot: new convos + respondents + inbound ICP.
-            "leads": float(r[6]),
+            "leads": n(d.new_conversations) + n(d.respondents) + n(d.inbound_icp_leads),
         }
-        for r in rows
+        for d in fold_org_daily_totals(rows)
     }
 
 
