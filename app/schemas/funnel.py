@@ -151,6 +151,14 @@ class FunnelLeadIn(BaseModel):
     visitor_id: Optional[str] = Field(
         None, max_length=200, description="trackEvent visitor id; fallback UTM lookup key"
     )
+    partial: bool = Field(
+        False,
+        description=(
+            "True for an abandoned-form capture sent before the visitor submits. Stored "
+            "and shown on the Leads tab, but not counted as an opt-in (and not in the "
+            "lead digest) until a non-partial submission for the same lead arrives."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_prospect_payload_size(self):

@@ -20,13 +20,15 @@ def _query_mock(
     manual_rows=(),
 ):
     checkin_calls = iter([checkins, all_checkins if all_checkins is not None else checkins])
-    # Collector reads (id, channel, funnel_id, created_at, opted_in_at); fixtures give
-    # (id, channel), (id, channel, funnel_id, created_at) or the full 5-tuple.
+    # Collector reads (id, channel, funnel_id, created_at, opted_in_at, opt_in_pending);
+    # fixtures give (id, channel), (id, channel, funnel_id, created_at), the 5-tuple
+    # with opted_in_at, or the full 6-tuple.
     in_window = datetime(2026, 1, 15, tzinfo=timezone.utc)
     client_rows = [
-        tuple(c) if len(c) == 5
-        else (*c, None) if len(c) == 4
-        else (c[0], c[1], None, in_window, None)
+        tuple(c) if len(c) == 6
+        else (*c, None) if len(c) == 5
+        else (*c, None, None) if len(c) == 4
+        else (c[0], c[1], None, in_window, None, None)
         for c in clients
     ]
     # Shape like real org rows (the collector folds them through kpi_org_totals).
@@ -183,6 +185,13 @@ class TestOptedInAt:
         db = _query_mock(clients=rows)
         result = compute_funnel_summary(db, uuid.uuid4(), self.ws, self.we, None, funnel)
         assert result["opt_ins"] == 1
+
+    def test_partial_capture_is_not_an_opt_in_until_submitted(self):
+        created = datetime(2026, 1, 9, tzinfo=timezone.utc)
+        pending = (uuid.uuid4(), "paid", None, created, None, "true")
+        submitted = (uuid.uuid4(), "paid", None, created, datetime(2026, 1, 9, 1, tzinfo=timezone.utc), None)
+        db = _query_mock(clients=[pending, submitted])
+        assert compute_funnel_summary(db, uuid.uuid4(), self.ws, self.we, "paid")["opt_ins"] == 1
 
     def test_paid_leads_by_day_buckets_on_opted_in_at(self):
         from unittest.mock import patch
