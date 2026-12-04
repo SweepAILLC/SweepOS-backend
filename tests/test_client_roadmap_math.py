@@ -1,0 +1,170 @@
+"""Pure-maths tests for app/services/client_roadmap.py (no DB)."""
+from datetime import date
+
+from app.services import client_roadmap as rm
+
+
+def test_add_months_clamps_month_end():
+    assert rm.add_months(date(2026, 1, 31), 1) == date(2026, 2, 28)
+    assert rm.add_months(date(2026, 11, 15), 3) == date(2027, 2, 15)
+
+
+def test_month_bounds_and_end():
+    assert rm.month_bounds(date(2026, 4, 14), 1) == (date(2026, 4, 14), date(2026, 5, 13))
+    assert rm.month_bounds(date(2026, 4, 14), 6) == (date(2026, 9, 14), date(2026, 10, 13))
+    assert rm.roadmap_end(date(2026, 4, 14), 6) == date(2026, 10, 13)
+
+
+def test_build_weeks_are_mondays_and_cover_program():
+    weeks = rm.build_weeks(date(2026, 4, 14), 6)  # a Tuesday
+    assert weeks[0]["week_start"] == date(2026, 4, 13)
+    assert weeks[0]["month_index"] == 1
+    assert all(w["week_start"].weekday() == 0 for w in weeks)
+    assert weeks[-1]["week_start"] <= date(2026, 10, 13) <= weeks[-1]["week_end"]
+    assert {w["month_index"] for w in weeks} == {1, 2, 3, 4, 5, 6}
+    for w in weeks:
+        same = [x for x in weeks if x["month_index"] == w["month_index"]]
+        assert w["weeks_in_month"] == len(same)
+        assert 4 <= len(same) <= 5
+
+
+def test_ramp_geometric_hits_target_and_grows():
+    goals = rm.ramp_month_goals(4_000_000, 10_000_000, 6)  # $40k -> $100k
+    assert len(goals) == 6
+    assert goals[-1] == 10_000_000
+    assert all(a < b for a, b in zip(goals, goals[1:]))
+    assert goals[0] > 4_000_000
+
+
+def test_ramp_linear_from_zero_and_flat_cases():
+    assert rm.ramp_month_goals(0, 600_000, 6) == [100_000, 200_000, 300_000, 400_000, 500_000, 600_000]
+    assert rm.ramp_month_goals(500, 0, 3) == [0, 0, 0]
+
+
+def test_effective_rates_month_overrides_roadmap():
+    r = rm.effective_rates({"closePct": 15, "showPct": 70, "bogus": 9}, {"closePct": 30, "showPct": 0})
+    assert r == {"closePct": 30.0, "showPct": 70.0}
+
+
+def test_weekly_targets_organic_reverse_chain():
+    # $10k month over 4 weeks = $2.5k/week; AOV $2.5k -> 1 close/week.
+    t = rm.weekly_targets(
+        month_goal_cents=1_000_000,
+        weeks_in_month=4,
+        aov_cents=250_000,
+        rates={"closePct": 25, "showPct": 50, "pitchToBookPct": 50, "convoToBookPct": 10},
+        funnel_mode="organic_dm",
+    )
+    assert t["revenue_cents"] == 250_000
+    assert t["closes"] == 1.0
+    assert t["calls_taken"] == 4.0
+    assert t["calls_booked"] == 8.0
+    assert t["qualified_opportunities"] == 16.0
+    assert t["conversations"] == 80.0
+    assert t["per_day_booked"] == round(8 / 7, 1)
+
+
+def test_weekly_targets_paid_uses_leads_and_overrides():
+    t = rm.weekly_targets(
+        month_goal_cents=1_000_000,
+        weeks_in_month=4,
+        aov_cents=250_000,
+        rates={"closePct": 25, "showPct": 50, "bookCallPct": 20},
+        funnel_mode="paid_vsl",
+        overrides={"calls_booked": 10, "nonsense": 5, "closes": -1},
+    )
+    assert t["leads"] == 40.0
+    assert t["qualified_opportunities"] == 40.0
+    assert t["conversations"] is None
+    assert t["calls_booked"] == 10
+    assert t["closes"] == 1.0  # negative override ignored
+    assert "nonsense" not in t
+
+
+def test_weekly_targets_missing_rates_degrade_to_none():
+    t = rm.weekly_targets(
+        month_goal_cents=1_000_000, weeks_in_month=4, aov_cents=0, rates={}, funnel_mode="organic_dm"
+    )
+    assert t["revenue_cents"] == 250_000
+    assert t["closes"] is None and t["calls_booked"] is None and t["per_day_booked"] is None
+
+
+def test_required_monthly_inputs():
+    r = rm.required_monthly_inputs(
+        target_cents=10_000_000,
+        aov_cents=400_000,
+        rates={"closePct": 25, "showPct": 100, "pitchToBookPct": 100},
+        funnel_mode="organic_dm",
+    )
+    assert r["new_clients"] == 25.0
+    assert r["qualified_opportunities"] == 100.0
+
+
+def test_planned_to_date_prorates():
+    start = date(2026, 1, 1)
+    goals = [3_100_000, 2_800_000]
+    assert rm.planned_to_date(start, goals, date(2025, 12, 31)) == 0
+    assert round(rm.planned_to_date(start, goals, date(2026, 1, 31))) == 3_100_000
+    assert round(rm.planned_to_date(start, goals, date(2026, 2, 14))) == 3_100_000 + 1_400_000
+
+
+def _pace(cash, as_of, booked=(0, 0)):
+    return rm.compute_pacing(
+        start=date(2026, 1, 1),
+        duration_months=6,
+        month_goals=[3_100_000] * 6,
+        target_cents=3_100_000,
+        as_of=as_of,
+        cash_by_day=cash,
+        booked_actual_to_date=booked[0],
+        booked_planned_to_date=booked[1],
+    )
+
+
+def test_pacing_bands_on_cash():
+    as_of = date(2026, 1, 31)  # planned = $31k
+    assert _pace({date(2026, 1, 20): 3_100_000}, as_of)["status"] == rm.PACE_ON_TRACK
+    assert _pace({date(2026, 1, 20): 3_500_000}, as_of)["status"] == rm.PACE_AHEAD
+    p = _pace({date(2026, 1, 20): 2_000_000}, as_of)
+    assert p["status"] == rm.PACE_BEHIND
+    assert p["basis"] == "cash_collected"
+    assert p["gap_to_target_cents"] == 1_100_000
+
+
+def test_pacing_early_uses_booked_calls():
+    p = _pace({}, date(2026, 1, 5), booked=(4, 4))
+    assert p["basis"] == "booked_calls"
+    assert p["status"] == rm.PACE_ON_TRACK
+
+
+def test_pacing_not_started_and_ignores_cash_before_start():
+    assert _pace({}, date(2025, 12, 1))["status"] == rm.PACE_NOT_STARTED
+    p = _pace({date(2025, 12, 31): 9_999_999}, date(2026, 1, 31))
+    assert p["actual_to_date_cents"] == 0
+
+
+def test_merge_cash_sources_falls_back_per_week():
+    kpi = {date(2026, 1, 5): 100_000}  # week of Jan 5 has KPI cash
+    proc = {date(2026, 1, 6): 500_000, date(2026, 1, 13): 200_000}
+    merged = rm.merge_cash_sources(kpi, proc)
+    assert merged == {date(2026, 1, 5): 100_000, date(2026, 1, 13): 200_000}
+
+
+def test_template_shape_and_sop_links():
+    from app.services.resource_documents import BUILTIN_DOCS
+    from app.services.roadmap_templates import REVIEW_WEEK, SWEEP_SCALING_FLOW, TEMPLATES, template_month
+
+    tpl = TEMPLATES[SWEEP_SCALING_FLOW]
+    assert len(tpl["months"]) == 6
+    builtin = {d["resource_id"] for d in BUILTIN_DOCS}
+    for m in tpl["months"]:
+        assert m["phase_name"] and m["focus"] and m["intangible_goals"]
+        assert len(m["weeks"]) == 4
+        for w in m["weeks"] + [REVIEW_WEEK]:
+            assert w["focus"] and w["pro_tip"] and w["tasks"]
+            for t in w["tasks"]:
+                assert 0 <= t["due"] <= 6
+                assert t["sop"] is None or t["sop"] in builtin
+    # longer programs repeat the last month; shorter ones truncate
+    assert template_month(tpl, 9) is tpl["months"][-1]
+    assert template_month(tpl, 1) is tpl["months"][0]

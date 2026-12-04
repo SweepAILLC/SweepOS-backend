@@ -70,6 +70,7 @@ from app.models.meta_ad_insight_daily import MetaAdInsightDaily
 from app.models.meta_ad_alert import MetaAdAlert
 from app.models.onboarding_survey_response import OnboardingSurveyResponse
 from app.models.sweep_setter_account import SweepSetterAccount
+from app.models.client_roadmap import ClientRoadmap, ClientRoadmapMonth, ClientRoadmapTask, ClientRoadmapWeek
 
 __all__ = [
     "User", "UserRole", "Client", "Event", "OAuthToken", "Campaign", "Recommendation",
@@ -123,5 +124,9 @@ __all__ = [
     "MetaAdAlert",
     "OnboardingSurveyResponse",
     "SweepSetterAccount",
+    "ClientRoadmap",
+    "ClientRoadmapMonth",
+    "ClientRoadmapWeek",
+    "ClientRoadmapTask",
 ]
 
