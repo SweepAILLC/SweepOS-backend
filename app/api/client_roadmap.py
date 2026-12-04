@@ -47,7 +47,14 @@ from app.schemas.client_roadmap import (
 )
 from app.services import client_roadmap as rm
 from app.services import roadmap_templates as tpl
-from app.services.client_roadmap_view import build_view, doc_is_visible, get_roadmap, org_today
+from app.services.client_roadmap_view import (
+    build_view,
+    doc_is_visible,
+    get_roadmap,
+    org_today,
+    roadmap_span,
+    sync_months,
+)
 
 portal_router = APIRouter()
 admin_router = APIRouter()
@@ -56,12 +63,17 @@ admin_router = APIRouter()
 # ---------------------------------------------------------------------------
 # shared helpers
 # ---------------------------------------------------------------------------
+def _as_date(v):
+    return v.date() if isinstance(v, datetime) else v
+
+
 def _not_found(what: str = "Roadmap") -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"{what} not found")
 
 
-def _require_week(roadmap: ClientRoadmap, week_start: date) -> date:
-    valid = {w["week_start"] for w in rm.build_weeks(roadmap.start_date, roadmap.duration_months)}
+def _require_week(db: Session, roadmap: ClientRoadmap, week_start: date) -> date:
+    start, end, n = roadmap_span(db, roadmap)
+    valid = {w["week_start"] for w in rm.build_weeks(start, n, end)}
     if week_start not in valid:
         raise HTTPException(status_code=422, detail="week_start must be a Monday inside the roadmap")
     return week_start
@@ -193,7 +205,7 @@ def portal_create_task(
     user: User = Depends(get_current_user),
 ):
     r = _published(db, org_id)
-    week_start = _require_week(r, body.week_start)
+    week_start = _require_week(db, r, body.week_start)
     _check_task_cap(db, r, week_start)
     t = ClientRoadmapTask(
         roadmap_id=r.id,
@@ -259,7 +271,7 @@ def portal_update_week(
     db: Session = Depends(get_db),
 ):
     r = _published(db, org_id)
-    row = _week_row(db, r, _require_week(r, week_start))
+    row = _week_row(db, r, _require_week(db, r, week_start))
     fields = body.model_dump(exclude_unset=True)
     if "client_note" in fields:
         row.client_note = fields["client_note"] or ""
@@ -308,34 +320,6 @@ def _coach_roadmap(db: Session, org_id: UUID) -> ClientRoadmap:
     return r
 
 
-def _sync_months(db: Session, r: ClientRoadmap) -> None:
-    """Make month rows match duration: add missing (ramped goal), drop extras."""
-    existing = {
-        m.month_index: m
-        for m in db.query(ClientRoadmapMonth)
-        .filter(ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == r.org_id)
-        .all()
-    }
-    goals = rm.ramp_month_goals(r.baseline_monthly_revenue_cents, r.target_monthly_revenue_cents, r.duration_months)
-    for i in range(1, r.duration_months + 1):
-        if i not in existing:
-            db.add(
-                ClientRoadmapMonth(
-                    roadmap_id=r.id,
-                    org_id=r.org_id,
-                    month_index=i,
-                    phase_name=f"Month {i}",
-                    focus="",
-                    revenue_goal_cents=goals[i - 1],
-                    rate_overrides={},
-                    intangible_goals=[],
-                )
-            )
-    for i, m in existing.items():
-        if i > r.duration_months:
-            db.delete(m)
-
-
 @admin_router.get("/roadmap-templates")
 def admin_list_templates(_: User = Depends(require_admin)):
     return [{"key": k, "name": v["name"], "months": len(v["months"])} for k, v in tpl.TEMPLATES.items()]
@@ -365,15 +349,36 @@ def admin_upsert_roadmap(
     org = _org(db, org_id)
     r = get_roadmap(db, org_id, published_only=False)
     fields = body.model_dump(exclude_unset=True)
+    # Program dates live on the org (the client card); the roadmap follows them.
+    req_start = fields.pop("start_date", None)
+    req_end = fields.pop("end_date", None)
+    req_months = fields.pop("duration_months", None)
+    org_start = _as_date(getattr(org, "program_start_date", None))
+    org_end = _as_date(getattr(org, "program_end_date", None))
+    start = req_start or (r.start_date if r else None) or org_start or org_today(db, org_id)
+    if req_end is not None:
+        end = req_end
+    elif req_months is not None:
+        end = rm.roadmap_end(start, req_months)
+    elif org_end is not None and org_end >= start:
+        end = org_end
+    elif r is not None:
+        end = rm.roadmap_end(start, r.duration_months)
+    else:
+        end = rm.roadmap_end(start, 6)
+    if end < start:
+        raise HTTPException(status_code=422, detail="End date must be on or after the start date")
+    if end > rm.roadmap_end(start, rm.MAX_PROGRAM_MONTHS):
+        raise HTTPException(status_code=422, detail=f"A program can run at most {rm.MAX_PROGRAM_MONTHS} months")
+    org.program_start_date = start
+    org.program_end_date = end
+
     if r is None:
-        start = fields.get("start_date") or getattr(org, "program_start_date", None) or org_today(db, org_id)
-        if isinstance(start, datetime):
-            start = start.date()
         r = ClientRoadmap(
             org_id=org_id,
             title="Client Roadmap",
             start_date=start,
-            duration_months=6,
+            duration_months=rm.months_covering(start, end),
             baseline_monthly_revenue_cents=0,
             target_monthly_revenue_cents=0,
             aov_cents=0,
@@ -387,9 +392,11 @@ def admin_upsert_roadmap(
     for k, v in fields.items():
         if v is not None:
             setattr(r, k, v)
+    r.start_date = start
+    r.duration_months = rm.months_covering(start, end)
     r.updated_at = datetime.utcnow()
     db.flush()
-    _sync_months(db, r)
+    sync_months(db, r)
     db.commit()
     return _view(db, r, None)
 
@@ -419,7 +426,7 @@ def admin_ramp_goals(
 ):
     """Reset monthly revenue goals to the ramp from baseline to target."""
     r = _coach_roadmap(db, org_id)
-    _sync_months(db, r)
+    sync_months(db, r)
     db.flush()
     goals = rm.ramp_month_goals(r.baseline_monthly_revenue_cents, r.target_monthly_revenue_cents, r.duration_months)
     for m in db.query(ClientRoadmapMonth).filter(
@@ -489,7 +496,7 @@ def admin_update_week(
     _: User = Depends(require_admin),
 ):
     r = _coach_roadmap(db, org_id)
-    row = _week_row(db, r, _require_week(r, week_start))
+    row = _week_row(db, r, _require_week(db, r, week_start))
     fields = body.model_dump(exclude_unset=True)
     for k in ("focus", "pro_tip", "coach_note"):
         if fields.get(k) is not None:
@@ -515,7 +522,7 @@ def admin_create_task(
     user: User = Depends(require_admin),
 ):
     r = _coach_roadmap(db, org_id)
-    week_start = _require_week(r, body.week_start)
+    week_start = _require_week(db, r, body.week_start)
     _validate_doc(db, org_id, body.resource_doc_id)
     _check_task_cap(db, r, week_start)
     t = ClientRoadmapTask(
@@ -547,7 +554,7 @@ def admin_update_task(
     t = _task(db, r, task_id)
     fields = body.model_dump(exclude_unset=True)
     if "week_start" in fields and fields["week_start"] is not None:
-        t.week_start = _require_week(r, fields["week_start"])
+        t.week_start = _require_week(db, r, fields["week_start"])
     if "resource_doc_id" in fields:
         _validate_doc(db, org_id, fields["resource_doc_id"])
         t.resource_doc_id = fields["resource_doc_id"] or None

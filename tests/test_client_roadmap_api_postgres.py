@@ -246,3 +246,39 @@ def test_duration_change_syncs_months(db, world):
     org, user, coach, base = _build(db, world)
     assert len(coach.put(base, json={"duration_months": 3}).json()["months"]) == 3
     assert len(coach.put(base, json={"duration_months": 4}).json()["months"]) == 4
+
+
+def test_end_date_sets_program_dates_and_allows_partial_months(db, world):
+    from app.services import client_roadmap as rm
+
+    org, user, coach, base = _build(db, world)
+    db.refresh(org)
+    assert org.program_start_date == START
+    assert org.program_end_date == rm.roadmap_end(START, 6)  # default 6 months
+
+    # Extend by three weeks (e.g. a pause): a seventh, partial month appears.
+    new_end = rm.roadmap_end(START, 6) + timedelta(days=21)
+    v = coach.put(base, json={"end_date": new_end.isoformat()}).json()
+    db.refresh(org)
+    assert org.program_end_date == new_end
+    assert v["roadmap"]["end_date"] == new_end.isoformat()
+    assert v["roadmap"]["duration_months"] == 7
+    assert v["months"][-1]["end"] == new_end.isoformat()
+    assert v["weeks"][-1]["week_start"] <= new_end.isoformat() <= v["weeks"][-1]["week_end"]
+
+    assert coach.put(base, json={"end_date": (START - timedelta(days=1)).isoformat()}).status_code == 422
+
+
+def test_client_card_dates_drive_the_roadmap(db, world):
+    from app.services import client_roadmap as rm
+    from app.services.client_roadmap_view import sync_roadmap_to_program
+
+    org, user, coach, base = _build(db, world)
+    # Coach shortens the program on the client card (admin org update).
+    org.program_end_date = rm.roadmap_end(START, 3) - timedelta(days=10)
+    sync_roadmap_to_program(db, org)
+    db.flush()
+    v = coach.get(base).json()
+    assert v["roadmap"]["end_date"] == org.program_end_date.isoformat()
+    assert len(v["months"]) == 3
+    assert v["months"][-1]["end"] == org.program_end_date.isoformat()

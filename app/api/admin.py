@@ -692,6 +692,12 @@ def update_organization(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="program_end_date must be on or after program_start_date",
         )
+    if "program_start_date" in updates or "program_end_date" in updates:
+        # The client roadmap runs on these dates: pausing or extending the program
+        # here moves the roadmap's end and adds or drops months to match.
+        from app.services.client_roadmap_view import sync_roadmap_to_program
+
+        sync_roadmap_to_program(db, org)
 
     db.commit()
     db.refresh(org)

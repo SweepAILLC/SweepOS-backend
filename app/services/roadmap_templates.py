@@ -366,7 +366,10 @@ def apply_template(
             )
         )
 
-    for wk in build_weeks(roadmap.start_date, roadmap.duration_months):
+    from app.services.client_roadmap_view import roadmap_span
+
+    start, end, n = roadmap_span(db, roadmap)
+    for wk in build_weeks(start, n, end):
         tm = template_month(template, wk["month_index"])
         n = wk["week_in_month"]
         plan = tm["weeks"][n - 1] if n <= len(tm["weeks"]) else REVIEW_WEEK

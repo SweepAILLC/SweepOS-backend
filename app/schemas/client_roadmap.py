@@ -35,8 +35,11 @@ class _Strict(BaseModel):
 # ----- coach ---------------------------------------------------------------
 class RoadmapSettingsIn(_Strict):
     title: Optional[str] = Field(None, min_length=1, max_length=160)
+    # Program start/end, saved to the org's program dates (the client card).
     start_date: Optional[date] = None
-    duration_months: Optional[int] = Field(None, ge=1, le=12)
+    end_date: Optional[date] = None
+    # Legacy: a month count instead of an end date. Ignored when end_date is sent.
+    duration_months: Optional[int] = Field(None, ge=1, le=36)
     baseline_monthly_revenue_cents: Optional[int] = Field(None, ge=0, le=10**12)
     target_monthly_revenue_cents: Optional[int] = Field(None, ge=0, le=10**12)
     aov_cents: Optional[int] = Field(None, ge=0, le=10**11)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import case, func
@@ -42,6 +42,71 @@ def get_roadmap(db: Session, org_id, *, published_only: bool) -> Optional[Client
         return q.filter(ClientRoadmap.status == ROADMAP_STATUS_PUBLISHED).first()
     published_first = case((ClientRoadmap.status == ROADMAP_STATUS_PUBLISHED, 0), else_=1)
     return q.order_by(published_first, ClientRoadmap.updated_at.desc()).first()
+
+
+def _as_date(v: Any) -> Optional[date]:
+    if isinstance(v, datetime):
+        return v.date()
+    return v
+
+
+def roadmap_span(db: Session, roadmap: ClientRoadmap) -> Tuple[date, date, int]:
+    """(start, end, month count) of the program.
+
+    The org's program dates (set on the client card) are the source of truth: the
+    end can be any day, so pausing or extending a program is just moving the end
+    date. Without one, the roadmap's own month count decides the end.
+    """
+    start = roadmap.start_date
+    org_end = _as_date(
+        db.query(Organization.program_end_date).filter(Organization.id == roadmap.org_id).scalar()
+    )
+    end = org_end if org_end and org_end >= start else rm.roadmap_end(start, roadmap.duration_months)
+    return start, end, rm.months_covering(start, end)
+
+
+def sync_months(db: Session, r: ClientRoadmap) -> None:
+    """Make month rows match the program span: add missing (ramped goal), drop extras."""
+    existing = {
+        m.month_index: m
+        for m in db.query(ClientRoadmapMonth)
+        .filter(ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == r.org_id)
+        .all()
+    }
+    goals = rm.ramp_month_goals(r.baseline_monthly_revenue_cents, r.target_monthly_revenue_cents, r.duration_months)
+    for i in range(1, r.duration_months + 1):
+        if i not in existing:
+            db.add(
+                ClientRoadmapMonth(
+                    roadmap_id=r.id,
+                    org_id=r.org_id,
+                    month_index=i,
+                    phase_name=f"Month {i}",
+                    focus="",
+                    revenue_goal_cents=goals[i - 1],
+                    rate_overrides={},
+                    intangible_goals=[],
+                )
+            )
+    for i, m in existing.items():
+        if i > r.duration_months:
+            db.delete(m)
+
+
+def sync_roadmap_to_program(db: Session, org: Organization) -> Optional[ClientRoadmap]:
+    """Re-fit the org's roadmap to its program dates after they change."""
+    r = get_roadmap(db, org.id, published_only=False)
+    if r is None:
+        return None
+    start = _as_date(getattr(org, "program_start_date", None))
+    if start:
+        r.start_date = start
+    _, _, n = roadmap_span(db, r)
+    r.duration_months = n
+    r.updated_at = datetime.utcnow()
+    db.flush()
+    sync_months(db, r)
+    return r
 
 
 def _docs_by_id(db: Session, org_id) -> Dict[str, Dict[str, Any]]:
@@ -105,8 +170,7 @@ def build_view(
 ) -> Dict[str, Any]:
     org_id = roadmap.org_id
     today = today or org_today(db, org_id)
-    start, n = roadmap.start_date, roadmap.duration_months
-    end = rm.roadmap_end(start, n)
+    start, end, n = roadmap_span(db, roadmap)
 
     months = (
         db.query(ClientRoadmapMonth)
@@ -117,7 +181,7 @@ def build_view(
     by_index = {m.month_index: m for m in months}
     month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else 0 for i in range(1, n + 1)]
 
-    weeks = rm.build_weeks(start, n)
+    weeks = rm.build_weeks(start, n, end)
     week_rows = {
         w.week_start: w
         for w in db.query(ClientRoadmapWeek)
@@ -187,6 +251,7 @@ def build_view(
         cash_by_day=cash_by_day,
         booked_actual_to_date=booked_actual,
         booked_planned_to_date=round(booked_planned, 1),
+        end=end,
     )
 
     # Selected week: requested, else the one containing today, clamped to the program.
@@ -220,7 +285,7 @@ def build_view(
 
     month_payload: List[Dict[str, Any]] = []
     for i in range(1, n + 1):
-        first, last = rm.month_bounds(start, i)
+        first, last = rm.month_bounds(start, i, end)
         m = by_index.get(i)
         month_payload.append(
             {

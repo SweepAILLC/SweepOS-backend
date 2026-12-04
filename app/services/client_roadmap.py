@@ -70,10 +70,16 @@ def monday_of(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
-def month_bounds(start: date, month_index: int) -> Tuple[date, date]:
-    """Inclusive [first, last] day of roadmap month ``month_index`` (1-based)."""
+def month_bounds(start: date, month_index: int, end: Optional[date] = None) -> Tuple[date, date]:
+    """Inclusive [first, last] day of roadmap month ``month_index`` (1-based).
+
+    ``end`` is the program end date: the last month stops there, so a program can
+    end (or be extended to) any day, not just a month boundary.
+    """
     first = add_months(start, month_index - 1)
     last = add_months(start, month_index) - timedelta(days=1)
+    if end is not None:
+        last = min(last, end)
     return first, last
 
 
@@ -81,26 +87,37 @@ def roadmap_end(start: date, duration_months: int) -> date:
     return add_months(start, duration_months) - timedelta(days=1)
 
 
-def month_index_for(start: date, duration_months: int, d: date) -> Optional[int]:
+MAX_PROGRAM_MONTHS = 36
+
+
+def months_covering(start: date, end: date) -> int:
+    """Number of roadmap months needed to reach ``end`` (the last may be partial)."""
+    n = 1
+    while roadmap_end(start, n) < end and n < MAX_PROGRAM_MONTHS:
+        n += 1
+    return n
+
+
+def month_index_for(start: date, duration_months: int, d: date, end: Optional[date] = None) -> Optional[int]:
     if d < start:
         return None
     for i in range(1, duration_months + 1):
-        first, last = month_bounds(start, i)
+        first, last = month_bounds(start, i, end)
         if first <= d <= last:
             return i
     return None
 
 
-def build_weeks(start: date, duration_months: int) -> List[Dict[str, Any]]:
+def build_weeks(start: date, duration_months: int, end: Optional[date] = None) -> List[Dict[str, Any]]:
     """Monday-start weeks covering the roadmap. A week belongs to the month its
     Monday falls in; the first week (Monday before ``start``) belongs to month 1."""
-    end = roadmap_end(start, duration_months)
+    end = end or roadmap_end(start, duration_months)
     weeks: List[Dict[str, Any]] = []
     cursor = monday_of(start)
     per_month: Dict[int, int] = defaultdict(int)
     while cursor <= end:
         anchor = max(cursor, start)
-        idx = month_index_for(start, duration_months, anchor) or 1
+        idx = month_index_for(start, duration_months, anchor, end) or 1
         per_month[idx] += 1
         weeks.append(
             {
@@ -217,11 +234,11 @@ def required_monthly_inputs(*, target_cents: int, aov_cents: int, rates: Dict[st
 # ---------------------------------------------------------------------------
 # Pacing
 # ---------------------------------------------------------------------------
-def planned_to_date(start: date, month_goals: Sequence[int], as_of: date) -> float:
+def planned_to_date(start: date, month_goals: Sequence[int], as_of: date, end: Optional[date] = None) -> float:
     """Planned cents through ``as_of`` inclusive, each month prorated by day."""
     total = 0.0
     for i, goal in enumerate(month_goals, start=1):
-        first, last = month_bounds(start, i)
+        first, last = month_bounds(start, i, end)
         if as_of < first:
             break
         days = (last - first).days + 1
@@ -248,14 +265,15 @@ def compute_pacing(
     cash_by_day: Dict[date, int],
     booked_actual_to_date: float,
     booked_planned_to_date: float,
+    end: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Pace the roadmap against plan; see PRD "Pacing" for the rules."""
-    end = roadmap_end(start, duration_months)
+    end = end or roadmap_end(start, duration_months)
     if as_of < start:
         return {"status": PACE_NOT_STARTED, "basis": None, "ratio": None, "reason": "Roadmap has not started yet."}
     as_of = min(as_of, end)
     elapsed = (as_of - start).days + 1
-    planned = planned_to_date(start, month_goals, as_of)
+    planned = planned_to_date(start, month_goals, as_of, end)
     actual = float(sum(v for d, v in cash_by_day.items() if start <= d <= as_of))
     trailing_from = as_of - timedelta(days=29)
     run_rate = float(sum(v for d, v in cash_by_day.items() if trailing_from <= d <= as_of))
