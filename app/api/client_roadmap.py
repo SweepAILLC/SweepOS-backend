@@ -404,10 +404,12 @@ def admin_upsert_roadmap(
     r.duration_months = rm.months_covering(start, end)
     r.updated_at = datetime.utcnow()
     db.flush()
-    sync_months(db, r)
     if created:
         # Starting content (phases, weekly focus, tasks, SOP links); the coach edits it in place.
+        # The template creates every month row, so sync_months isn't needed here.
         tpl.apply_template(db, r, tpl.SWEEP_SCALING_FLOW, user_id=user.id)
+    else:
+        sync_months(db, r)
     db.flush()
     if replan_needed:
         replan(db, r)

@@ -23,7 +23,8 @@ def db():
     engine = create_engine(PG_URL)
     conn = engine.connect()
     outer = conn.begin()
-    session = Session(bind=conn, join_transaction_mode="create_savepoint")
+    # autoflush off like app/db/session.py, so tests catch rows that are queued but not yet written.
+    session = Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
     try:
         yield session
     finally:
