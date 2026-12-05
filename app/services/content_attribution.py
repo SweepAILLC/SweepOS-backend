@@ -52,6 +52,12 @@ NEW_CLIENT_CASH_DAYS = 30
 _EXCLUDED_PRODUCT_TYPES = ("STORY",)
 
 
+def org_tz_for(db: Session, org_id: uuid.UUID):
+    from app.services.date_window import org_tz
+
+    return org_tz(db, org_id)
+
+
 def monday_of(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
@@ -393,3 +399,77 @@ def mark_kpi_content_posted(db: Session, org_id: uuid.UUID, *, days: int = 35) -
             row.updated_at = datetime.utcnow()
             changed += 1
     return changed
+
+
+# ----- roadmap content model -------------------------------------------------------------
+
+HISTORY_DAYS = 180
+# Need this many organic clients (and this many clients overall for the organic share)
+# before the org's own ratios replace the starter estimate.
+MIN_HISTORY_CLIENTS = 5
+_RATE_CACHE_TTL_SEC = 600
+_rate_cache: Dict[Tuple[str, date], Tuple[float, Dict[str, Any]]] = {}
+
+
+def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> Dict[str, Any]:
+    """The org's own posts and views per organic client and organic share of new clients,
+    over the last HISTORY_DAYS. Each rate is None when there isn't enough history.
+    Cached per org and day for a few minutes: the roadmap reads it on every week switch."""
+    import time
+
+    key = (str(org_id), today)
+    hit = _rate_cache.get(key)
+    if hit and time.monotonic() - hit[0] < _RATE_CACHE_TTL_SEC:
+        return hit[1]
+
+    from app.models.client import Client
+    from app.services.date_window import org_tz
+    from app.services.kpi_integration_sync import collect_funnel_facts
+
+    tz = org_tz(db, org_id)
+    start = today - timedelta(days=HISTORY_DAYS - 1)
+    weeks, _first = _weekly_posts(db, org_id, tz, start, today)
+    posts = sum(w["posts"] for w in weeks.values())
+    views = sum(w["views"] for w in weeks.values())
+
+    closed = collect_funnel_facts(db, org_id, start, today).closed
+    paid = set()
+    if closed:
+        paid = {
+            cid
+            for (cid,) in db.query(Client.id).filter(
+                Client.org_id == org_id, Client.id.in_(list(closed)), Client.source_channel == "paid"
+            )
+        }
+    total = len(closed)
+    organic = total - len(paid)
+
+    out: Dict[str, Any] = {
+        "window_days": HISTORY_DAYS,
+        "posts": posts,
+        "views": views,
+        "clients": total,
+        "organic_clients": organic,
+        "organicPct": round(100.0 * organic / total, 1) if total >= MIN_HISTORY_CLIENTS and organic else None,
+        "postsPerClient": round(posts / organic, 1) if organic >= MIN_HISTORY_CLIENTS and posts else None,
+        "viewsPerClient": float(round(views / organic)) if organic >= MIN_HISTORY_CLIENTS and views else None,
+    }
+    _rate_cache[key] = (time.monotonic(), out)
+    return out
+
+
+def resolve_content_rates(coach: Dict[str, float], history: Dict[str, Any]) -> Dict[str, Any]:
+    """Each content rate from the coach, else the org's history, else the starter estimate,
+    with where each came from."""
+    from app.services.client_roadmap import CONTENT_RATE_KEYS, STARTER_CONTENT_RATES
+
+    rates: Dict[str, float] = {}
+    sources: Dict[str, str] = {}
+    for k in CONTENT_RATE_KEYS:
+        if coach.get(k):
+            rates[k], sources[k] = float(coach[k]), "coach"
+        elif history.get(k):
+            rates[k], sources[k] = float(history[k]), "history"
+        else:
+            rates[k], sources[k] = float(STARTER_CONTENT_RATES[k]), "starter"
+    return {"rates": rates, "sources": sources}

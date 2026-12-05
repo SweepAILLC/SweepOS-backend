@@ -379,3 +379,40 @@ def test_paid_leads_by_day_matches_full_funnel_scan(db, world):
     got = paid_leads_by_day(db, org.id, ws, we)
     assert got == expected
     assert sum(got.values()) == 4
+
+
+def test_content_model_turns_new_clients_into_posts_and_views(db, world):
+    from datetime import datetime as _dt
+
+    from app.models.instagram_media import InstagramMedia
+    from app.services import content_attribution as ca
+
+    ca._rate_cache.clear()
+    org, user, coach, base = _build(db, world)
+    # New account, no history: starter estimate, labelled as such.
+    v = coach.get(base).json()
+    cm = v["header"]["content_model"]
+    assert set(cm["sources"].values()) == {"starter"}
+    req = v["header"]["required_inputs"]
+    # 25 new clients/month x 100% organic x 8 posts / 10K views each.
+    assert req["posts"] == 200.0 and req["views"] == 250_000
+    wk = v["week"]
+    assert wk["targets"]["posts"] is not None and wk["targets"]["views"] is not None
+
+    # Coach sets the content rates: they win, and the targets follow.
+    ca._rate_cache.clear()
+    r = coach.put(base, json={"rates": {**v["roadmap"]["rates"], "postsPerClient": 4, "viewsPerClient": 2000, "organicPct": 50}})
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert v["header"]["content_model"]["sources"] == {"organicPct": "coach", "postsPerClient": "coach", "viewsPerClient": "coach"}
+    assert v["header"]["required_inputs"]["posts"] == 50.0  # 25 x 50% x 4
+    assert v["header"]["required_inputs"]["views"] == 25_000
+
+    # Posts in the selected week show up as actuals and month to date.
+    day = date.fromisoformat(v["week"]["week_start"])
+    db.add(InstagramMedia(org_id=org.id, ig_media_id="cm1", posted_at=_dt.combine(max(day, START), _dt.min.time()), views=1234, metrics_settled=True))
+    db.flush()
+    w = coach.get(f"{base}?week={v['week']['week_start']}").json()["week"]
+    assert w["actuals"]["posts"] == 1 and w["actuals"]["views"] == 1234
+    assert w["month_to_date"]["actuals"]["posts"] >= 1
+    assert w["month_to_date"]["month_targets"]["posts"] is not None
