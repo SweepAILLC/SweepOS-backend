@@ -9,6 +9,7 @@ Every query filters on ``org_id``; the client's org comes from the session
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import date, datetime
 from typing import Optional
@@ -58,6 +59,8 @@ from app.services.client_roadmap_view import (
     sync_months,
 )
 
+_log = logging.getLogger(__name__)
+
 portal_router = APIRouter()
 admin_router = APIRouter()
 
@@ -106,16 +109,16 @@ def _week_row(db: Session, roadmap: ClientRoadmap, week_start: date) -> ClientRo
     return row
 
 
-def _task(db: Session, roadmap: ClientRoadmap, task_id: UUID) -> ClientRoadmapTask:
-    t = (
-        db.query(ClientRoadmapTask)
-        .filter(
-            ClientRoadmapTask.id == task_id,
-            ClientRoadmapTask.roadmap_id == roadmap.id,
-            ClientRoadmapTask.org_id == roadmap.org_id,
-        )
-        .first()
+def _task(db: Session, roadmap: ClientRoadmap, task_id: UUID, *, drafts: bool = False) -> ClientRoadmapTask:
+    """A task on this roadmap. Drafts awaiting the coach's approval only resolve for the coach."""
+    q = db.query(ClientRoadmapTask).filter(
+        ClientRoadmapTask.id == task_id,
+        ClientRoadmapTask.roadmap_id == roadmap.id,
+        ClientRoadmapTask.org_id == roadmap.org_id,
     )
+    if not drafts:
+        q = q.filter(ClientRoadmapTask.pending_approval.is_(False))
+    t = q.first()
     if t is None:
         raise _not_found("Task")
     return t
@@ -173,8 +176,9 @@ def _set_done(t: ClientRoadmapTask, done: bool, user: User) -> None:
         t.completed_by_user_id = None
 
 
-def _view(db: Session, roadmap: ClientRoadmap, week: Optional[date]) -> dict:
-    return build_view(db, roadmap, week=week)
+def _view(db: Session, roadmap: ClientRoadmap, week: Optional[date], *, coach: bool) -> dict:
+    """The coach also sees draft tasks awaiting approval; the client never does."""
+    return build_view(db, roadmap, week=week, include_drafts=coach)
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +200,7 @@ def portal_get_roadmap(
     r = get_roadmap(db, org_id, published_only=True)
     if r is None:
         return {"roadmap": None}
-    return _view(db, r, week)
+    return _view(db, r, week, coach=False)
 
 
 @portal_router.post("/roadmap/tasks", status_code=status.HTTP_201_CREATED)
@@ -338,7 +342,7 @@ def admin_get_roadmap(
     r = get_roadmap(db, org_id, published_only=False)
     if r is None:
         return {"roadmap": None}
-    return _view(db, r, week)
+    return _view(db, r, week, coach=True)
 
 
 @admin_router.put("/organizations/{org_id}/roadmap")
@@ -413,8 +417,18 @@ def admin_upsert_roadmap(
     db.flush()
     if replan_needed:
         replan(db, r)
+    # Sweep's pipeline shows the same program dates in the client's drawer.
+    sp = db.begin_nested()
+    try:
+        from app.services.client_org_link import push_org_program_to_client
+
+        push_org_program_to_client(db, org)
+        sp.commit()
+    except Exception as e:
+        sp.rollback()
+        _log.warning("program sync to pipeline client failed org=%s: %s", org_id, e)
     db.commit()
-    return _view(db, r, None)
+    return _view(db, r, None, coach=True)
 
 
 @admin_router.post("/organizations/{org_id}/roadmap/apply-template")
@@ -431,7 +445,7 @@ def admin_apply_template(
         raise HTTPException(status_code=422, detail=str(e))
     r.updated_at = datetime.utcnow()
     db.commit()
-    return _view(db, r, None)
+    return _view(db, r, None, coach=True)
 
 
 @admin_router.post("/organizations/{org_id}/roadmap/ramp")
@@ -446,7 +460,7 @@ def admin_ramp_goals(
     db.flush()
     replan(db, r)
     db.commit()
-    return _view(db, r, None)
+    return _view(db, r, None, coach=True)
 
 
 @admin_router.post("/organizations/{org_id}/roadmap/publish")
@@ -563,8 +577,10 @@ def admin_update_task(
     user: User = Depends(require_admin),
 ):
     r = _coach_roadmap(db, org_id)
-    t = _task(db, r, task_id)
+    t = _task(db, r, task_id, drafts=True)
     fields = body.model_dump(exclude_unset=True)
+    if fields.get("approved") is True:
+        t.pending_approval = False
     if "week_start" in fields and fields["week_start"] is not None:
         t.week_start = _require_week(db, r, fields["week_start"])
     if "resource_doc_id" in fields:
@@ -589,5 +605,28 @@ def admin_delete_task(
     _: User = Depends(require_admin),
 ):
     r = _coach_roadmap(db, org_id)
-    db.delete(_task(db, r, task_id))
+    db.delete(_task(db, r, task_id, drafts=True))
     db.commit()
+
+
+@admin_router.post("/organizations/{org_id}/roadmap/weeks/{week_start}/approve-drafts")
+def admin_approve_week_drafts(
+    org_id: UUID,
+    week_start: date,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Approve every draft task in a week (e.g. all of a call's takeaways) at once."""
+    r = _coach_roadmap(db, org_id)
+    n = (
+        db.query(ClientRoadmapTask)
+        .filter(
+            ClientRoadmapTask.roadmap_id == r.id,
+            ClientRoadmapTask.org_id == org_id,
+            ClientRoadmapTask.week_start == week_start,
+            ClientRoadmapTask.pending_approval.is_(True),
+        )
+        .update({ClientRoadmapTask.pending_approval: False}, synchronize_session=False)
+    )
+    db.commit()
+    return {"approved": n}

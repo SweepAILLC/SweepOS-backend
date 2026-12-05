@@ -2,6 +2,7 @@
 Admin API endpoints for managing organizations, permissions, and global settings.
 Only accessible to admin/owner users.
 """
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, asc, and_, or_, text, exists
@@ -701,10 +702,24 @@ def update_organization(
         from app.services.client_roadmap_view import sync_roadmap_to_program
 
         sync_roadmap_to_program(db, org)
+        _mirror_program_to_pipeline(db, org)
 
     db.commit()
     db.refresh(org)
     return org
+
+
+def _mirror_program_to_pipeline(db: Session, org) -> None:
+    """Copy the org's program dates to its client in Sweep's pipeline (best effort)."""
+    sp = db.begin_nested()
+    try:
+        from app.services.client_org_link import push_org_program_to_client
+
+        push_org_program_to_client(db, org)
+        sp.commit()
+    except Exception as e:
+        sp.rollback()
+        logging.getLogger(__name__).warning("program sync to pipeline client failed org=%s: %s", org.id, e)
 
 
 def _safe_sql_ident(name: str) -> bool:

@@ -113,6 +113,8 @@ class CoachTaskUpdateIn(_Strict):
     resource_doc_id: Optional[str] = Field(None, max_length=128)
     sort_order: Optional[int] = Field(None, ge=0, le=10_000)
     completed: Optional[bool] = None
+    # Approve a draft (e.g. from call takeaways) so the client sees it.
+    approved: Optional[bool] = None
 
 
 # ----- client --------------------------------------------------------------

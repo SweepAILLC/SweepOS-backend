@@ -11,6 +11,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.session import Base
@@ -35,6 +37,8 @@ FUNNEL_MODES = (FUNNEL_MODE_ORGANIC, FUNNEL_MODE_PAID)
 
 TASK_SOURCE_COACH = "coach"
 TASK_SOURCE_CLIENT = "client"
+# Drafted from a Fathom call's takeaways; starts pending_approval until the coach approves.
+TASK_SOURCE_CALL = "call"
 
 MAX_TASKS_PER_WEEK = 30
 
@@ -130,6 +134,10 @@ class ClientRoadmapTask(Base):
     resource_doc_id = Column(String(128), nullable=True)  # resource_documents.resource_id
     sort_order = Column(Integer, nullable=False, default=0)
     source = Column(String(16), nullable=False, default=TASK_SOURCE_COACH)
+    # Drafts (e.g. from call takeaways) the coach hasn't approved: hidden from the client.
+    pending_approval = Column(Boolean, nullable=False, default=False, server_default=sa_false())
+    # Where an auto-created task came from ("call:<insight id>:<n>"); unique per roadmap.
+    origin_ref = Column(String(96), nullable=True)
     created_by_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     completed_at = Column(DateTime, nullable=True)
     completed_by_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
