@@ -25,7 +25,7 @@ import math
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -212,26 +212,92 @@ def _weekly_posts(
     return weeks, _local_date(first, tz)
 
 
+def _conversions(db: Session, org_id: uuid.UUID, start: date, end: date) -> Tuple[Dict[uuid.UUID, date], Set[uuid.UUID]]:
+    """Clients whose first conversion falls in [start, end], and which of them are tagged
+    paid. Same conversion rule as the KPI tracker and Funnels dashboard
+    (`conversion_dates_by_client`), but it reads only closed sales calls, not every
+    check-in, so it stays fast on big orgs."""
+    from app.models.client import Client
+    from app.models.client_checkin import ClientCheckIn
+    from app.services.kpi_integration_sync import conversion_dates_by_client
+
+    closed_calls = (
+        db.query(ClientCheckIn.client_id, ClientCheckIn.start_time, ClientCheckIn.is_sales_call, ClientCheckIn.sale_closed)
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.sale_closed.is_(True),
+        )
+        .all()
+    )
+    closed = {cid: d for cid, d in conversion_dates_by_client(db, org_id, closed_calls).items() if start <= d <= end}
+    paid: Set[uuid.UUID] = set()
+    ids = list(closed)
+    for i in range(0, len(ids), 5000):
+        paid |= {
+            cid
+            for (cid,) in db.query(Client.id).filter(
+                Client.org_id == org_id, Client.id.in_(ids[i : i + 5000]), Client.source_channel == "paid"
+            )
+        }
+    return closed, paid
+
+
+def _new_client_cash(db: Session, org_id: uuid.UUID, conv: Dict[uuid.UUID, date]) -> Dict[date, int]:
+    """Payments from each client in the NEW_CLIENT_CASH_DAYS from their conversion,
+    summed by conversion week. Stripe succeeded, Whop paid, manual not superseded."""
+    from app.models.manual_payment import ManualPayment
+    from app.models.stripe_payment import StripePayment
+    from app.models.whop_payment import WhopPayment
+    from app.services.kpi_integration_sync import _WHOP_PAID
+
+    if not conv:
+        return {}
+    lo = datetime.combine(min(conv.values()) - timedelta(days=1), datetime.min.time())
+    hi = datetime.combine(max(conv.values()) + timedelta(days=NEW_CLIENT_CASH_DAYS + 1), datetime.min.time())
+    ids = list(conv)
+    rows: List[Tuple[Any, Any, int]] = []
+    for i in range(0, len(ids), 5000):
+        chunk = ids[i : i + 5000]
+        rows += db.query(StripePayment.client_id, StripePayment.created_at, StripePayment.amount_cents).filter(
+            StripePayment.org_id == org_id, StripePayment.status == "succeeded", StripePayment.client_id.in_(chunk),
+            StripePayment.created_at >= lo, StripePayment.created_at < hi,
+        ).all()
+        rows += [
+            (c, t, a)
+            for c, t, a, st in db.query(WhopPayment.client_id, WhopPayment.created_at, WhopPayment.amount_cents, WhopPayment.status).filter(
+                WhopPayment.org_id == org_id, WhopPayment.client_id.in_(chunk),
+                WhopPayment.created_at >= lo, WhopPayment.created_at < hi,
+            )
+            if (st or "").lower() in _WHOP_PAID
+        ]
+        rows += [
+            (c, pd or ca_, a)
+            for c, pd, ca_, a in db.query(ManualPayment.client_id, ManualPayment.payment_date, ManualPayment.created_at, ManualPayment.amount_cents).filter(
+                ManualPayment.org_id == org_id, ManualPayment.superseded_at.is_(None), ManualPayment.client_id.in_(chunk),
+            )
+        ]
+    cash: Dict[date, int] = {}
+    for cid, paid_at, cents in rows:
+        d0 = conv.get(cid)
+        if d0 is None or paid_at is None:
+            continue
+        day = paid_at.date() if isinstance(paid_at, datetime) else paid_at
+        if d0 <= day < d0 + timedelta(days=NEW_CLIENT_CASH_DAYS):
+            cash[monday_of(d0)] = cash.get(monday_of(d0), 0) + int(cents or 0)
+    return cash
+
+
 def _organic_clients_and_cash(
     db: Session, org_id: uuid.UUID, start: date, end: date
 ) -> Tuple[Dict[date, int], Dict[date, int]]:
     """Organic new clients and their first-30-day cash, by conversion week."""
-    from app.services.kpi_integration_sync import collect_funnel_facts
-
-    facts = collect_funnel_facts(db, org_id, start, end + timedelta(days=NEW_CLIENT_CASH_DAYS), channel="organic")
-    closed = {cid: d for cid, d in facts.closed.items() if start <= d <= end}
+    closed, paid = _conversions(db, org_id, start, end)
+    organic = {cid: d for cid, d in closed.items() if cid not in paid}
     clients: Dict[date, int] = {}
-    for d in closed.values():
+    for d in organic.values():
         clients[monday_of(d)] = clients.get(monday_of(d), 0) + 1
-    cash: Dict[date, int] = {}
-    for cid, paid_at, cents in facts.cash:
-        conv = closed.get(cid) if cid else None
-        if conv is None or paid_at is None:
-            continue
-        paid_day = paid_at.date()
-        if conv <= paid_day < conv + timedelta(days=NEW_CLIENT_CASH_DAYS):
-            cash[monday_of(conv)] = cash.get(monday_of(conv), 0) + int(cents or 0)
-    return clients, cash
+    return clients, _new_client_cash(db, org_id, organic)
 
 
 def _survey_evidence(db: Session, org_id: uuid.UUID, start: date, end: date) -> Dict[str, Any]:
@@ -422,9 +488,7 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
     if hit and time.monotonic() - hit[0] < _RATE_CACHE_TTL_SEC:
         return hit[1]
 
-    from app.models.client import Client
     from app.services.date_window import org_tz
-    from app.services.kpi_integration_sync import collect_funnel_facts
 
     tz = org_tz(db, org_id)
     start = today - timedelta(days=HISTORY_DAYS - 1)
@@ -432,15 +496,7 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
     posts = sum(w["posts"] for w in weeks.values())
     views = sum(w["views"] for w in weeks.values())
 
-    closed = collect_funnel_facts(db, org_id, start, today).closed
-    paid = set()
-    if closed:
-        paid = {
-            cid
-            for (cid,) in db.query(Client.id).filter(
-                Client.org_id == org_id, Client.id.in_(list(closed)), Client.source_channel == "paid"
-            )
-        }
+    closed, paid = _conversions(db, org_id, start, today)
     total = len(closed)
     organic = total - len(paid)
 

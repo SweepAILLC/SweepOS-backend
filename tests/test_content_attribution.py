@@ -225,3 +225,67 @@ def test_instagram_posts_tick_kpi_content_posted_without_clearing_manual(db):
     assert rows[d2].content_posted is True and rows[d2].calls_booked == 2  # updated, rest kept
     assert rows[d3].content_posted is True  # manual tick left alone
     assert ca.mark_kpi_content_posted(db, org.id) == 0  # idempotent
+
+
+# ----- access control ---------------------------------------------------------------------
+
+
+def _ig_app(db, user):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import instagram as api
+    from app.api.deps import get_current_user
+    from app.db.session import get_db
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/instagram")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    return TestClient(app)
+
+
+@pg
+def test_endpoint_requires_marketing_intel_and_reads_only_the_callers_org(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import instagram as api
+
+    a, b = _org(db), _org(db)
+    _post(db, b, datetime.utcnow() - timedelta(days=7), 777)  # endpoints use the real today
+    db.flush()
+    user = SimpleNamespace(id=uuid.uuid4(), org_id=a.id, selected_org_id=a.id)
+
+    monkeypatch.setattr(api, "check_tab_access", lambda *a_, **k: False)
+    assert _ig_app(db, user).get("/instagram/content-attribution").status_code == 403
+
+    monkeypatch.setattr(api, "check_tab_access", lambda *a_, **k: True)
+    r = _ig_app(db, user).get("/instagram/content-attribution?days=28")
+    assert r.status_code == 200, r.text
+    assert r.json()["totals"]["posts"] == 0  # org b's post is not visible to org a
+    # Out-of-range windows are rejected, not clamped silently.
+    assert _ig_app(db, user).get("/instagram/content-attribution?days=7").status_code == 422
+    assert _ig_app(db, user).get("/instagram/content-attribution?days=9999").status_code == 422
+
+    # Switching to org b (multi-org user) reads org b.
+    user.selected_org_id = b.id
+    assert _ig_app(db, user).get("/instagram/content-attribution?days=28").json()["totals"]["posts"] == 1
+
+
+@pg
+def test_mcp_tool_is_gated_and_scoped(db, monkeypatch):
+    import json
+
+    from app.mcp import extra_tools as et
+
+    a = _org(db)
+    _post(db, a, datetime.utcnow() - timedelta(days=7), 50)
+    db.flush()
+    monkeypatch.setattr(et, "_gate_content_studio", lambda *a_, **k: {"content": [{"type": "text", "text": '{"error":"locked"}'}]})
+    denied = et.run_extra_tool("get_content_to_client", {}, a.id, db)
+    assert "locked" in denied["content"][0]["text"]
+
+    monkeypatch.setattr(et, "_gate_content_studio", lambda *a_, **k: None)
+    ok = et.run_extra_tool("get_content_to_client", {"days": 5}, a.id, db)  # clamped to 28
+    payload = json.loads(ok["content"][0]["text"])
+    assert payload["window"]["days"] == 28 and payload["totals"]["posts"] == 1
