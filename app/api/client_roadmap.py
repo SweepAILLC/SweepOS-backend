@@ -51,7 +51,9 @@ from app.services.client_roadmap_view import (
     build_view,
     doc_is_visible,
     get_roadmap,
+    measured_monthly_revenue_cents,
     org_today,
+    replan,
     roadmap_span,
     sync_months,
 )
@@ -349,7 +351,11 @@ def admin_upsert_roadmap(
     org = _org(db, org_id)
     r = get_roadmap(db, org_id, published_only=False)
     fields = body.model_dump(exclude_unset=True)
-    # Program dates live on the org (the client card); the roadmap follows them.
+    # Program dates live on the org; the roadmap follows them.
+    replan_needed = r is None or any(
+        k in fields
+        for k in ("start_date", "end_date", "duration_months", "baseline_monthly_revenue_cents", "target_monthly_revenue_cents")
+    )
     req_start = fields.pop("start_date", None)
     req_end = fields.pop("end_date", None)
     req_months = fields.pop("duration_months", None)
@@ -373,13 +379,15 @@ def admin_upsert_roadmap(
     org.program_start_date = start
     org.program_end_date = end
 
-    if r is None:
+    created = r is None
+    if created:
         r = ClientRoadmap(
             org_id=org_id,
             title="Client Roadmap",
             start_date=start,
             duration_months=rm.months_covering(start, end),
-            baseline_monthly_revenue_cents=0,
+            # Plan from what they collect today unless the coach says otherwise.
+            baseline_monthly_revenue_cents=measured_monthly_revenue_cents(db, org_id, org_today(db, org_id)),
             target_monthly_revenue_cents=0,
             aov_cents=0,
             funnel_mode="organic_dm",
@@ -397,6 +405,12 @@ def admin_upsert_roadmap(
     r.updated_at = datetime.utcnow()
     db.flush()
     sync_months(db, r)
+    if created:
+        # Starting content (phases, weekly focus, tasks, SOP links); the coach edits it in place.
+        tpl.apply_template(db, r, tpl.SWEEP_SCALING_FLOW, user_id=user.id)
+    db.flush()
+    if replan_needed:
+        replan(db, r)
     db.commit()
     return _view(db, r, None)
 
@@ -424,15 +438,11 @@ def admin_ramp_goals(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    """Reset monthly revenue goals to the ramp from baseline to target."""
+    """Re-scale monthly revenue goals from current revenue to the goal by the end date."""
     r = _coach_roadmap(db, org_id)
     sync_months(db, r)
     db.flush()
-    goals = rm.ramp_month_goals(r.baseline_monthly_revenue_cents, r.target_monthly_revenue_cents, r.duration_months)
-    for m in db.query(ClientRoadmapMonth).filter(
-        ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == org_id
-    ):
-        m.revenue_goal_cents = goals[m.month_index - 1]
+    replan(db, r)
     db.commit()
     return _view(db, r, None)
 

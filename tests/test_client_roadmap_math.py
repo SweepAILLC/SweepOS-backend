@@ -172,3 +172,32 @@ def test_template_shape_and_sop_links():
     # longer programs repeat the last month; shorter ones truncate
     assert template_month(tpl, 9) is tpl["months"][-1]
     assert template_month(tpl, 1) is tpl["months"][0]
+
+
+def test_replan_keeps_past_months_and_ramps_the_rest():
+    start = date(2026, 1, 1)
+    end = rm.roadmap_end(start, 6)
+    old = [100, 200, 300, 400, 500, 600]
+    # Mid month 3: months 1-2 keep their goals, 3-6 ramp from current to target.
+    out = rm.replan_month_goals(
+        start=start, end=end, months=6, today=date(2026, 3, 10),
+        current_goals=old, current_cents=1_000_000, target_cents=2_000_000,
+    )
+    assert out[:2] == [100, 200]
+    assert out[2:] == rm.ramp_month_goals(1_000_000, 2_000_000, 4)
+    assert out[-1] == 2_000_000
+
+
+def test_replan_before_start_ramps_everything_after_end_changes_nothing():
+    start = date(2026, 1, 1)
+    end = rm.roadmap_end(start, 3)
+    before = rm.replan_month_goals(
+        start=start, end=end, months=3, today=date(2025, 12, 1),
+        current_goals=[0, 0, 0], current_cents=0, target_cents=3_000_000,
+    )
+    assert before == rm.ramp_month_goals(0, 3_000_000, 3)
+    after = rm.replan_month_goals(
+        start=start, end=end, months=3, today=date(2026, 6, 1),
+        current_goals=[1, 2, 3], current_cents=0, target_cents=3_000_000,
+    )
+    assert after == [1, 2, 3]

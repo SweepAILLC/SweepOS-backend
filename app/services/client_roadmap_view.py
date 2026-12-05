@@ -6,7 +6,7 @@ selected week's tasks, KPI daily sums, processor cash, docs catalog) — no per-
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -93,6 +93,39 @@ def sync_months(db: Session, r: ClientRoadmap) -> None:
             db.delete(m)
 
 
+def measured_monthly_revenue_cents(db: Session, org_id, today: date) -> int:
+    """Cash collected over the last 30 days (KPI cash, Stripe/Whop fallback)."""
+    frm = today - timedelta(days=29)
+    daily = rm.load_kpi_daily(db, org_id, frm, today)
+    cash = rm.merge_cash_sources(
+        {d: v["cash_cents"] for d, v in daily.items()}, rm.load_processor_cash(db, org_id, frm, today)
+    )
+    return int(sum(cash.values()))
+
+
+def replan(db: Session, r: ClientRoadmap) -> None:
+    """Re-scale monthly revenue goals from current revenue to the goal by the end date."""
+    start, end, n = roadmap_span(db, r)
+    rows = {
+        m.month_index: m
+        for m in db.query(ClientRoadmapMonth)
+        .filter(ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == r.org_id)
+        .all()
+    }
+    goals = rm.replan_month_goals(
+        start=start,
+        end=end,
+        months=n,
+        today=org_today(db, r.org_id),
+        current_goals=[int(rows[i].revenue_goal_cents) if i in rows else 0 for i in range(1, n + 1)],
+        current_cents=r.baseline_monthly_revenue_cents or 0,
+        target_cents=r.target_monthly_revenue_cents or 0,
+    )
+    for i, m in rows.items():
+        if 1 <= i <= n:
+            m.revenue_goal_cents = goals[i - 1]
+
+
 def sync_roadmap_to_program(db: Session, org: Organization) -> Optional[ClientRoadmap]:
     """Re-fit the org's roadmap to its program dates after they change."""
     r = get_roadmap(db, org.id, published_only=False)
@@ -106,6 +139,8 @@ def sync_roadmap_to_program(db: Session, org: Organization) -> Optional[ClientRo
     r.updated_at = datetime.utcnow()
     db.flush()
     sync_months(db, r)
+    db.flush()
+    replan(db, r)
     return r
 
 

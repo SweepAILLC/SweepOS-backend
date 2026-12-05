@@ -234,6 +234,34 @@ def required_monthly_inputs(*, target_cents: int, aov_cents: int, rates: Dict[st
 # ---------------------------------------------------------------------------
 # Pacing
 # ---------------------------------------------------------------------------
+def replan_month_goals(
+    *,
+    start: date,
+    end: date,
+    months: int,
+    today: date,
+    current_goals: Sequence[int],
+    current_cents: int,
+    target_cents: int,
+) -> List[int]:
+    """Scale the plan from where the client is now to the goal by the end date.
+
+    Months already over keep their goals (pacing to date stays honest). The month
+    containing ``today`` and every later month ramp from ``current_cents`` up to
+    ``target_cents``, landing on the target in the last month. Before the start
+    the whole program ramps; after the end nothing changes.
+    """
+    months = max(1, int(months))
+    goals = [int(current_goals[i]) if i < len(current_goals) else 0 for i in range(months)]
+    if today > end:
+        return goals
+    first = 1 if today < start else (month_index_for(start, months, today, end) or 1)
+    remaining = months - first + 1
+    ramp = ramp_month_goals(current_cents, target_cents, remaining)
+    goals[first - 1 :] = ramp
+    return goals
+
+
 def planned_to_date(start: date, month_goals: Sequence[int], as_of: date, end: Optional[date] = None) -> float:
     """Planned cents through ``as_of`` inclusive, each month prorated by day."""
     total = 0.0

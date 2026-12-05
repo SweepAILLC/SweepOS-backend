@@ -283,3 +283,25 @@ def test_client_card_dates_drive_the_roadmap(db, world):
     assert v["roadmap"]["end_date"] == org.program_end_date.isoformat()
     assert len(v["months"]) == 3
     assert v["months"][-1]["end"] == org.program_end_date.isoformat()
+
+
+def test_changing_goal_rescales_only_current_and_future_months(db, world):
+    from app.services import client_roadmap as rm
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    start = date.today() - timedelta(days=70)  # months 1-2 are over
+    v = coach.put(base, json={"start_date": start.isoformat(), "baseline_monthly_revenue_cents": 1_000_000, "target_monthly_revenue_cents": 3_000_000}).json()
+    # Created with starting content, no template step needed.
+    assert v["months"][0]["phase_name"] and v["months"][0]["phase_name"] != "Month 1"
+    past = [m["revenue_goal_cents"] for m in v["months"][:2]]
+    v = coach.put(base, json={"target_monthly_revenue_cents": 5_000_000}).json()
+    goals = [m["revenue_goal_cents"] for m in v["months"]]
+    assert goals[:2] == past
+    assert goals[-1] == 5_000_000
+    # Current revenue changed mid-program: the rest of the plan scales from it.
+    v = coach.put(base, json={"baseline_monthly_revenue_cents": 2_500_000}).json()
+    goals2 = [m["revenue_goal_cents"] for m in v["months"]]
+    assert goals2[:2] == past
+    assert goals2[2:] == rm.ramp_month_goals(2_500_000, 5_000_000, len(goals2) - 2)
