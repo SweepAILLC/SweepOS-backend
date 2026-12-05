@@ -510,7 +510,11 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
         "postsPerClient": round(posts / organic, 1) if organic >= MIN_HISTORY_CLIENTS and posts else None,
         "viewsPerClient": float(round(views / organic)) if organic >= MIN_HISTORY_CLIENTS and views else None,
     }
-    _rate_cache[key] = (time.monotonic(), out)
+    now = time.monotonic()
+    # Drop expired entries so the cache stays bounded by the orgs active in the last TTL.
+    for k in [k for k, (ts, _v) in _rate_cache.items() if now - ts >= _RATE_CACHE_TTL_SEC]:
+        _rate_cache.pop(k, None)
+    _rate_cache[key] = (now, out)
     return out
 
 

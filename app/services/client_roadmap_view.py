@@ -250,7 +250,15 @@ def build_view(
     # Content model: posts and views each week needs, from its new-client target.
     from app.services import content_attribution as ca
 
-    content_history = ca.content_rates_from_history(db, org_id, today)
+    # The content model is an add-on: if its data can't load, fall back to starter
+    # estimates rather than failing the whole roadmap.
+    # A savepoint, so a failure here can't roll back an edit made earlier in this request.
+    try:
+        with db.begin_nested():
+            content_history = ca.content_rates_from_history(db, org_id, today)
+    except Exception as e:
+        _log.warning("roadmap content history failed org=%s: %s", org_id, e)
+        content_history = {"window_days": ca.HISTORY_DAYS, "posts": 0, "views": 0, "clients": 0, "organic_clients": 0}
     for w in weeks:
         m = by_index.get(w["month_index"])
         month_rates = rm.effective_rates(roadmap.rates, m.rate_overrides if m else None)
@@ -279,7 +287,12 @@ def build_view(
     # Instagram posts and views on posts published each week (org-local Monday weeks).
     weekly_content: Dict[date, Dict[str, Any]] = {}
     if actual_end >= start:
-        weekly_content, _first = ca._weekly_posts(db, org_id, ca.org_tz_for(db, org_id), rm.monday_of(start), actual_end)
+        try:
+            with db.begin_nested():
+                weekly_content, _first = ca._weekly_posts(db, org_id, ca.org_tz_for(db, org_id), rm.monday_of(start), actual_end)
+        except Exception as e:
+            _log.warning("roadmap weekly content failed org=%s: %s", org_id, e)
+            weekly_content = {}
     weekly_cash: Dict[date, int] = {}
     for d, v in cash_by_day.items():
         weekly_cash[rm.monday_of(d)] = weekly_cash.get(rm.monday_of(d), 0) + v

@@ -289,3 +289,19 @@ def test_mcp_tool_is_gated_and_scoped(db, monkeypatch):
     ok = et.run_extra_tool("get_content_to_client", {"days": 5}, a.id, db)  # clamped to 28
     payload = json.loads(ok["content"][0]["text"])
     assert payload["window"]["days"] == 28 and payload["totals"]["posts"] == 1
+
+
+def test_rate_cache_drops_expired_entries(monkeypatch):
+    import time
+
+    ca._rate_cache.clear()
+    ca._rate_cache[("old-org", date(2026, 1, 1))] = (time.monotonic() - ca._RATE_CACHE_TTL_SEC - 1, {})
+    monkeypatch.setattr(ca, "_weekly_posts", lambda *a, **k: ({}, None))
+    monkeypatch.setattr(ca, "_conversions", lambda *a, **k: ({}, set()))
+    import app.services.date_window as dw
+
+    monkeypatch.setattr(dw, "org_tz", lambda *a, **k: __import__("zoneinfo").ZoneInfo("UTC"))
+    ca.content_rates_from_history(None, uuid.uuid4(), date(2026, 6, 1))
+    assert ("old-org", date(2026, 1, 1)) not in ca._rate_cache
+    assert len(ca._rate_cache) == 1
+    ca._rate_cache.clear()

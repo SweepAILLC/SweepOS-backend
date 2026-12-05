@@ -416,3 +416,43 @@ def test_content_model_turns_new_clients_into_posts_and_views(db, world):
     assert w["actuals"]["posts"] == 1 and w["actuals"]["views"] == 1234
     assert w["month_to_date"]["actuals"]["posts"] >= 1
     assert w["month_to_date"]["month_targets"]["posts"] is not None
+
+
+def test_roadmap_still_loads_when_content_data_fails(db, world, monkeypatch):
+    from app.services import content_attribution as ca
+
+    org, user, coach, base = _build(db, world)
+    ca._rate_cache.clear()
+
+    def boom(*a, **k):
+        raise RuntimeError("instagram table unavailable")
+
+    monkeypatch.setattr(ca, "content_rates_from_history", boom)
+    monkeypatch.setattr(ca, "_weekly_posts", boom)
+    r = coach.get(base)
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert set(v["header"]["content_model"]["sources"].values()) == {"starter"}
+    assert v["week"]["actuals"]["posts"] == 0
+
+
+def test_content_failure_does_not_undo_a_coach_edit(db, world, monkeypatch):
+    """The content lookup fails after the coach's change is flushed in the same request:
+    the change must survive (savepoint, not a full rollback)."""
+    from app.services import content_attribution as ca
+
+    org, user, coach, base = _build(db, world)
+    ca._rate_cache.clear()
+
+    def boom(*a, **k):
+        from sqlalchemy import text
+
+        db.execute(text("SELECT * FROM table_that_does_not_exist"))
+
+    monkeypatch.setattr(ca, "content_rates_from_history", boom)
+    r = coach.put(base, json={"title": "Edited by coach"})
+    assert r.status_code == 200, r.text
+    assert r.json()["roadmap"]["title"] == "Edited by coach"
+    monkeypatch.undo()
+    ca._rate_cache.clear()
+    assert coach.get(base).json()["roadmap"]["title"] == "Edited by coach"
