@@ -222,3 +222,21 @@ def test_content_rate_validation():
         _clean_rates({"organicPct": 150})
     with pytest.raises(ValueError):
         _clean_rates({"postsPerClient": 0})
+
+
+def test_template_links_real_sops_and_uses_every_one():
+    from app.services import roadmap_templates as t
+    from app.services.resource_documents import BUILTIN_DOCS
+
+    sops = {d["resource_id"] for d in BUILTIN_DOCS if d.get("category") == "SOP"}
+    tasks = [x for m in t._MONTHS for w in m["weeks"] for x in w["tasks"]] + t.REVIEW_WEEK["tasks"]
+    linked = {x["sop"] for x in tasks if x["sop"]}
+    assert linked <= sops, f"unknown SOP slugs: {linked - sops}"
+    assert linked == sops, f"SOPs missing from the timeline: {sops - linked}"
+    assert sum(1 for x in tasks if x["sop"]) / len(tasks) > 0.9
+
+
+def test_scale_comes_before_sales_and_team():
+    from app.services import roadmap_templates as t
+
+    assert [m["phase_name"] for m in t._MONTHS] == ["Foundation", "Demand", "Conversion", "Scale", "Sales & Team", "Optimise"]
