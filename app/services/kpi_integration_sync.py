@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.models.client import Client
@@ -368,19 +369,7 @@ def collect_funnel_facts(
     _, end = day_bounds_utc(window_end)
 
     # One narrow scan of the org's clients drives both the scope set and opt-ins.
-    client_rows = (
-        db.query(
-            Client.id,
-            Client.source_channel,
-            Client.source_funnel_id,
-            Client.created_at,
-            Client.opted_in_at,
-            # Set while a client exists only from an abandoned-form partial capture.
-            Client.meta["prospect"]["opt_in_pending"].as_string(),
-        )
-        .filter(Client.org_id == org_id)
-        .all()
-    )
+    client_rows = db.query(*_funnel_client_columns()).filter(Client.org_id == org_id).all()
     scope_ids: Optional[Set[uuid.UUID]] = None
     if channel in ("organic", "paid") or funnel_id is not None:
         scope_ids = set()
@@ -399,15 +388,8 @@ def collect_funnel_facts(
     opt_ins: Dict[uuid.UUID, datetime] = {}
     if channel != "organic":
         for cid, ch, _fid, created, opted, pending in client_rows:
-            if pending == "true":
-                # Abandoned form, never submitted: captured, but not an opt-in yet.
-                continue
-            # A lead tagged after its row existed (GHL sync, re-attribution) opted in at
-            # opted_in_at, not when the row was created.
-            opted_utc = _ensure_utc(opted or created)
-            if ch != "paid" or opted_utc is None or not (start <= opted_utc <= end):
-                continue
-            if _in_scope(cid):
+            opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
+            if opted_utc is not None and _in_scope(cid):
                 opt_ins[cid] = opted_utc
 
     include_organic_outreach = funnel_id is None and channel != "paid"
@@ -517,13 +499,34 @@ def paid_leads_by_day(db: Session, org_id: uuid.UUID, window_start: date, window
     from app.services.date_window import org_tz
 
     tz = org_tz(db, org_id)
-    facts = collect_funnel_facts(db, org_id, window_start, window_end, "paid", None)
+    start, _ = day_bounds_utc(window_start)
+    _, end = day_bounds_utc(window_end)
+    # Only paid clients whose opt-in time, coalesce(opted_in_at, created_at), falls in
+    # the window: the KPI snapshot and roadmap call this on every load, so don't scan
+    # the org's whole client list (and its check-ins and payments) for one count.
+    # created_at is naive UTC; opted_in_at is timezone-aware.
+    rows = (
+        db.query(*_funnel_client_columns())
+        .filter(
+            Client.org_id == org_id,
+            Client.source_channel == "paid",
+            or_(
+                and_(
+                    Client.opted_in_at.is_(None),
+                    Client.created_at >= start.replace(tzinfo=None),
+                    Client.created_at <= end.replace(tzinfo=None),
+                ),
+                and_(Client.opted_in_at >= start, Client.opted_in_at <= end),
+            ),
+        )
+        .all()
+    )
     out: Dict[date, int] = {}
-    for created in facts.opt_ins.values():
-        created_utc = _ensure_utc(created)
-        if created_utc is None:
+    for _cid, ch, _fid, created, opted, pending in rows:
+        opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
+        if opted_utc is None:
             continue
-        day = created_utc.astimezone(tz).date()
+        day = opted_utc.astimezone(tz).date()
         if window_start <= day <= window_end:
             out[day] = out.get(day, 0) + 1
     return out
@@ -597,6 +600,39 @@ def _count_host_conversions(
         n += 1
     return n
 
+
+
+def _funnel_client_columns() -> Tuple[Any, ...]:
+    """(id, source_channel, source_funnel_id, created_at, opted_in_at, opt_in_pending)."""
+    return (
+        Client.id,
+        Client.source_channel,
+        Client.source_funnel_id,
+        Client.created_at,
+        Client.opted_in_at,
+        # Set while a client exists only from an abandoned-form partial capture.
+        Client.meta["prospect"]["opt_in_pending"].as_string(),
+    )
+
+
+def _paid_opt_in_at(
+    channel: Optional[str],
+    created: Optional[datetime],
+    opted: Optional[datetime],
+    pending: Optional[str],
+    start: datetime,
+    end: datetime,
+) -> Optional[datetime]:
+    """When a paid lead opted in (UTC), if inside [start, end]; else None."""
+    if pending == "true":
+        # Abandoned form, never submitted: captured, but not an opt-in yet.
+        return None
+    # A lead tagged after its row existed (GHL sync, re-attribution) opted in at
+    # opted_in_at, not when the row was created.
+    opted_utc = _ensure_utc(opted or created)
+    if channel != "paid" or opted_utc is None or not (start <= opted_utc <= end):
+        return None
+    return opted_utc
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:

@@ -6,6 +6,7 @@ from typing import List, Optional
 from uuid import UUID
 import uuid
 import logging
+from app.core.consulting import CONSULTING, is_consulting_tier
 from app.db.session import get_db
 from app.models.user import (
     User,
@@ -263,7 +264,7 @@ def _organization_portal_fields(db: Session, org_id: UUID) -> tuple:
         return None, None, None, None, None
     return (
         row.name,
-        getattr(row, "consulting_tier", None),
+        CONSULTING if is_consulting_tier(getattr(row, "consulting_tier", None)) else None,
         getattr(row, "booking_url", None),
         getattr(row, "program_start_date", None),
         getattr(row, "program_end_date", None),

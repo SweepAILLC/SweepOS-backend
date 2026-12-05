@@ -8,6 +8,7 @@ from typing import List, Optional
 from uuid import UUID
 from datetime import datetime
 
+from app.core.consulting import is_consulting_tier
 from app.db.session import get_db
 from app.api.deps import get_current_user
 from app.models.user import User
@@ -27,9 +28,6 @@ from app.schemas.portal import (
 from app.services import portal_shared_pads as pads_svc
 
 router = APIRouter()
-
-_VALID_CONSULTING_TIERS = frozenset({"pro_consulting", "core_consulting"})
-
 
 @router.get("/org-info")
 def get_portal_org_info(
@@ -70,10 +68,10 @@ def require_consulting_org_id(
     org_id = _org_id(current_user)
     org = db.query(Organization).filter(Organization.id == org_id).first()
     tier = getattr(org, "consulting_tier", None) if org else None
-    if tier not in _VALID_CONSULTING_TIERS:
+    if not is_consulting_tier(tier):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Consulting portal requires a consulting tier for this organization",
+            detail="Consulting portal requires consulting to be on for this organization",
         )
     return org_id
 

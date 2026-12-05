@@ -1,0 +1,353 @@
+"""Client roadmap API end to end against a real Postgres (migrated to head).
+
+Runs when TEST_POSTGRES_URL is set, e.g.
+    TEST_POSTGRES_URL=$DATABASE_URL pytest tests/test_client_roadmap_api_postgres.py
+Everything runs in one outer transaction that is rolled back.
+"""
+import os
+import uuid
+from datetime import date, timedelta
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+PG_URL = os.environ.get("TEST_POSTGRES_URL")
+pytestmark = pytest.mark.skipif(not PG_URL, reason="TEST_POSTGRES_URL not set")
+
+
+@pytest.fixture()
+def db():
+    engine = create_engine(PG_URL)
+    conn = engine.connect()
+    outer = conn.begin()
+    session = Session(bind=conn, join_transaction_mode="create_savepoint")
+    try:
+        yield session
+    finally:
+        session.close()
+        outer.rollback()
+        conn.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def world(db):
+    from app.models.organization import Organization
+    from app.models.user import User
+
+    def org(tier):
+        o = Organization(id=uuid.uuid4(), name=f"rm-test-{uuid.uuid4().hex[:6]}", consulting_tier=tier)
+        db.add(o)
+        db.flush()
+        u = User(id=uuid.uuid4(), org_id=o.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+        db.add(u)
+        db.flush()
+        return o, u
+
+    a, ua = org("consulting")
+    # Legacy tier value from before migration 125: must still count as consulting.
+    b, ub = org("core_consulting")
+    n, un = org(None)
+    return {"a": (a, ua), "b": (b, ub), "none": (n, un)}
+
+
+def _app(db, user):
+    from app.api import client_roadmap as api
+    from app.api.deps import get_current_user, require_admin
+    from app.db.session import get_db
+
+    app = FastAPI()
+    app.include_router(api.portal_router, prefix="/portal")
+    app.include_router(api.admin_router, prefix="/admin")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
+    return TestClient(app)
+
+
+START = date.today() - timedelta(days=20)
+
+
+def _build(db, world, publish=True):
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    r = coach.put(
+        base,
+        json={
+            "start_date": START.isoformat(),
+            "baseline_monthly_revenue_cents": 4_000_000,
+            "target_monthly_revenue_cents": 10_000_000,
+            "aov_cents": 400_000,
+            "rates": {"closePct": 25, "showPct": 70, "bookCallPct": 50},
+        },
+    )
+    assert r.status_code == 200, r.text
+    r = coach.post(f"{base}/apply-template", json={"template_key": "sweep_scaling_flow_v1"})
+    assert r.status_code == 200, r.text
+    if publish:
+        assert coach.post(f"{base}/publish").json()["status"] == "published"
+    return org, user, coach, base
+
+
+def test_coach_builds_and_client_sees_roadmap(db, world):
+    org, user, coach, base = _build(db, world)
+    client = _app(db, user)
+    v = client.get("/portal/roadmap").json()
+    assert v["roadmap"]["status"] == "published"
+    assert [m["phase_name"] for m in v["months"]][:2] == ["Foundation", "Demand"]
+    assert v["months"][-1]["revenue_goal_cents"] == 10_000_000
+    assert v["months"][0]["state"] == "current"
+    assert v["week"]["tasks"], "current week has template tasks"
+    assert v["week"]["targets"]["closes"] is not None
+    assert v["header"]["required_inputs"]["new_clients"] == 25.0
+    # Legacy funnel-specific rate keys are stored under the generic chain.
+    assert v["roadmap"]["rates"] == {"closePct": 25.0, "showPct": 70.0, "leadToBookPct": 50.0}
+    # 25 closes / 25% close = 100 qualified = 100 taken / 70% show / 50% book.
+    assert v["header"]["required_inputs"]["leads"] == round(100 / 0.7 / 0.5, 1)
+    assert set(v["week"]["actuals"]) >= {"leads", "qualified", "calls_booked", "calls_taken", "closes", "revenue_cents"}
+    assert v["pacing"]["status"] in {"ahead", "on_track", "behind"}
+    # SOP links resolve to titles
+    linked = [t for w in [v["week"]] for t in w["tasks"] if t["resource_doc_id"]]
+    for t in linked:
+        assert t["resource"] is None or t["resource"]["title"]
+
+
+def test_draft_is_hidden_from_client(db, world):
+    org, user, coach, base = _build(db, world, publish=False)
+    client = _app(db, user)
+    assert client.get("/portal/roadmap").json() == {"roadmap": None}
+    wk = coach.get(base).json()["week"]
+    assert client.patch(f"/portal/roadmap/weeks/{wk['week_start']}", json={"client_note": "x"}).status_code == 404
+
+
+def test_other_org_cannot_read_or_touch(db, world):
+    org, user, coach, base = _build(db, world)
+    task_id = coach.get(base).json()["week"]["tasks"][0]["id"]
+    _, ub = world["b"]
+    other = _app(db, ub)
+    assert other.get("/portal/roadmap").json() == {"roadmap": None}
+    assert other.patch(f"/portal/roadmap/tasks/{task_id}", json={"completed": True}).status_code == 404
+
+
+def test_non_consulting_org_is_blocked(db, world):
+    _, un = world["none"]
+    assert _app(db, un).get("/portal/roadmap").status_code == 403
+
+
+def test_client_task_permissions(db, world):
+    org, user, coach, base = _build(db, world)
+    client = _app(db, user)
+    wk = client.get("/portal/roadmap").json()["week"]
+    coach_task = wk["tasks"][0]["id"]
+
+    # tick a coach task: allowed; edit it: forbidden; delete it: forbidden
+    assert client.patch(f"/portal/roadmap/tasks/{coach_task}", json={"completed": True}).status_code == 200
+    assert client.patch(f"/portal/roadmap/tasks/{coach_task}", json={"title": "hack"}).status_code == 403
+    assert client.delete(f"/portal/roadmap/tasks/{coach_task}").status_code == 403
+
+    # own task: create, edit, delete
+    r = client.post("/portal/roadmap/tasks", json={"week_start": wk["week_start"], "title": "My task"})
+    assert r.status_code == 201
+    mine = r.json()["id"]
+    assert client.patch(f"/portal/roadmap/tasks/{mine}", json={"title": "Renamed"}).status_code == 200
+    v = client.get("/portal/roadmap").json()["week"]
+    assert any(t["id"] == mine and t["source"] == "client" and t["title"] == "Renamed" for t in v["tasks"])
+    assert any(t["id"] == coach_task and t["completed"] for t in v["tasks"])
+    assert v["progress"]["tasks_done"] >= 1
+    assert client.delete(f"/portal/roadmap/tasks/{mine}").status_code == 204
+
+    # bad week
+    assert client.post("/portal/roadmap/tasks", json={"week_start": "2001-01-01", "title": "x"}).status_code == 422
+
+
+def test_client_cannot_send_coach_fields(db, world):
+    org, user, coach, base = _build(db, world)
+    client = _app(db, user)
+    wk = client.get("/portal/roadmap").json()["week"]["week_start"]
+    assert client.patch(f"/portal/roadmap/weeks/{wk}", json={"focus": "x"}).status_code == 422
+    r = client.patch(f"/portal/roadmap/weeks/{wk}", json={"client_note": "Felt good", "completed": True})
+    assert r.status_code == 200
+    v = client.get("/portal/roadmap").json()["week"]
+    assert v["client_note"] == "Felt good" and v["completed"]
+
+
+def test_goal_done_toggle(db, world):
+    org, user, coach, base = _build(db, world)
+    client = _app(db, user)
+    goal = client.get("/portal/roadmap").json()["months"][0]["intangible_goals"][0]
+    assert client.patch(f"/portal/roadmap/months/1/goals/{goal['id']}", json={"done": True}).status_code == 200
+    assert client.get("/portal/roadmap").json()["months"][0]["intangible_goals"][0]["done"] is True
+    assert client.patch("/portal/roadmap/months/1/goals/nope", json={"done": True}).status_code == 404
+
+
+def test_reapplying_template_keeps_client_tasks(db, world):
+    org, user, coach, base = _build(db, world)
+    client = _app(db, user)
+    wk = client.get("/portal/roadmap").json()["week"]["week_start"]
+    client.post("/portal/roadmap/tasks", json={"week_start": wk, "title": "Keep me"})
+    coach.post(f"{base}/apply-template", json={"template_key": "sweep_scaling_flow_v1"})
+    titles = [t["title"] for t in client.get("/portal/roadmap").json()["week"]["tasks"]]
+    assert "Keep me" in titles
+
+
+def test_coach_task_doc_validation_and_overrides(db, world):
+    org, user, coach, base = _build(db, world)
+    wk = coach.get(base).json()["week"]["week_start"]
+    bad = coach.post(f"{base}/tasks", json={"week_start": wk, "title": "x", "resource_doc_id": "not-a-doc"})
+    assert bad.status_code == 422
+    ok = coach.post(f"{base}/tasks", json={"week_start": wk, "title": "ICP", "resource_doc_id": "defining-your-icp"})
+    assert ok.status_code == 201
+    assert coach.put(f"{base}/weeks/{wk}", json={"target_overrides": {"calls_booked": 12}}).status_code == 200
+    assert coach.get(base).json()["week"]["targets"]["calls_booked"] == 12
+    assert coach.put(f"{base}/weeks/{wk}", json={"target_overrides": {"bogus": 1}}).status_code == 422
+    assert coach.put(f"{base}/months/2", json={"revenue_goal_cents": 1, "rate_overrides": {"closePct": 30}}).status_code == 200
+    m2 = coach.get(base).json()["months"][1]
+    assert m2["revenue_goal_cents"] == 1 and m2["rate_overrides"] == {"closePct": 30.0}
+
+
+def test_pacing_reads_kpi_cash(db, world):
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user, coach, base = _build(db, world)
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=START + timedelta(days=3), cash_collected=50_000, calls_booked=6))
+    db.flush()
+    v = coach.get(base).json()
+    assert v["pacing"]["actual_to_date_cents"] == 5_000_000
+    assert v["pacing"]["basis"] == "cash_collected"
+    assert v["pacing"]["status"] == "ahead"
+    assert v["header"]["current_monthly_revenue_cents"] == 5_000_000
+
+
+def test_actuals_do_not_double_count_per_host_rows(db, world):
+    """Calendar sync writes org totals to the org row and per-host counts to each
+    closer's row; the roadmap must fold them, not sum them."""
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user, coach, base = _build(db, world)
+    day = START + timedelta(days=1)
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=day, cash_collected=1_000, calls_booked=4, calls_taken=3, closes=1, offers_made=1))
+    # Same calls again on the closer's row, plus the setter EOD activity that row logged.
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=day, rep_user_id=user.id, calls_booked=4, calls_taken=3, closes=1, offers_made=2, new_conversations=5))
+    db.flush()
+    v = coach.get(f"{base}?week={day.isoformat()}").json()
+    a = v["week"]["actuals"]
+    assert a["calls_booked"] == 4
+    assert a["calls_taken"] == 3
+    assert a["closes"] == 1
+    assert a["qualified"] == 3  # offers: org row + setter EOD
+    assert a["leads"] == 5
+    assert v["pacing"]["actual_to_date_cents"] == 100_000
+
+
+def test_duration_change_syncs_months(db, world):
+    org, user, coach, base = _build(db, world)
+    assert len(coach.put(base, json={"duration_months": 3}).json()["months"]) == 3
+    assert len(coach.put(base, json={"duration_months": 4}).json()["months"]) == 4
+
+
+def test_end_date_sets_program_dates_and_allows_partial_months(db, world):
+    from app.services import client_roadmap as rm
+
+    org, user, coach, base = _build(db, world)
+    db.refresh(org)
+    assert org.program_start_date == START
+    assert org.program_end_date == rm.roadmap_end(START, 6)  # default 6 months
+
+    # Extend by three weeks (e.g. a pause): a seventh, partial month appears.
+    new_end = rm.roadmap_end(START, 6) + timedelta(days=21)
+    v = coach.put(base, json={"end_date": new_end.isoformat()}).json()
+    db.refresh(org)
+    assert org.program_end_date == new_end
+    assert v["roadmap"]["end_date"] == new_end.isoformat()
+    assert v["roadmap"]["duration_months"] == 7
+    assert v["months"][-1]["end"] == new_end.isoformat()
+    assert v["weeks"][-1]["week_start"] <= new_end.isoformat() <= v["weeks"][-1]["week_end"]
+
+    assert coach.put(base, json={"end_date": (START - timedelta(days=1)).isoformat()}).status_code == 422
+
+
+def test_client_card_dates_drive_the_roadmap(db, world):
+    from app.services import client_roadmap as rm
+    from app.services.client_roadmap_view import sync_roadmap_to_program
+
+    org, user, coach, base = _build(db, world)
+    # Coach shortens the program on the client card (admin org update).
+    org.program_end_date = rm.roadmap_end(START, 3) - timedelta(days=10)
+    sync_roadmap_to_program(db, org)
+    db.flush()
+    v = coach.get(base).json()
+    assert v["roadmap"]["end_date"] == org.program_end_date.isoformat()
+    assert len(v["months"]) == 3
+    assert v["months"][-1]["end"] == org.program_end_date.isoformat()
+
+
+def test_changing_goal_rescales_only_current_and_future_months(db, world):
+    from app.services import client_roadmap as rm
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    start = date.today() - timedelta(days=70)  # months 1-2 are over
+    v = coach.put(base, json={"start_date": start.isoformat(), "baseline_monthly_revenue_cents": 1_000_000, "target_monthly_revenue_cents": 3_000_000}).json()
+    # Created with starting content, no template step needed.
+    assert v["months"][0]["phase_name"] and v["months"][0]["phase_name"] != "Month 1"
+    past = [m["revenue_goal_cents"] for m in v["months"][:2]]
+    v = coach.put(base, json={"target_monthly_revenue_cents": 5_000_000}).json()
+    goals = [m["revenue_goal_cents"] for m in v["months"]]
+    assert goals[:2] == past
+    assert goals[-1] == 5_000_000
+    # Current revenue changed mid-program: the rest of the plan scales from it.
+    v = coach.put(base, json={"baseline_monthly_revenue_cents": 2_500_000}).json()
+    goals2 = [m["revenue_goal_cents"] for m in v["months"]]
+    assert goals2[:2] == past
+    assert goals2[2:] == rm.ramp_month_goals(2_500_000, 5_000_000, len(goals2) - 2)
+
+
+def test_paid_leads_by_day_matches_full_funnel_scan(db, world):
+    """The narrow paid-leads query must count exactly what the full funnel scan does,
+    including opt-ins dated before their row (GHL import) and abandoned forms."""
+    from datetime import datetime, timezone
+
+    from app.models.client import Client
+    from app.services.kpi_integration_sync import collect_funnel_facts, paid_leads_by_day
+
+    org, _ = world["a"]
+    org.timezone = "UTC"  # expected days below are UTC dates
+    ws, we = date(2026, 3, 1), date(2026, 3, 31)
+
+    def utc(*a):
+        return datetime(*a, tzinfo=timezone.utc)
+
+    def add(channel, created, opted=None, pending=False):
+        db.add(
+            Client(
+                id=uuid.uuid4(),
+                org_id=org.id,
+                email=f"{uuid.uuid4().hex[:8]}@example.test",
+                source_channel=channel,
+                created_at=created,
+                opted_in_at=opted,
+                meta={"prospect": {"opt_in_pending": True}} if pending else {},
+            )
+        )
+
+    add("paid", datetime(2026, 3, 5, 12))  # created in window
+    add("paid", datetime(2026, 3, 31, 23, 59))  # last minute of the window
+    add("paid", datetime(2026, 2, 1), utc(2026, 3, 10, 9))  # tagged paid later, opted in during window
+    add("paid", datetime(2026, 4, 2), utc(2026, 3, 12))  # imported after, opt-in dated in window
+    add("paid", datetime(2026, 3, 6), utc(2026, 4, 3))  # row in window, opt-in after it
+    add("paid", datetime(2026, 3, 7), pending=True)  # abandoned form
+    add("organic", datetime(2026, 3, 8))
+    add("paid", datetime(2026, 2, 27))  # before window
+    db.flush()
+
+    expected: dict = {}
+    for ts in collect_funnel_facts(db, org.id, ws, we, "paid", None).opt_ins.values():
+        expected[ts.date()] = expected.get(ts.date(), 0) + 1
+    got = paid_leads_by_day(db, org.id, ws, we)
+    assert got == expected
+    assert sum(got.values()) == 4

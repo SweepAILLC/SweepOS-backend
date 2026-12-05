@@ -8,6 +8,7 @@ from sqlalchemy import func, desc, asc, and_, or_, text, exists
 from typing import Dict, List, Optional
 from uuid import UUID
 
+from app.core.consulting import CONSULTING_TIER_VALUES, normalize_consulting_tier
 from app.db.session import get_db
 from app.api.deps import get_current_user, require_admin, MAIN_ORG_ID
 from app.models.user import User
@@ -446,8 +447,9 @@ def invite_organization(
     import secrets
 
     name = (body.name or "").strip() or None
-    consulting_tier = (body.consulting_tier or "").strip() or None
-    if consulting_tier is not None and consulting_tier not in ("pro_consulting", "core_consulting"):
+    try:
+        consulting_tier = normalize_consulting_tier(body.consulting_tier)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid consulting tier")
 
     org = None
@@ -672,12 +674,13 @@ def update_organization(
             )
         org.max_user_seats = org_data.max_user_seats
     if org_data.consulting_tier is not None:
-        if org_data.consulting_tier not in ("pro_consulting", "core_consulting", ""):
+        try:
+            org.consulting_tier = normalize_consulting_tier(org_data.consulting_tier)
+        except ValueError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid consulting tier",
             )
-        org.consulting_tier = org_data.consulting_tier or None
     if org_data.booking_url is not None:
         org.booking_url = (org_data.booking_url or "").strip() or None
     updates = org_data.model_dump(exclude_unset=True)
@@ -692,6 +695,12 @@ def update_organization(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="program_end_date must be on or after program_start_date",
         )
+    if "program_start_date" in updates or "program_end_date" in updates:
+        # The client roadmap runs on these dates: pausing or extending the program
+        # here moves the roadmap's end and adds or drops months to match.
+        from app.services.client_roadmap_view import sync_roadmap_to_program
+
+        sync_roadmap_to_program(db, org)
 
     db.commit()
     db.refresh(org)
@@ -2805,7 +2814,7 @@ def create_owner_notices(
     else:
         orgs = (
             db.query(Organization)
-            .filter(Organization.consulting_tier.in_(["pro_consulting", "core_consulting"]))
+            .filter(Organization.consulting_tier.in_(sorted(CONSULTING_TIER_VALUES)))
             .all()
         )
     if not orgs:
