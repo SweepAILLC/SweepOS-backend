@@ -12,7 +12,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 
@@ -362,26 +362,49 @@ def load_kpi_daily(db: Session, org_id, start: date, end: date) -> Dict[date, Di
     activity (offers, conversations, respondents, inbound leads) from every row.
     """
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry as E
-    from app.services.kpi_org_totals import fold_org_daily_totals
+    from app.services.kpi_org_totals import ACTIVITY_FIELDS
 
-    rows = db.query(E).filter(E.org_id == org_id, E.entry_date >= start, E.entry_date <= end).all()
+    # Same fold, done in SQL so a long program returns one narrow row per day rather
+    # than every org and rep row with all their columns.
+    def total(field: str):
+        col = getattr(E, field)
+        if field in ACTIVITY_FIELDS:
+            return func.sum(col)
+        return func.sum(case((E.rep_user_id.is_(None), col)))
+
+    fields = (
+        "cash_collected",
+        "calls_booked",
+        "calls_taken",
+        "closes",
+        "offers_made",
+        "new_conversations",
+        "respondents",
+        "inbound_icp_leads",
+    )
+    rows = (
+        db.query(E.entry_date, *[total(f) for f in fields])
+        .filter(E.org_id == org_id, E.entry_date >= start, E.entry_date <= end)
+        .group_by(E.entry_date)
+        .all()
+    )
 
     def n(v: Any) -> float:
         return float(v or 0)
 
-    return {
-        d.entry_date: {
-            "cash_cents": int(round(n(d.cash_collected) * 100)),
-            "calls_booked": n(d.calls_booked),
-            "calls_taken": n(d.calls_taken),
-            "closes": n(d.closes),
+    out: Dict[date, Dict[str, float]] = {}
+    for day, cash, booked, taken, closes, offers, convos, respondents, inbound in rows:
+        out[day] = {
+            "cash_cents": int(round(n(cash) * 100)),
+            "calls_booked": n(booked),
+            "calls_taken": n(taken),
+            "closes": n(closes),
             # Offers made on a call = a qualified call.
-            "qualified": n(d.offers_made),
+            "qualified": n(offers),
             # Same lead definition as the KPI snapshot: new convos + respondents + inbound ICP.
-            "leads": n(d.new_conversations) + n(d.respondents) + n(d.inbound_icp_leads),
+            "leads": n(convos) + n(respondents) + n(inbound),
         }
-        for d in fold_org_daily_totals(rows)
-    }
+    return out
 
 
 def load_processor_cash(db: Session, org_id, start: date, end: date) -> Dict[date, int]:

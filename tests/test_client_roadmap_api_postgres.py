@@ -305,3 +305,49 @@ def test_changing_goal_rescales_only_current_and_future_months(db, world):
     goals2 = [m["revenue_goal_cents"] for m in v["months"]]
     assert goals2[:2] == past
     assert goals2[2:] == rm.ramp_month_goals(2_500_000, 5_000_000, len(goals2) - 2)
+
+
+def test_paid_leads_by_day_matches_full_funnel_scan(db, world):
+    """The narrow paid-leads query must count exactly what the full funnel scan does,
+    including opt-ins dated before their row (GHL import) and abandoned forms."""
+    from datetime import datetime, timezone
+
+    from app.models.client import Client
+    from app.services.kpi_integration_sync import collect_funnel_facts, paid_leads_by_day
+
+    org, _ = world["a"]
+    org.timezone = "UTC"  # expected days below are UTC dates
+    ws, we = date(2026, 3, 1), date(2026, 3, 31)
+
+    def utc(*a):
+        return datetime(*a, tzinfo=timezone.utc)
+
+    def add(channel, created, opted=None, pending=False):
+        db.add(
+            Client(
+                id=uuid.uuid4(),
+                org_id=org.id,
+                email=f"{uuid.uuid4().hex[:8]}@example.test",
+                source_channel=channel,
+                created_at=created,
+                opted_in_at=opted,
+                meta={"prospect": {"opt_in_pending": True}} if pending else {},
+            )
+        )
+
+    add("paid", datetime(2026, 3, 5, 12))  # created in window
+    add("paid", datetime(2026, 3, 31, 23, 59))  # last minute of the window
+    add("paid", datetime(2026, 2, 1), utc(2026, 3, 10, 9))  # tagged paid later, opted in during window
+    add("paid", datetime(2026, 4, 2), utc(2026, 3, 12))  # imported after, opt-in dated in window
+    add("paid", datetime(2026, 3, 6), utc(2026, 4, 3))  # row in window, opt-in after it
+    add("paid", datetime(2026, 3, 7), pending=True)  # abandoned form
+    add("organic", datetime(2026, 3, 8))
+    add("paid", datetime(2026, 2, 27))  # before window
+    db.flush()
+
+    expected: dict = {}
+    for ts in collect_funnel_facts(db, org.id, ws, we, "paid", None).opt_ins.values():
+        expected[ts.date()] = expected.get(ts.date(), 0) + 1
+    got = paid_leads_by_day(db, org.id, ws, we)
+    assert got == expected
+    assert sum(got.values()) == 4

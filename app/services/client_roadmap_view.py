@@ -297,7 +297,6 @@ def build_view(
     sel = next(w for w in weeks if w["week_start"] == selected_start)
     sel_row = week_rows.get(selected_start)
 
-    docs = _docs_by_id(db, org_id)
     tasks = (
         db.query(ClientRoadmapTask)
         .filter(
@@ -308,6 +307,8 @@ def build_view(
         .order_by(ClientRoadmapTask.sort_order, ClientRoadmapTask.created_at)
         .all()
     )
+    # The doc catalog reads every doc's body; skip it when no task links one.
+    docs = _docs_by_id(db, org_id) if any(t.resource_doc_id for t in tasks) else {}
     sel_kpi = weekly_kpi.get(selected_start, {})
     sel_actuals = {
         "revenue_cents": weekly_cash.get(selected_start, 0),
