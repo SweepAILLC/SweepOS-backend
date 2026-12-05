@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.consulting import CONSULTING, is_consulting_tier
 from app.models.org_app_session import OrgAppSession
 from app.models.organization import Organization
 
@@ -90,7 +91,7 @@ def health_activity_rows(db: Session, now: Optional[datetime] = None) -> Tuple[l
             {
                 "org_id": str(org_id),
                 "organization_name": name,
-                "consulting_tier": tier,
+                "consulting_tier": CONSULTING if is_consulting_tier(tier) else None,
                 "active_seconds_7d": sec_7.get(org_id, 0),
                 "active_seconds_30d": sec_30.get(org_id, 0),
                 "last_seen_at": last_seen.get(org_id),

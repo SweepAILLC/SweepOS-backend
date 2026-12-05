@@ -47,7 +47,8 @@ def world(db):
         db.flush()
         return o, u
 
-    a, ua = org("pro_consulting")
+    a, ua = org("consulting")
+    # Legacy tier value from before migration 125: must still count as consulting.
     b, ub = org("core_consulting")
     n, un = org(None)
     return {"a": (a, ua), "b": (b, ub), "none": (n, un)}
