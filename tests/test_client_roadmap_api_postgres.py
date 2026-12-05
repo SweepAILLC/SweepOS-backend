@@ -244,6 +244,33 @@ def test_actuals_do_not_double_count_per_host_rows(db, world):
     assert v["pacing"]["actual_to_date_cents"] == 100_000
 
 
+def test_month_to_date_builds_week_by_week_and_resets_each_month(db, world):
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user, coach, base = _build(db, world)
+    weeks = coach.get(base).json()["weeks"]
+    m1 = [w for w in weeks if w["month_index"] == 1]
+    m2_first = next(w for w in weeks if w["month_index"] == 2)
+    # One booked call in each of month 1's first two weeks (both are in the past; week 1 can
+    # start on the Monday before the program does).
+    for w in m1[:2]:
+        db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=max(date.fromisoformat(w["week_start"]), START), calls_booked=1))
+    db.flush()
+
+    def mtd(week_start):
+        return coach.get(f"{base}?week={week_start}").json()["week"]["month_to_date"]
+
+    first, second = mtd(m1[0]["week_start"]), mtd(m1[1]["week_start"])
+    assert first["actuals"]["calls_booked"] == 1
+    assert second["actuals"]["calls_booked"] == 2  # grows week by week
+    assert first["month_targets"] == second["month_targets"]  # same monthly cap all month
+    assert first["weeks_in_month"] == len(m1)
+    assert second["targets_to_date"]["calls_booked"] > first["targets_to_date"]["calls_booked"]
+    last = mtd(m1[-1]["week_start"])
+    assert last["targets_to_date"] == last["month_targets"]
+    assert mtd(m2_first["week_start"])["actuals"]["calls_booked"] == 0  # new month starts over
+
+
 def test_duration_change_syncs_months(db, world):
     org, user, coach, base = _build(db, world)
     assert len(coach.put(base, json={"duration_months": 3}).json()["months"]) == 3
@@ -352,3 +379,80 @@ def test_paid_leads_by_day_matches_full_funnel_scan(db, world):
     got = paid_leads_by_day(db, org.id, ws, we)
     assert got == expected
     assert sum(got.values()) == 4
+
+
+def test_content_model_turns_new_clients_into_posts_and_views(db, world):
+    from datetime import datetime as _dt
+
+    from app.models.instagram_media import InstagramMedia
+    from app.services import content_attribution as ca
+
+    ca._rate_cache.clear()
+    org, user, coach, base = _build(db, world)
+    # New account, no history: starter estimate, labelled as such.
+    v = coach.get(base).json()
+    cm = v["header"]["content_model"]
+    assert set(cm["sources"].values()) == {"starter"}
+    req = v["header"]["required_inputs"]
+    # 25 new clients/month x 100% organic x 8 posts / 10K views each.
+    assert req["posts"] == 200.0 and req["views"] == 250_000
+    wk = v["week"]
+    assert wk["targets"]["posts"] is not None and wk["targets"]["views"] is not None
+
+    # Coach sets the content rates: they win, and the targets follow.
+    ca._rate_cache.clear()
+    r = coach.put(base, json={"rates": {**v["roadmap"]["rates"], "postsPerClient": 4, "viewsPerClient": 2000, "organicPct": 50}})
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert v["header"]["content_model"]["sources"] == {"organicPct": "coach", "postsPerClient": "coach", "viewsPerClient": "coach"}
+    assert v["header"]["required_inputs"]["posts"] == 50.0  # 25 x 50% x 4
+    assert v["header"]["required_inputs"]["views"] == 25_000
+
+    # Posts in the selected week show up as actuals and month to date.
+    day = date.fromisoformat(v["week"]["week_start"])
+    db.add(InstagramMedia(org_id=org.id, ig_media_id="cm1", posted_at=_dt.combine(max(day, START), _dt.min.time()), views=1234, metrics_settled=True))
+    db.flush()
+    w = coach.get(f"{base}?week={v['week']['week_start']}").json()["week"]
+    assert w["actuals"]["posts"] == 1 and w["actuals"]["views"] == 1234
+    assert w["month_to_date"]["actuals"]["posts"] >= 1
+    assert w["month_to_date"]["month_targets"]["posts"] is not None
+
+
+def test_roadmap_still_loads_when_content_data_fails(db, world, monkeypatch):
+    from app.services import content_attribution as ca
+
+    org, user, coach, base = _build(db, world)
+    ca._rate_cache.clear()
+
+    def boom(*a, **k):
+        raise RuntimeError("instagram table unavailable")
+
+    monkeypatch.setattr(ca, "content_rates_from_history", boom)
+    monkeypatch.setattr(ca, "_weekly_posts", boom)
+    r = coach.get(base)
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert set(v["header"]["content_model"]["sources"].values()) == {"starter"}
+    assert v["week"]["actuals"]["posts"] == 0
+
+
+def test_content_failure_does_not_undo_a_coach_edit(db, world, monkeypatch):
+    """The content lookup fails after the coach's change is flushed in the same request:
+    the change must survive (savepoint, not a full rollback)."""
+    from app.services import content_attribution as ca
+
+    org, user, coach, base = _build(db, world)
+    ca._rate_cache.clear()
+
+    def boom(*a, **k):
+        from sqlalchemy import text
+
+        db.execute(text("SELECT * FROM table_that_does_not_exist"))
+
+    monkeypatch.setattr(ca, "content_rates_from_history", boom)
+    r = coach.put(base, json={"title": "Edited by coach"})
+    assert r.status_code == 200, r.text
+    assert r.json()["roadmap"]["title"] == "Edited by coach"
+    monkeypatch.undo()
+    ca._rate_cache.clear()
+    assert coach.get(base).json()["roadmap"]["title"] == "Edited by coach"

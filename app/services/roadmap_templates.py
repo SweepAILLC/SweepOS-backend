@@ -2,7 +2,8 @@
 
 Derived from Sweep onboarding / consultation calls (Aug–Dec 2026): month 1 sets the
 goal maths, offer and tracking; later months work down the funnel — content, conversion
-assets, sales process + first setter, acquisition, then optimise and expand the offer.
+assets, a second acquisition channel, then the sales process + first setter to handle the
+volume, then optimise and expand the offer.
 
 A template month has 4 week plans. Months with a 5th week get ``REVIEW_WEEK``.
 Task ``sop`` values are ``resource_documents.resource_id`` slugs of platform SOPs.
@@ -36,7 +37,7 @@ REVIEW_WEEK: Dict[str, Any] = {
     "focus": "Review the month: what moved the numbers, what didn't, and set up next month.",
     "pro_tip": "Bring your KPI sheet to the call — decisions come from numbers, not feelings.",
     "tasks": [
-        _t("Review this month's KPIs", "Compare actuals with targets and name the biggest bottleneck.", 2),
+        _t("Review this month's KPIs", "Compare actuals with targets and name the biggest bottleneck.", 2, "understanding-the-business-model"),
         _t("Close out open tasks", "Finish or move anything still open from this month.", 4),
         _t("Prep next month with your coach", "Agree next month's focus and first-week tasks.", 6),
     ],
@@ -58,8 +59,8 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Log your KPIs every day this week, even the zeros — they set your baseline.",
                 "tasks": [
                     _t("Understand the business model", "Read the SOP before your next call.", 1, "understanding-the-business-model"),
-                    _t("Connect your integrations", "Calendar, Stripe and Fathom so tracking runs itself.", 2),
-                    _t("Log KPIs daily", "Conversations, booked calls, shows, closes and cash every day.", 6),
+                    _t("Connect your integrations", "Calendar, Stripe and Fathom so tracking runs itself.", 2, "5-critical-sales-automations"),
+                    _t("Log KPIs daily", "Conversations, booked calls, shows, closes and cash every day.", 6, "sales-basics"),
                 ],
             },
             {
@@ -82,7 +83,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "focus": "Find the bottleneck: compare your first weeks of data with the targets.",
                 "pro_tip": "The lowest conversion rate in your funnel is where the next month starts.",
                 "tasks": [
-                    _t("Review your funnel rates", "Lead→book, show, qualified and close rates vs target.", 2),
+                    _t("Review your funnel rates", "Lead→book, show, qualified and close rates vs target.", 2, "understanding-the-business-model"),
                     _t("Learn the setting framework", "How conversations turn into booked calls.", 4, "setting-framework"),
                 ],
             },
@@ -118,7 +119,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Consistency beats production value at this stage.",
                 "tasks": [
                     _t("Post daily", "Hit the posting cadence all week.", 6, "content-execution"),
-                    _t("Start DM conversations from content", "Reply to every engaged follower.", 6),
+                    _t("Start DM conversations from content", "Reply to every engaged follower.", 6, "setting-framework"),
                 ],
             },
             {
@@ -145,7 +146,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "A good VSL lifts show rate before you change anything else.",
                 "tasks": [
                     _t("Script your VSL", "Follow the VSL SOP.", 2, "how-to-create-a-vsl"),
-                    _t("Record and publish the VSL", "Send it to every booked call.", 5),
+                    _t("Record and publish the VSL", "Send it to every booked call.", 5, "content-execution"),
                 ],
             },
             {
@@ -153,7 +154,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Every touch between booking and the call should build belief.",
                 "tasks": [
                     _t("Set up the pre-selling funnel", "Confirmation, VSL and reminders.", 3, "the-pre-selling-funnel"),
-                    _t("Add qualification to your booking form", "Filter out poor-fit calls.", 5),
+                    _t("Add qualification to your booking form", "Filter out poor-fit calls.", 5, "defining-your-icp"),
                 ],
             },
             {
@@ -161,7 +162,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Run a story sequence on days you need more conversations.",
                 "tasks": [
                     _t("Build a BoF story sequence", "Problem, proof, call to action.", 3, "building-brand-associations"),
-                    _t("Run the sequence twice", "Track conversations it creates.", 6),
+                    _t("Run the sequence twice", "Track conversations it creates.", 6, "messaging-and-storytelling"),
                 ],
             },
             {
@@ -169,18 +170,62 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "No-shows are usually a follow-up problem, not a lead problem.",
                 "tasks": [
                     _t("Set up the 5 critical sales automations", "Reminders, no-show follow-up and more.", 4, "5-critical-sales-automations"),
-                    _t("Review show rate vs target", "Adjust reminders if it's below target.", 6),
+                    _t("Review show rate vs target", "Adjust reminders if it's below target.", 6, "the-pre-selling-funnel"),
+                ],
+            },
+        ],
+    },
+    {
+        "phase_name": "Scale",
+        "focus": "Add volume: more conversations, more channels, more calls.",
+        "intangible_goals": [
+            "Second acquisition channel live",
+            "Cost per booked call tracked weekly",
+            "Testimonials and case studies collected",
+        ],
+        "weeks": [
+            {
+                "focus": "Pick your next acquisition channel.",
+                "pro_tip": "Only add a channel once the current one is predictable.",
+                "tasks": [
+                    _t("Choose your next channel", "Paid VSL funnel, outbound, or YouTube.", 2, "understanding-the-business-model"),
+                    _t("Set the channel budget and targets", "Leads, bookings and cost per call.", 4, "market-research"),
+                ],
+            },
+            {
+                "focus": "Launch the new channel.",
+                "pro_tip": "Start small and read the numbers before scaling spend.",
+                "tasks": [
+                    _t("Launch the channel", "Go live with tracking in place.", 3, "how-to-create-a-vsl"),
+                    _t("Collect 3 testimonials", "Ask your best current clients.", 6, "results-based-marketing"),
+                ],
+            },
+            {
+                "focus": "Run the new channel on numbers.",
+                "pro_tip": "One weekly KPI review beats checking the numbers every hour.",
+                "tasks": [
+                    _t("Hold a weekly channel KPI review", "Leads, bookings and cost per call vs target.", 4, "your-content-funnel"),
+                    _t("Write one case study", "Turn your best result into content.", 6, "results-based-marketing"),
+                ],
+            },
+            {
+                "focus": "Double down on what's working.",
+                "pro_tip": "Cut the bottom 20% of effort and give it to the top 20%.",
+                "tasks": [
+                    _t("Review channel performance", "Keep, fix or cut.", 3, "short-form-content-strategy"),
+                    _t("Increase volume on the best channel", "Raise output or spend in steps.", 6, "content-ideation-sop"),
                 ],
             },
         ],
     },
     {
         "phase_name": "Sales & Team",
-        "focus": "Tighten the sales process and hand setting to your first setter.",
+        "focus": "With volume coming in, tighten the sales process and hand setting to your first setter.",
         "intangible_goals": [
             "Sales process documented",
             "First setter hired",
             "Objection-handling script in use",
+            "Weekly team KPI review in place",
         ],
         "weeks": [
             {
@@ -204,58 +249,16 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Hire for coachability; the framework does the rest.",
                 "tasks": [
                     _t("Post the setter role", "Use the setting framework as the job spec.", 2, "setting-framework"),
-                    _t("Interview and pick a setter", "Trial with real conversations.", 6),
+                    _t("Interview and pick a setter", "Trial with real conversations.", 6, "discovery-audit-sop"),
                 ],
             },
             {
                 "focus": "Onboard the setter and set their daily KPIs.",
                 "pro_tip": "Start your setter on one booked call a day as the bar.",
                 "tasks": [
-                    _t("Onboard your setter", "Scripts, tracking and daily check-in.", 2),
-                    _t("Set setter KPIs", "Conversations, pitches and bookings per day.", 4),
-                ],
-            },
-        ],
-    },
-    {
-        "phase_name": "Scale",
-        "focus": "Add volume: more conversations, more channels, more calls.",
-        "intangible_goals": [
-            "Second acquisition channel live",
-            "Weekly team KPI review in place",
-            "Testimonials and case studies collected",
-        ],
-        "weeks": [
-            {
-                "focus": "Pick your next acquisition channel.",
-                "pro_tip": "Only add a channel once the current one is predictable.",
-                "tasks": [
-                    _t("Choose your next channel", "Paid VSL funnel, outbound, or YouTube.", 2),
-                    _t("Set the channel budget and targets", "Leads, bookings and cost per call.", 4),
-                ],
-            },
-            {
-                "focus": "Launch the new channel.",
-                "pro_tip": "Start small and read the numbers before scaling spend.",
-                "tasks": [
-                    _t("Launch the channel", "Go live with tracking in place.", 3),
-                    _t("Collect 3 testimonials", "Ask your best current clients.", 6),
-                ],
-            },
-            {
-                "focus": "Run the team on numbers.",
-                "pro_tip": "One weekly KPI review beats daily check-ins.",
-                "tasks": [
-                    _t("Hold a weekly team KPI review", "Setter and closer numbers vs target.", 4),
-                    _t("Write one case study", "Turn your best result into content.", 6, "results-based-marketing"),
-                ],
-            },
-            {
-                "focus": "Double down on what's working.",
-                "pro_tip": "Cut the bottom 20% of effort and give it to the top 20%.",
-                "tasks": [
-                    _t("Review channel performance", "Keep, fix or cut.", 3),
-                    _t("Increase volume on the best channel", "Raise output or spend in steps.", 6),
+                    _t("Onboard your setter", "Scripts, tracking and daily check-in.", 2, "objection-handling-sop"),
+                    _t("Set setter KPIs", "Conversations, pitches and bookings per day.", 4, "setting-framework"),
+                    _t("Hold a weekly team KPI review", "Setter and closer numbers vs target.", 6, "sales-basics"),
                 ],
             },
         ],
@@ -273,8 +276,8 @@ _MONTHS: List[Dict[str, Any]] = [
                 "focus": "Review pricing against your close rate.",
                 "pro_tip": "A close rate well above target usually means your price is too low.",
                 "tasks": [
-                    _t("Review your pricing", "Compare close rate and demand with your price.", 3),
-                    _t("Test a price increase", "Apply it to new calls this week.", 6),
+                    _t("Review your pricing", "Compare close rate and demand with your price.", 3, "sales-basics"),
+                    _t("Test a price increase", "Apply it to new calls this week.", 6, "pitching-sop"),
                 ],
             },
             {
@@ -282,7 +285,7 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "The easiest sale is to a client who already got results.",
                 "tasks": [
                     _t("Define your continuation offer", "What clients buy after the core program.", 3, "building-an-offer-sop"),
-                    _t("Pitch it to two finishing clients", "Get real feedback.", 6),
+                    _t("Pitch it to two finishing clients", "Get real feedback.", 6, "pitching-sop"),
                 ],
             },
             {
@@ -290,15 +293,15 @@ _MONTHS: List[Dict[str, Any]] = [
                 "pro_tip": "Retention is the cheapest growth you'll find.",
                 "tasks": [
                     _t("Audit your fulfillment", "Where do clients get stuck or drop?", 3, "fulfillment-systems"),
-                    _t("Fix one retention leak", "Ship one improvement this week.", 6),
+                    _t("Fix one retention leak", "Ship one improvement this week.", 6, "5-critical-sales-automations"),
                 ],
             },
             {
                 "focus": "Lock in the result and plan the next 6 months.",
                 "pro_tip": "Write down what got you here before you change it.",
                 "tasks": [
-                    _t("Document what worked", "Your playbook for the next stage.", 3),
-                    _t("Set your next 6-month goal", "Agree it with your coach.", 6),
+                    _t("Document what worked", "Your playbook for the next stage.", 3, "building-your-personal-branding"),
+                    _t("Set your next 6-month goal", "Agree it with your coach.", 6, "building-an-offer-sop"),
                 ],
             },
         ],

@@ -851,6 +851,15 @@ def sync_instagram_for_org(
     token.last_sync_at = now
     db.commit()
 
+    try:
+        from app.services.content_attribution import mark_kpi_content_posted
+
+        if mark_kpi_content_posted(db, org_id):
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("instagram kpi content_posted fill failed org=%s", org_id)
+
     linked = 0
     try:
         linked = link_media_to_concepts(db, org_id)

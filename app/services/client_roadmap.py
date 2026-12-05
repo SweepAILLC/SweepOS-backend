@@ -35,6 +35,18 @@ RATE_KEYS = (
     "qualifiedPct",  # calls taken -> qualified calls
     "closePct",  # qualified calls -> new clients
 )
+# Content model keys, stored alongside the funnel rates (coach-set; otherwise the org's
+# history or a starter estimate fills them at read time). organicPct is a percent;
+# the other two are counts per organic client.
+CONTENT_RATE_KEYS = (
+    "organicPct",  # share of new clients that come from organic content
+    "postsPerClient",  # posts per organic client
+    "viewsPerClient",  # views per organic client
+)
+PERCENT_RATE_KEYS = RATE_KEYS + ("organicPct",)
+# Starter estimates for accounts with too little history, shown as estimates.
+STARTER_CONTENT_RATES = {"organicPct": 100.0, "postsPerClient": 8.0, "viewsPerClient": 10_000.0}
+
 # Keys from the earlier funnel-specific model, read as their generic equivalent.
 LEGACY_RATE_ALIASES = {
     "bookCallPct": "leadToBookPct",
@@ -154,7 +166,7 @@ def ramp_month_goals(baseline_cents: int, target_cents: int, months: int) -> Lis
 
 
 def normalize_rate_key(k: str) -> Optional[str]:
-    if k in RATE_KEYS:
+    if k in RATE_KEYS or k in CONTENT_RATE_KEYS:
         return k
     return LEGACY_RATE_ALIASES.get(k)
 
@@ -169,7 +181,7 @@ def effective_rates(roadmap_rates: Optional[dict], month_overrides: Optional[dic
             key = normalize_rate_key(k)
             if key is None or not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
                 continue
-            if key in layer and k not in RATE_KEYS:
+            if key in layer and k not in RATE_KEYS and k not in CONTENT_RATE_KEYS:
                 continue
             layer[key] = float(v)
         out.update(layer)
@@ -218,6 +230,21 @@ def weekly_targets(
     out["per_day_booked"] = _r1(out["calls_booked"] / 7) if out["calls_booked"] is not None else None
     out["per_day_leads"] = _r1(out["leads"] / 7) if out["leads"] is not None else None
     return out
+
+
+def content_targets(closes: Optional[float], content_rates: Dict[str, float]) -> Dict[str, Optional[float]]:
+    """Posts and views needed for `closes` new clients: the organic share of them, times
+    posts / views per organic client. A straight-line estimate."""
+    if closes is None:
+        return {"organic_clients": None, "posts": None, "views": None}
+    organic = closes * content_rates.get("organicPct", 100.0) / 100.0
+    ppc = content_rates.get("postsPerClient")
+    vpc = content_rates.get("viewsPerClient")
+    return {
+        "organic_clients": _r1(organic),
+        "posts": _r1(organic * ppc) if ppc else None,
+        "views": int(round(organic * vpc)) if vpc else None,
+    }
 
 
 def required_monthly_inputs(*, target_cents: int, aov_cents: int, rates: Dict[str, float]) -> Dict[str, Optional[float]]:
