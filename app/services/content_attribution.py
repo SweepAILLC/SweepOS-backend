@@ -14,8 +14,8 @@ Definitions
   (`collect_funnel_facts(channel="organic")`).
 - New-client cash: payments from those clients in the 30 days from their conversion,
   counted in their conversion week.
-- Posting target: the coach's target when given, else the org's own median of recent
-  weeks, else a starter target for new accounts with too little history.
+- Posting target: the coach's target when given, else the org's usual pace (median of
+  the weeks it posted, last 26), else a starter target for new accounts.
 
 Everything here is association, not proof: the API and UI say "linked with".
 """
@@ -36,7 +36,9 @@ from app.models.onboarding_survey_response import OnboardingSurveyResponse
 # A new account with under HISTORY_WEEKS of posting gets the starter target.
 STARTER_POSTS_PER_WEEK = 3
 HISTORY_WEEKS = 4
-TARGET_LOOKBACK_WEEKS = 12
+# "Usual pace" = median of the weeks the account actually posted, over this many weeks.
+# Empty weeks are left out so a posting gap doesn't drag the target down.
+TARGET_LOOKBACK_WEEKS = 26
 # Clients after a week are counted over the next FOLLOW_WEEKS weeks.
 FOLLOW_WEEKS = 4
 MAX_LAG_WEEKS = 6
@@ -73,9 +75,9 @@ def resolve_target(
     """Posts-per-week target and where it came from: coach, history or starter."""
     if coach_target is not None and coach_target > 0:
         return {"posts_per_week": float(coach_target), "source": "coach"}
-    if weeks_since_first_post >= HISTORY_WEEKS and completed_week_posts:
-        recent = list(completed_week_posts)[-TARGET_LOOKBACK_WEEKS:]
-        return {"posts_per_week": float(max(1.0, median(recent))), "source": "history"}
+    active = [p for p in list(completed_week_posts)[-TARGET_LOOKBACK_WEEKS:] if p > 0]
+    if weeks_since_first_post >= HISTORY_WEEKS and active:
+        return {"posts_per_week": float(max(1.0, median(active))), "source": "history"}
     return {"posts_per_week": float(STARTER_POSTS_PER_WEEK), "source": "starter"}
 
 

@@ -30,8 +30,13 @@ def test_target_prefers_coach_then_history_then_starter():
         "posts_per_week": float(ca.STARTER_POSTS_PER_WEEK),
         "source": "starter",
     }
-    # A history of mostly empty weeks never yields a zero target.
-    assert ca.resolve_target(coach_target=None, completed_week_posts=[0, 0, 0, 1, 0], weeks_since_first_post=5)["posts_per_week"] == 1.0
+    # A posting gap doesn't drag the usual pace down: only weeks with posts count.
+    assert ca.resolve_target(coach_target=None, completed_week_posts=[12, 10, 14, 0, 0, 0, 0, 0], weeks_since_first_post=8) == {
+        "posts_per_week": 12.0,
+        "source": "history",
+    }
+    # Posted once, then nothing: the starter target, not a target of zero.
+    assert ca.resolve_target(coach_target=None, completed_week_posts=[0, 0, 0, 0, 0], weeks_since_first_post=5)["source"] == "starter"
 
 
 def test_consistency_and_streak():
