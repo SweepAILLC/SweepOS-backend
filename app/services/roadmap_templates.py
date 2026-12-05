@@ -332,6 +332,9 @@ def apply_template(
         raise ValueError(f"Unknown roadmap template: {template_key}")
 
     org_id = roadmap.org_id
+    # Sessions run with autoflush off: write any queued rows first so the bulk deletes
+    # below remove them instead of colliding with the template's rows.
+    db.flush()
     db.query(ClientRoadmapMonth).filter(
         ClientRoadmapMonth.roadmap_id == roadmap.id, ClientRoadmapMonth.org_id == org_id
     ).delete(synchronize_session=False)
