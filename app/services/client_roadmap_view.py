@@ -319,6 +319,31 @@ def build_view(
         "leads": sel_kpi.get("leads", 0),
     }
 
+    # Month to date: the selected week's month, from its first week through the selected
+    # week. The client sees progress build week by week and start over each month.
+    month_weeks = [w for w in weeks if w["month_index"] == sel["month_index"]]
+    mtd_weeks = [w for w in month_weeks if w["week_start"] <= selected_start]
+    count_keys = ("closes", "calls_taken", "calls_booked", "qualified", "leads")
+
+    def _sum_targets(ws: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+        out: Dict[str, Optional[float]] = {}
+        for key in ("revenue_cents",) + count_keys:
+            vals = [w["targets"].get(key) for w in ws if w["targets"].get(key) is not None]
+            out[key] = round(sum(vals), 2) if vals else None
+        if out["revenue_cents"] is not None:
+            out["revenue_cents"] = int(out["revenue_cents"])
+        return out
+
+    mtd_actuals: Dict[str, Any] = {"revenue_cents": sum(weekly_cash.get(w["week_start"], 0) for w in mtd_weeks)}
+    for key in count_keys:
+        mtd_actuals[key] = sum(weekly_kpi.get(w["week_start"], {}).get(key, 0) for w in mtd_weeks)
+    month_to_date = {
+        "weeks_in_month": len(month_weeks),
+        "actuals": mtd_actuals,
+        "targets_to_date": _sum_targets(mtd_weeks),
+        "month_targets": _sum_targets(month_weeks),
+    }
+
     month_payload: List[Dict[str, Any]] = []
     for i in range(1, n + 1):
         first, last = rm.month_bounds(start, i, end)
@@ -412,6 +437,7 @@ def build_view(
             "completed_at": sel_row.completed_at if sel_row else None,
             "targets": sel["targets"],
             "actuals": sel_actuals,
+            "month_to_date": month_to_date,
             "progress": {"tasks_total": total, "tasks_done": done},
             "tasks": [_task_dict(t, docs) for t in tasks],
         },

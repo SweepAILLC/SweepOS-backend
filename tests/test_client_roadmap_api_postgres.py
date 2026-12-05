@@ -244,6 +244,33 @@ def test_actuals_do_not_double_count_per_host_rows(db, world):
     assert v["pacing"]["actual_to_date_cents"] == 100_000
 
 
+def test_month_to_date_builds_week_by_week_and_resets_each_month(db, world):
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user, coach, base = _build(db, world)
+    weeks = coach.get(base).json()["weeks"]
+    m1 = [w for w in weeks if w["month_index"] == 1]
+    m2_first = next(w for w in weeks if w["month_index"] == 2)
+    # One booked call in each of month 1's first two weeks (both are in the past; week 1 can
+    # start on the Monday before the program does).
+    for w in m1[:2]:
+        db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=max(date.fromisoformat(w["week_start"]), START), calls_booked=1))
+    db.flush()
+
+    def mtd(week_start):
+        return coach.get(f"{base}?week={week_start}").json()["week"]["month_to_date"]
+
+    first, second = mtd(m1[0]["week_start"]), mtd(m1[1]["week_start"])
+    assert first["actuals"]["calls_booked"] == 1
+    assert second["actuals"]["calls_booked"] == 2  # grows week by week
+    assert first["month_targets"] == second["month_targets"]  # same monthly cap all month
+    assert first["weeks_in_month"] == len(m1)
+    assert second["targets_to_date"]["calls_booked"] > first["targets_to_date"]["calls_booked"]
+    last = mtd(m1[-1]["week_start"])
+    assert last["targets_to_date"] == last["month_targets"]
+    assert mtd(m2_first["week_start"])["actuals"]["calls_booked"] == 0  # new month starts over
+
+
 def test_duration_change_syncs_months(db, world):
     org, user, coach, base = _build(db, world)
     assert len(coach.put(base, json={"duration_months": 3}).json()["months"]) == 3
