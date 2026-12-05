@@ -534,6 +534,20 @@ def get_performance(
     return payload
 
 
+@router.get("/content-attribution")
+def get_content_attribution(
+    days: int = Query(180, ge=28, le=365),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Weekly posts and views next to organic new clients and their cash, posting
+    consistency, and whether consistent weeks are followed by more clients."""
+    from app.services.content_attribution import build_content_attribution
+
+    _require_content_studio(db, current_user)
+    return build_content_attribution(db, _org_id(current_user), days=days)
+
+
 class TranscriptResponse(BaseModel):
     media_id: str
     status: str  # ok | failed | unavailable

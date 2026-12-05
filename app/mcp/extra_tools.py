@@ -178,6 +178,17 @@ EXTRA_TOOLS: List[dict] = [
     ),
     # ---- Instagram (requires the Marketing Intel / content_studio tab) -----------------
     _tool(
+        "get_content_to_client",
+        "Content volume vs new organic clients, by week (Instagram, org timezone): posts, views on "
+        "that week's posts, organic new clients and their first-30-day cash. Plus posts/views per "
+        "client, cash per 1K views, the posts-per-week target (coach, the org's usual pace, or a "
+        "starter target for new accounts), weeks on target, average clients after on-target vs "
+        "off-target weeks, the best-matching delay between posting and clients, and onboarding-"
+        "survey evidence. This is association, not proof: say 'linked with', never 'caused'. "
+        "Null comparison/lag fields mean not enough data yet.",
+        {"days": {"type": "integer", "default": 180, "minimum": 28, "maximum": 365}},
+    ),
+    _tool(
         "list_instagram_posts",
         "Synced Instagram posts with full metrics (views, reach, saves, shares, watch time, "
         "engagement/save/share rates), hook text, theme tags and transcript status. Sort and "
@@ -841,6 +852,15 @@ def run_extra_tool(
             return _text_result(list_call_recordings(db, org_id, args))
         if name == "get_call_transcript":
             return _text_result(get_call_transcript(db, org_id, args))
+
+        if name == "get_content_to_client":
+            denial = _gate_content_studio(db, org_id, user_id)
+            if denial:
+                return denial
+            from app.services.content_attribution import build_content_attribution
+
+            days = max(28, min(365, int(args.get("days") or 180)))
+            return _text_result(_dump(build_content_attribution(db, org_id, days=days)))
 
         if name in ("list_instagram_posts", "get_instagram_post", "get_instagram_account_history", "transcribe_instagram_post"):
             denial = _gate_content_studio(db, org_id, user_id)

@@ -1,0 +1,395 @@
+"""Content volume → organic clients.
+
+Weekly posts and views (Instagram) next to organic new clients and their cash, plus
+whether posting consistently is followed by more clients. Shown on Marketing Intel →
+Organic; the roadmap reuses the weekly series.
+
+Definitions
+- Content volume: feed posts, reels and carousels published that week (stories are not
+  kept by the API). Weeks start Monday in the org's timezone.
+- Views: views on the posts published that week. A week is provisional until its posts'
+  metrics settle (~7 days).
+- Organic clients: first conversion that week (first payment, sale-closed call or close
+  form), for clients not tagged paid. Same rule and scope as the Funnels dashboard
+  (`collect_funnel_facts(channel="organic")`).
+- New-client cash: payments from those clients in the 30 days from their conversion,
+  counted in their conversion week.
+- Posting target: the coach's target when given, else the org's usual pace (median of
+  the weeks it posted, last 26), else a starter target for new accounts.
+
+Everything here is association, not proof: the API and UI say "linked with".
+"""
+from __future__ import annotations
+
+import math
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from statistics import median
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.models.instagram_media import InstagramMedia
+from app.models.onboarding_survey_response import OnboardingSurveyResponse
+
+# A new account with under HISTORY_WEEKS of posting gets the starter target.
+STARTER_POSTS_PER_WEEK = 3
+HISTORY_WEEKS = 4
+# "Usual pace" = median of the weeks the account actually posted, over this many weeks.
+# Empty weeks are left out so a posting gap doesn't drag the target down.
+TARGET_LOOKBACK_WEEKS = 26
+# Clients after a week are counted over the next FOLLOW_WEEKS weeks.
+FOLLOW_WEEKS = 4
+MAX_LAG_WEEKS = 6
+# Minimums before showing the lag result: weekly pairs and organic clients.
+MIN_LAG_PAIRS = 8
+MIN_CLIENTS = 5
+# Minimum weeks in each group (on-target / off-target) for the comparison.
+MIN_GROUP_WEEKS = 3
+NEW_CLIENT_CASH_DAYS = 30
+# Story posts never reach this table, but keep them out if one ever does.
+_EXCLUDED_PRODUCT_TYPES = ("STORY",)
+
+
+def monday_of(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def _local_date(ts: Optional[datetime], tz) -> Optional[date]:
+    if ts is None:
+        return None
+    aware = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+    return aware.astimezone(tz).date()
+
+
+# ----- pure maths (unit-tested) ---------------------------------------------------------
+
+
+def resolve_target(
+    *,
+    coach_target: Optional[float],
+    completed_week_posts: Sequence[int],
+    weeks_since_first_post: int,
+) -> Dict[str, Any]:
+    """Posts-per-week target and where it came from: coach, history or starter."""
+    if coach_target is not None and coach_target > 0:
+        return {"posts_per_week": float(coach_target), "source": "coach"}
+    active = [p for p in list(completed_week_posts)[-TARGET_LOOKBACK_WEEKS:] if p > 0]
+    if weeks_since_first_post >= HISTORY_WEEKS and active:
+        return {"posts_per_week": float(max(1.0, median(active))), "source": "history"}
+    return {"posts_per_week": float(STARTER_POSTS_PER_WEEK), "source": "starter"}
+
+
+def consistency(completed_week_posts: Sequence[int], target: float) -> Dict[str, Any]:
+    """Share of completed weeks on target, and the current run of on-target weeks."""
+    hits = [p >= target for p in completed_week_posts]
+    streak = 0
+    for h in reversed(hits):
+        if not h:
+            break
+        streak += 1
+    return {
+        "weeks": len(hits),
+        "weeks_on_target": sum(hits),
+        "pct": round(100.0 * sum(hits) / len(hits), 1) if hits else None,
+        "streak_weeks": streak,
+    }
+
+
+def on_vs_off_target(posts: Sequence[int], clients: Sequence[int], target: float) -> Optional[Dict[str, Any]]:
+    """Average organic clients per week over the FOLLOW_WEEKS after on-target weeks vs
+    off-target weeks. Only weeks with a full follow-up window count. None when either
+    group is too small."""
+    on: List[float] = []
+    off: List[float] = []
+    for i in range(len(posts)):
+        follow = clients[i + 1 : i + 1 + FOLLOW_WEEKS]
+        if len(follow) < FOLLOW_WEEKS:
+            break
+        (on if posts[i] >= target else off).append(sum(follow) / FOLLOW_WEEKS)
+    if len(on) < MIN_GROUP_WEEKS or len(off) < MIN_GROUP_WEEKS:
+        return None
+    return {
+        "follow_weeks": FOLLOW_WEEKS,
+        "on_target_weeks": len(on),
+        "off_target_weeks": len(off),
+        "clients_per_week_after_on_target": round(sum(on) / len(on), 2),
+        "clients_per_week_after_off_target": round(sum(off) / len(off), 2),
+    }
+
+
+def _pearson(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
+    n = len(xs)
+    if n < 2:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx == 0 or syy == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(sxx * syy)
+
+
+def strength(r: Optional[float]) -> str:
+    if r is None or r < 0.2:
+        return "none"
+    if r < 0.4:
+        return "weak"
+    if r < 0.6:
+        return "moderate"
+    return "strong"
+
+
+def best_lag(series: Sequence[float], clients: Sequence[int]) -> Optional[Dict[str, Any]]:
+    """Delay (weeks) at which `series` lines up best with later organic clients.
+    None when there isn't enough data to say anything."""
+    if sum(clients) < MIN_CLIENTS:
+        return None
+    best: Optional[Tuple[int, float]] = None
+    for lag in range(0, MAX_LAG_WEEKS + 1):
+        xs = list(series[: len(series) - lag]) if lag else list(series)
+        ys = list(clients[lag:])
+        if len(xs) < MIN_LAG_PAIRS:
+            break
+        r = _pearson(xs, ys)
+        if r is not None and (best is None or r > best[1]):
+            best = (lag, r)
+    if best is None:
+        return None
+    return {"lag_weeks": best[0], "r": round(best[1], 2), "strength": strength(best[1])}
+
+
+def ratio(n: float, d: float) -> Optional[float]:
+    return round(n / d, 1) if d else None
+
+
+# ----- data ------------------------------------------------------------------------------
+
+
+def _weekly_posts(
+    db: Session, org_id: uuid.UUID, tz, since_week: date, today: date
+) -> Tuple[Dict[date, Dict[str, Any]], Optional[date]]:
+    """Posts, views and reach per org-local week from `since_week`, plus the first-ever
+    post day (for the new-account check). One narrow column scan."""
+    lo = datetime.combine(since_week - timedelta(days=1), datetime.min.time())  # tz slack
+    rows = (
+        db.query(
+            InstagramMedia.posted_at,
+            InstagramMedia.views,
+            InstagramMedia.reach,
+            InstagramMedia.metrics_settled,
+            InstagramMedia.media_product_type,
+        )
+        .filter(InstagramMedia.org_id == org_id, InstagramMedia.posted_at >= lo)
+        .all()
+    )
+    weeks: Dict[date, Dict[str, Any]] = {}
+    for posted_at, views, reach, settled, product in rows:
+        if (product or "").upper() in _EXCLUDED_PRODUCT_TYPES:
+            continue
+        d = _local_date(posted_at, tz)
+        if d is None or d < since_week or d > today:
+            continue
+        w = weeks.setdefault(monday_of(d), {"posts": 0, "views": 0, "reach": 0, "unsettled": 0})
+        w["posts"] += 1
+        w["views"] += int(views or 0)
+        w["reach"] += int(reach or 0)
+        if not settled:
+            w["unsettled"] += 1
+
+    first = (
+        db.query(func.min(InstagramMedia.posted_at))
+        .filter(InstagramMedia.org_id == org_id, InstagramMedia.posted_at.isnot(None))
+        .scalar()
+    )
+    return weeks, _local_date(first, tz)
+
+
+def _organic_clients_and_cash(
+    db: Session, org_id: uuid.UUID, start: date, end: date
+) -> Tuple[Dict[date, int], Dict[date, int]]:
+    """Organic new clients and their first-30-day cash, by conversion week."""
+    from app.services.kpi_integration_sync import collect_funnel_facts
+
+    facts = collect_funnel_facts(db, org_id, start, end + timedelta(days=NEW_CLIENT_CASH_DAYS), channel="organic")
+    closed = {cid: d for cid, d in facts.closed.items() if start <= d <= end}
+    clients: Dict[date, int] = {}
+    for d in closed.values():
+        clients[monday_of(d)] = clients.get(monday_of(d), 0) + 1
+    cash: Dict[date, int] = {}
+    for cid, paid_at, cents in facts.cash:
+        conv = closed.get(cid) if cid else None
+        if conv is None or paid_at is None:
+            continue
+        paid_day = paid_at.date()
+        if conv <= paid_day < conv + timedelta(days=NEW_CLIENT_CASH_DAYS):
+            cash[monday_of(conv)] = cash.get(monday_of(conv), 0) + int(cents or 0)
+    return clients, cash
+
+
+def _survey_evidence(db: Session, org_id: uuid.UUID, start: date, end: date) -> Dict[str, Any]:
+    """Post-sale onboarding survey: how long clients followed before buying, and what
+    they said about the content."""
+    lo = datetime.combine(start, datetime.min.time())
+    hi = datetime.combine(end + timedelta(days=1), datetime.min.time())
+    rows = (
+        db.query(
+            OnboardingSurveyResponse.started_following_date,
+            OnboardingSurveyResponse.submitted_at,
+            OnboardingSurveyResponse.content_contribution,
+            OnboardingSurveyResponse.content_selected_ids,
+        )
+        .filter(
+            OnboardingSurveyResponse.org_id == org_id,
+            OnboardingSurveyResponse.submitted_at >= lo,
+            OnboardingSurveyResponse.submitted_at < hi,
+        )
+        .order_by(OnboardingSurveyResponse.submitted_at.desc())
+        .all()
+    )
+    follow_days = [
+        (submitted.date() - followed).days
+        for followed, submitted, _c, _s in rows
+        if followed and submitted and submitted.date() >= followed
+    ]
+    named = [r for r in rows if (r[2] or "").strip() or r[3]]
+    quotes = [(r[2] or "").strip()[:280] for r in rows if (r[2] or "").strip()][:5]
+    return {
+        "responses": len(rows),
+        "median_days_following_before_buying": int(median(follow_days)) if follow_days else None,
+        "named_content": len(named),
+        "named_content_pct": round(100.0 * len(named) / len(rows), 1) if rows else None,
+        "quotes": quotes,
+    }
+
+
+def build_content_attribution(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    days: int = 180,
+    today: Optional[date] = None,
+    coach_posts_per_week: Optional[float] = None,
+) -> Dict[str, Any]:
+    from app.services.date_window import org_tz
+
+    tz = org_tz(db, org_id)
+    today = today or datetime.now(timezone.utc).astimezone(tz).date()
+    start_week = monday_of(today - timedelta(days=days - 1))
+    current_week = monday_of(today)
+    history_from = min(start_week, current_week - timedelta(weeks=TARGET_LOOKBACK_WEEKS))
+
+    post_weeks, first_post = _weekly_posts(db, org_id, tz, history_from, today)
+    clients, cash = _organic_clients_and_cash(db, org_id, start_week, today)
+
+    weeks: List[Dict[str, Any]] = []
+    wk = start_week
+    while wk <= current_week:
+        p = post_weeks.get(wk, {})
+        weeks.append(
+            {
+                "week_start": wk,
+                "posts": p.get("posts", 0),
+                "views": p.get("views", 0),
+                "reach": p.get("reach", 0),
+                "organic_clients": clients.get(wk, 0),
+                "new_client_cash_cents": cash.get(wk, 0),
+                "in_progress": wk == current_week,
+                # Views still climbing on recent posts.
+                "provisional": wk == current_week or p.get("unsettled", 0) > 0,
+            }
+        )
+        wk += timedelta(weeks=1)
+
+    # Completed weeks since the first post: the target and consistency ignore the time
+    # before an account started posting, so new businesses aren't scored on empty weeks.
+    first_week = monday_of(first_post) if first_post else None
+    weeks_since_first = ((current_week - first_week).days // 7) if first_week else 0
+    hist: List[int] = []
+    if first_week:
+        wk = max(first_week, history_from)
+        while wk < current_week:
+            hist.append(post_weeks.get(wk, {}).get("posts", 0))
+            wk += timedelta(weeks=1)
+    target = resolve_target(
+        coach_target=coach_posts_per_week, completed_week_posts=hist, weeks_since_first_post=weeks_since_first
+    )
+
+    done = [w for w in weeks if not w["in_progress"] and (first_week is None or w["week_start"] >= first_week)]
+    posts_s = [w["posts"] for w in done]
+    views_s = [float(w["views"]) for w in done]
+    clients_s = [w["organic_clients"] for w in done]
+
+    tot_posts = sum(w["posts"] for w in weeks)
+    tot_views = sum(w["views"] for w in weeks)
+    tot_clients = sum(w["organic_clients"] for w in weeks)
+    tot_cash = sum(w["new_client_cash_cents"] for w in weeks)
+    return {
+        "window": {"start": start_week, "end": today, "days": days},
+        "target": target,
+        "first_post_date": first_post,
+        "weeks": weeks,
+        "totals": {
+            "posts": tot_posts,
+            "views": tot_views,
+            "organic_clients": tot_clients,
+            "new_client_cash_cents": tot_cash,
+            "posts_per_client": ratio(tot_posts, tot_clients),
+            "views_per_client": ratio(tot_views, tot_clients),
+            "cash_per_1k_views_cents": int(round(tot_cash * 1000 / tot_views)) if tot_views else None,
+        },
+        "consistency": consistency(posts_s, target["posts_per_week"]),
+        "on_vs_off_target": on_vs_off_target(posts_s, clients_s, target["posts_per_week"]),
+        "lag": {
+            "posts": best_lag([float(x) for x in posts_s], clients_s),
+            "views": best_lag(views_s, clients_s),
+            "min_weeks": MIN_LAG_PAIRS,
+            "min_clients": MIN_CLIENTS,
+        },
+        "survey": _survey_evidence(db, org_id, start_week, today),
+    }
+
+
+def mark_kpi_content_posted(db: Session, org_id: uuid.UUID, *, days: int = 35) -> int:
+    """Tick KPI `content_posted` on org-local days with an Instagram post, so the daily
+    tracker and its bottleneck flag no longer depend on someone ticking it by hand.
+    Only ever sets True: a manual tick stays, and nothing is cleared. Writes the org-total
+    row (rep_user_id NULL). Returns how many days changed. Caller commits."""
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services.date_window import org_tz
+
+    tz = org_tz(db, org_id)
+    today = datetime.now(timezone.utc).astimezone(tz).date()
+    since = today - timedelta(days=days)
+    lo = datetime.combine(since - timedelta(days=1), datetime.min.time())
+    posted_days = set()
+    for posted_at, product in db.query(InstagramMedia.posted_at, InstagramMedia.media_product_type).filter(
+        InstagramMedia.org_id == org_id, InstagramMedia.posted_at >= lo
+    ):
+        if (product or "").upper() in _EXCLUDED_PRODUCT_TYPES:
+            continue
+        d = _local_date(posted_at, tz)
+        if d is not None and since <= d <= today:
+            posted_days.add(d)
+    if not posted_days:
+        return 0
+    rows = {
+        r.entry_date: r
+        for r in db.query(OrgKpiDailyEntry).filter(
+            OrgKpiDailyEntry.org_id == org_id,
+            OrgKpiDailyEntry.rep_user_id.is_(None),
+            OrgKpiDailyEntry.entry_date.in_(posted_days),
+        )
+    }
+    changed = 0
+    for d in sorted(posted_days):
+        row = rows.get(d)
+        if row is None:
+            db.add(OrgKpiDailyEntry(org_id=org_id, entry_date=d, content_posted=True))
+            changed += 1
+        elif row.content_posted is not True:
+            row.content_posted = True
+            row.updated_at = datetime.utcnow()
+            changed += 1
+    return changed
