@@ -238,6 +238,7 @@ def _org_sales_call_rates(
     period_start: datetime,
     period_end: datetime,
     now_utc: datetime,
+    conversion_dates=None,
 ) -> Dict[str, Optional[float]]:
     """
     Show-up rate + close rate for Terminal / health trends — shared engine,
@@ -247,7 +248,7 @@ def _org_sales_call_rates(
     from app.services.kpi_integration_sync import compute_sales_call_rates_for_window
 
     result = compute_sales_call_rates_for_window(
-        db, org_id, period_start, period_end, now_utc=now_utc
+        db, org_id, period_start, period_end, now_utc=now_utc, conversion_dates=conversion_dates
     )
     return {
         "show_up_rate_pct": result["show_up_rate_pct"],
@@ -403,20 +404,20 @@ def list_organizations(
 
     sec_7, sec_30, last_seen, online = activity_maps(db, now)
 
+    # One grouped count per table (was three queries per org).
+    def _counts(col):
+        return {oid: int(n) for oid, n in db.query(col, func.count()).group_by(col).all()}
+
+    users_by_org = _counts(User.org_id)
+    clients_by_org = _counts(Client.org_id)
+    funnels_by_org = _counts(Funnel.org_id)
+
     result = []
     for org in orgs:
-        user_count = db.query(func.count(User.id)).filter(
-            User.org_id == org.id
-        ).scalar() or 0
-        
-        client_count = db.query(func.count(Client.id)).filter(
-            Client.org_id == org.id
-        ).scalar() or 0
-        
-        funnel_count = db.query(func.count(Funnel.id)).filter(
-            Funnel.org_id == org.id
-        ).scalar() or 0
-        
+        user_count = users_by_org.get(org.id, 0)
+        client_count = clients_by_org.get(org.id, 0)
+        funnel_count = funnels_by_org.get(org.id, 0)
+
         org_dict = OrganizationWithStats.model_validate(org, from_attributes=True)
         org_dict.user_count = user_count
         org_dict.client_count = client_count
@@ -1070,6 +1071,22 @@ def get_global_health(
     health_trend_periods: List[HealthTrendPeriod] = []
     MAX_HEALTH_MONTHS = 36
     grid_start = _month_series_global_start(db, now_utc, MAX_HEALTH_MONTHS)
+    # Sales calls across the whole grid in one narrow query (was four queries per month).
+    grid_calls = (
+        db.query(ClientCheckIn.start_time, ClientCheckIn.provider, ClientCheckIn.no_show, ClientCheckIn.client_id, ClientCheckIn.org_id)
+        .filter(
+            ClientCheckIn.is_sales_call == True,  # noqa: E712
+            ClientCheckIn.cancelled == False,  # noqa: E712
+            ClientCheckIn.start_time >= grid_start,
+        )
+        .all()
+    )
+    paid_client_keys = {
+        (cid, oid)
+        for cid, oid in db.query(StripePayment.client_id, StripePayment.org_id)
+        .filter(StripePayment.status == "succeeded", StripePayment.client_id.isnot(None))
+        .distinct()
+    }
     month_cursor = grid_start
     while month_cursor <= now_utc:
         month_end_exclusive = min(_add_one_calendar_month_first(month_cursor), now_utc)
@@ -1080,9 +1097,14 @@ def get_global_health(
 
         stripe_rev = _global_stripe_rev_month_post_onboarding(db, ps_naive, pe_naive_exclusive)
 
-        calls_ct = _sales_calls_booked_count(
-            db, start=month_cursor, end=month_end_exclusive
-        )
+        in_month = [c for c in grid_calls if month_cursor <= c.start_time < month_end_exclusive]
+        calls_ct = len(in_month)
+        past = [c for c in in_month if c.provider in ("calcom", "calendly") and c.start_time < now_utc]
+        if past:
+            sup = round(sum(1 for c in past if not c.no_show) / len(past) * 100.0, 1)
+            cr = round(sum(1 for c in past if (c.client_id, c.org_id) in paid_client_keys) / len(past) * 100.0, 1)
+        else:
+            sup = cr = None
 
         cum_clients = (
             db.query(func.count(Client.id)).filter(Client.created_at < pe_naive_exclusive).scalar() or 0
@@ -1096,9 +1118,6 @@ def get_global_health(
             .scalar()
             or 0
         )
-
-        sup = _global_show_up_rate_pct(db, month_cursor, month_end_exclusive, now_utc)
-        cr = _global_close_rate_pct(db, month_cursor, month_end_exclusive, now_utc)
 
         health_trend_periods.append(
             HealthTrendPeriod(
@@ -1488,6 +1507,10 @@ def get_organization_dashboard(
     org_created_naive = org.created_at.replace(tzinfo=None) if org.created_at else datetime.utcnow()
     now_naive = datetime.utcnow()
     now_utc_dash = datetime.now(timezone.utc)
+    # Resolved once and shared by every close-rate window below (was once per window).
+    from app.services.kpi_integration_sync import org_conversion_dates
+
+    _conv_dates = org_conversion_dates(db, org_id)
     cash_collected_since_onboarding_usd = _org_cash_total_since_onboarding(
         db, org_id, org_created_naive, uses_treasury, now_naive
     )
@@ -1545,7 +1568,7 @@ def get_organization_dashboard(
             or 0
         )
 
-        _rates = _org_sales_call_rates(db, org_id, month_cursor, month_end_exclusive, now_utc_dash)
+        _rates = _org_sales_call_rates(db, org_id, month_cursor, month_end_exclusive, now_utc_dash, _conv_dates)
         sup = _rates["show_up_rate_pct"]
         cr = _rates["close_rate_pct"]
 
@@ -1595,6 +1618,7 @@ def get_organization_dashboard(
         _whop_order_count_since,
         _manual_order_count_since,
         _whop_connected,
+        payment_rows_memo,
     )
     from app.api.stripe import check_stripe_connected
 
@@ -1610,15 +1634,16 @@ def get_organization_dashboard(
         period_start, period_end = finances_period_bounds(scope_norm, range_days, now_naive)
     st_ok = check_stripe_connected(db, org_id)
     wh_ok = _whop_connected(db, org_id)
-    s_cents = _stripe_succeeded_cents_since(db, org_id, period_start, period_end) if st_ok else 0
-    w_cents = _whop_paid_cents_since(db, org_id, period_start, period_end) if wh_ok else 0
-    m_cents = _manual_cents_since(db, org_id, period_start, period_end)
+    with payment_rows_memo(db):
+        s_cents = _stripe_succeeded_cents_since(db, org_id, period_start, period_end) if st_ok else 0
+        w_cents = _whop_paid_cents_since(db, org_id, period_start, period_end) if wh_ok else 0
+        m_cents = _manual_cents_since(db, org_id, period_start, period_end)
+        kpi_order_count = (
+            (_stripe_order_count_since(db, org_id, period_start, period_end) if st_ok else 0)
+            + (_whop_order_count_since(db, org_id, period_start, period_end) if wh_ok else 0)
+            + _manual_order_count_since(db, org_id, period_start, period_end)
+        )
     kpi_cash_usd = (s_cents + w_cents + m_cents) / 100.0
-    kpi_order_count = (
-        (_stripe_order_count_since(db, org_id, period_start, period_end) if st_ok else 0)
-        + (_whop_order_count_since(db, org_id, period_start, period_end) if wh_ok else 0)
-        + _manual_order_count_since(db, org_id, period_start, period_end)
-    )
     kpi_aov_usd = (kpi_cash_usd / kpi_order_count) if kpi_order_count > 0 else None
     kpi_avg_ltv_usd = (
         (cash_collected_since_onboarding_usd / total_clients) if total_clients > 0 else None
@@ -1644,14 +1669,14 @@ def get_organization_dashboard(
         .scalar()
         or 0
     )
-    _kpi_rates = _org_sales_call_rates(db, org_id, past_start_utc, past_end_utc, now_utc_dash)
+    _kpi_rates = _org_sales_call_rates(db, org_id, past_start_utc, past_end_utc, now_utc_dash, _conv_dates)
     kpi_show_up_rate_pct = _kpi_rates["show_up_rate_pct"]
     kpi_close_rate_pct = _kpi_rates["close_rate_pct"]
 
     # ----- Growth / coaching (30d), mirrors Owner Health product cards -----
     thirty_utc = now_utc_dash - timedelta(days=30)
     sixty_utc = now_utc_dash - timedelta(days=60)
-    _rates_30d = _org_sales_call_rates(db, org_id, thirty_utc, now_utc_dash, now_utc_dash)
+    _rates_30d = _org_sales_call_rates(db, org_id, thirty_utc, now_utc_dash, now_utc_dash, _conv_dates)
     show_up_rate_last_30d_pct = _rates_30d["show_up_rate_pct"]
     close_rate_last_30d_pct = _rates_30d["close_rate_pct"]
     calls_booked_last_30d = _sales_calls_booked_count(

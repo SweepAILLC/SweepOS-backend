@@ -325,19 +325,31 @@ def get_terminal_summary(
         if k not in last_payment_by_client or (dt and (not last_payment_by_client[k] or dt > last_payment_by_client[k])):
             last_payment_by_client[k] = dt
 
+    # Lookup tables built once: grouping was O(n^2) (every client rescanned the whole list
+    # and re-normalized every email). Same grouping rules, in list order.
+    norm_by_id = {str(c.id): normalize_email(c.email) for c in all_clients}
+    by_email = {}
+    by_stripe = {}
+    for c in all_clients:
+        n = norm_by_id[str(c.id)]
+        if n:
+            by_email.setdefault(n, []).append(c)
+        if c.stripe_customer_id:
+            by_stripe.setdefault(c.stripe_customer_id, []).append(c)
+
     def _build_top(rev_by_client, limit=5):
         grouped = {}
         processed = set()
         for c in all_clients:
             if str(c.id) in processed:
                 continue
-            norm = normalize_email(c.email)
+            norm = norm_by_id[str(c.id)]
             if norm:
                 key = f"email:{norm}"
-                same = [x for x in all_clients if str(x.id) not in processed and normalize_email(x.email) == norm]
+                same = [x for x in by_email.get(norm, []) if str(x.id) not in processed]
             elif c.stripe_customer_id:
                 key = f"stripe:{c.stripe_customer_id}"
-                same = [x for x in all_clients if str(x.id) not in processed and x.stripe_customer_id == c.stripe_customer_id]
+                same = [x for x in by_stripe.get(c.stripe_customer_id, []) if str(x.id) not in processed]
             else:
                 key = str(c.id)
                 same = [c]

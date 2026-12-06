@@ -326,9 +326,10 @@ def _enforce_instagram_grounding(stages_out: List[Dict[str, Any]], ig: Dict[str,
             concept["why_for_icp"] = merged[:1200]
 
 
-def compute_signals_fingerprint(db: Session, org_id: uuid.UUID) -> str:
-    """Stable hash that flips when underlying Fathom / insight / IG performance data changes."""
-    sig = collect_fathom_sales_signals(db, org_id)
+def compute_signals_fingerprint(db: Session, org_id: uuid.UUID, signals: Optional[Dict[str, Any]] = None) -> str:
+    """Stable hash that flips when underlying Fathom / insight / IG performance data changes.
+    Pass ``signals`` when the caller already collected them."""
+    sig = signals if signals is not None else collect_fathom_sales_signals(db, org_id)
     transcript_analyses_count = (
         db.query(ContentStudioTranscriptAnalysis)
         .filter(ContentStudioTranscriptAnalysis.org_id == org_id)

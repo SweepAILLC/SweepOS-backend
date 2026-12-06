@@ -259,10 +259,12 @@ def get_bootstrap(
     org_id = _org_id(current_user)
     knowledge_dict = css.load_knowledge_grouped(db, org_id)
     knowledge = KnowledgeOut(**knowledge_dict)
-    sp_source, sp_paragraphs = build_sales_playbook_for_studio(db, org_id, use_llm_synthesis=False)
+    # One pass over the org's call signals, shared by the playbook and the fingerprint (was two).
+    signals = collect_fathom_sales_signals(db, org_id)
+    sp_source, sp_paragraphs = build_sales_playbook_for_studio(db, org_id, use_llm_synthesis=False, signals=signals)
     sales_playbook = SalesPlaybookOut(source=sp_source, paragraphs=sp_paragraphs)
 
-    fingerprint = compute_signals_fingerprint(db, org_id)
+    fingerprint = compute_signals_fingerprint(db, org_id, signals=signals)
     gen_row = css.get_latest_generation_row(db, org_id)
     urow = _user_orm(db, current_user)
 
