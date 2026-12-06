@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone, date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import desc, nullslast
+from sqlalchemy import desc, func, nullslast
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -105,6 +105,61 @@ def apply_lead_follow_up_from_insight(client: Client, insight_json: Dict[str, An
     flag_modified(client, "meta")
 
 
+def _pipeline_snapshot_from(last_sales: Any, next_ci: Any) -> Dict[str, Any]:
+    has_past_sales_call = last_sales is not None
+    last_sales_dict: Optional[Dict[str, Any]] = None
+    open_sales_deal = False
+    if last_sales:
+        sc = getattr(last_sales, "sale_closed", None)
+        open_sales_deal = sc is not True
+        last_sales_dict = {
+            "start_time": last_sales.start_time.isoformat() if last_sales.start_time else None,
+            "sale_closed": sc,
+            "event_id": str(last_sales.event_id) if last_sales.event_id else None,
+        }
+    return {
+        "has_past_sales_call": has_past_sales_call,
+        "last_sales_call": last_sales_dict,
+        "open_sales_deal": bool(open_sales_deal),
+        "has_upcoming_check_in": next_ci is not None,
+        "next_start_time_iso": next_ci.start_time.isoformat() if next_ci and next_ci.start_time else None,
+        "next_is_sales_call": bool(getattr(next_ci, "is_sales_call", False)) if next_ci else False,
+    }
+
+
+def _batch_lead_pipeline_snapshots(
+    db: Session, org_id: uuid.UUID, client_ids: List[uuid.UUID]
+) -> Dict[uuid.UUID, Dict[str, Any]]:
+    """_lead_pipeline_snapshot for many clients from one narrow check-in query."""
+    now = datetime.now(timezone.utc)
+    rows = (
+        db.query(
+            ClientCheckIn.client_id,
+            ClientCheckIn.start_time,
+            ClientCheckIn.is_sales_call,
+            ClientCheckIn.sale_closed,
+            ClientCheckIn.event_id,
+        )
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id.in_(client_ids),
+            ClientCheckIn.cancelled.is_(False),
+        )
+        .all()
+    )
+    last: Dict[uuid.UUID, Any] = {}
+    nxt: Dict[uuid.UUID, Any] = {}
+    for r in rows:
+        if r.start_time is None:
+            continue
+        if r.start_time < now:
+            if r.is_sales_call is True and (r.client_id not in last or r.start_time > last[r.client_id].start_time):
+                last[r.client_id] = r
+        elif r.start_time > now and (r.client_id not in nxt or r.start_time < nxt[r.client_id].start_time):
+            nxt[r.client_id] = r
+    return {cid: _pipeline_snapshot_from(last.get(cid), nxt.get(cid)) for cid in client_ids}
+
+
 def _lead_pipeline_snapshot(db: Session, org_id: uuid.UUID, client_id: uuid.UUID) -> Dict[str, Any]:
     """
     Calendar + sales pipeline facts for call-insight LLM and ROI gating (cold/warm leads).
@@ -189,14 +244,18 @@ def _fallback_opportunity_tags_from_insights(
     return []
 
 
-def _client_should_show_testimonial_chip(db: Session, org_id: uuid.UUID, client: Client) -> bool:
-    """Board chip when roi_state or latest insight documents a concrete win."""
+def _client_should_show_testimonial_chip(
+    db: Session, org_id: uuid.UUID, client: Client, recent_insights: Optional[List[ClientCallInsight]] = None
+) -> bool:
+    """Board chip when roi_state or latest insight documents a concrete win.
+
+    recent_insights: the client's 6 latest complete insights, when the caller batch-loaded them."""
     ls_lc = _lifecycle_str(client).lower().strip()
     if ls_lc not in TESTIMONIAL_ELIGIBLE_LIFECYCLES:
         return False
     if client_has_expansion_win_basis(client):
         return True
-    rows = (
+    rows = recent_insights if recent_insights is not None else (
         db.query(ClientCallInsight)
         .filter(
             ClientCallInsight.org_id == org_id,
@@ -224,6 +283,8 @@ def _resolve_client_board_tags(
     *,
     stored_tags: Optional[List[str]] = None,
     fallback_tags: Optional[List[str]] = None,
+    pipe: Optional[Dict[str, Any]] = None,
+    recent_insights: Optional[List[ClientCallInsight]] = None,
 ) -> List[str]:
     """
     Kanban/drawer tag chips: merge persisted summary, latest insight tags, and win-based testimonial.
@@ -231,9 +292,10 @@ def _resolve_client_board_tags(
     stored = [str(t).lower().strip() for t in (stored_tags or []) if str(t).strip()]
     fb = [str(t).lower().strip() for t in (fallback_tags or []) if str(t).strip()]
     merged = list(dict.fromkeys(stored + fb))
-    if _client_should_show_testimonial_chip(db, org_id, client) and "testimonial" not in merged:
+    if _client_should_show_testimonial_chip(db, org_id, client, recent_insights) and "testimonial" not in merged:
         merged.insert(0, "testimonial")
-    pipe = _lead_pipeline_snapshot(db, org_id, client.id)
+    if pipe is None:
+        pipe = _lead_pipeline_snapshot(db, org_id, client.id)
     bypass = upsell_referral_testimonial_gate_bypass(client)
     win_basis = client_has_expansion_win_basis(client)
     return normalize_display_tags_for_client(
@@ -1017,6 +1079,31 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
     )
     client_by_id = {c.id: c for c in clients}
     fallback_map = _batch_fallback_opportunity_tags(db, org_id, client_ids)
+    pipes = _batch_lead_pipeline_snapshots(db, org_id, client_ids)
+    # 6 latest complete insights per client, one query (testimonial chip check).
+    ranked = (
+        db.query(
+            ClientCallInsight.id.label("iid"),
+            func.row_number()
+            .over(partition_by=ClientCallInsight.client_id, order_by=desc(ClientCallInsight.computed_at))
+            .label("rn"),
+        )
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.client_id.in_(client_ids),
+            ClientCallInsight.status == "complete",
+        )
+        .subquery()
+    )
+    recent_rows = (
+        db.query(ClientCallInsight, ranked.c.rn)
+        .join(ranked, ranked.c.iid == ClientCallInsight.id)
+        .filter(ranked.c.rn <= 6)
+        .all()
+    )
+    recent_by_cid: Dict[uuid.UUID, List[ClientCallInsight]] = {cid: [] for cid in client_ids}
+    for row, rn in sorted(recent_rows, key=lambda t: t[1]):
+        recent_by_cid.setdefault(row.client_id, []).append(row)
     for cid in client_ids:
         c = client_by_id.get(cid)
         if not c:
@@ -1032,6 +1119,8 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
             c,
             stored_tags=stored_tags,
             fallback_tags=fb_tags,
+            pipe=pipes.get(cid),
+            recent_insights=recent_by_cid.get(cid, []),
         )
         headline = (summ.headline or "")[:120] if summ else ""
         out[str(cid)] = {"tags": tags, "headline": headline}
