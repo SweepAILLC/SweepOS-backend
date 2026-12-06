@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Dict, Tuple
 from uuid import UUID
 
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 
@@ -82,77 +82,71 @@ def org_combined_cash_maps(
     thirty = now - timedelta(days=30)
     sixty = now - timedelta(days=60)
 
+    def _windows(amount, ts):
+        """All-time, last-30d and prior-30d sums in one pass, grouped by org."""
+        return (
+            func.coalesce(func.sum(amount), 0),
+            func.coalesce(func.sum(case((ts >= thirty, amount), else_=0)), 0),
+            func.coalesce(func.sum(case(((ts >= sixty) & (ts < thirty), amount), else_=0)), 0),
+        )
+
+    def _split(rows):
+        all_, d30, prev = {}, {}, {}
+        for org_id, a, b, c in rows:
+            all_[org_id] = float(a or 0) / 100.0
+            d30[org_id] = float(b or 0) / 100.0
+            prev[org_id] = float(c or 0) / 100.0
+        return all_, d30, prev
+
+    # Stripe: one pass over the deduped rows (was three).
     stripe_all: Dict[UUID, float] = {}
     stripe_30: Dict[UUID, float] = {}
     stripe_prev: Dict[UUID, float] = {}
     try:
-        stripe_dedup = _deduped_stripe_rows(db)
-        stripe_all = _cents_map(
-            db.query(stripe_dedup.c.org_id, func.coalesce(func.sum(stripe_dedup.c.amount_cents), 0))
-            .filter(stripe_dedup.c.rn == 1)
-            .group_by(stripe_dedup.c.org_id)
-            .all()
-        )
-        stripe_30 = _cents_map(
-            db.query(stripe_dedup.c.org_id, func.coalesce(func.sum(stripe_dedup.c.amount_cents), 0))
-            .filter(stripe_dedup.c.rn == 1, stripe_dedup.c.created_at >= thirty)
-            .group_by(stripe_dedup.c.org_id)
-            .all()
-        )
-        stripe_prev = _cents_map(
-            db.query(stripe_dedup.c.org_id, func.coalesce(func.sum(stripe_dedup.c.amount_cents), 0))
-            .filter(
-                stripe_dedup.c.rn == 1,
-                stripe_dedup.c.created_at >= sixty,
-                stripe_dedup.c.created_at < thirty,
-            )
-            .group_by(stripe_dedup.c.org_id)
+        sd = _deduped_stripe_rows(db)
+        stripe_all, stripe_30, stripe_prev = _split(
+            db.query(sd.c.org_id, *_windows(sd.c.amount_cents, sd.c.created_at))
+            .filter(sd.c.rn == 1)
+            .group_by(sd.c.org_id)
             .all()
         )
     except Exception:
         db.rollback()
 
+    # Whop: only the columns needed; the raw payload is read only for rows with no stored amount.
     whop_all: Dict[UUID, float] = {}
     whop_30: Dict[UUID, float] = {}
     whop_prev: Dict[UUID, float] = {}
     try:
-        for p in db.query(WhopPayment).all():
-            if (p.status or "").lower() not in WHOP_PAID_STATUSES:
-                continue
-            ts = p.created_at
+        def _add(oid, ts, cents):
             if ts is None:
-                continue
-            usd = stored_or_raw_amount_cents(p) / 100.0
-            oid = p.org_id
+                return
+            usd = cents / 100.0
             whop_all[oid] = whop_all.get(oid, 0.0) + usd
             if ts >= thirty:
                 whop_30[oid] = whop_30.get(oid, 0.0) + usd
             elif ts >= sixty:
                 whop_prev[oid] = whop_prev.get(oid, 0.0) + usd
+
+        for oid, status, ts, cents in db.query(
+            WhopPayment.org_id, WhopPayment.status, WhopPayment.created_at, WhopPayment.amount_cents
+        ).filter(WhopPayment.amount_cents != 0):
+            if (status or "").lower() in WHOP_PAID_STATUSES:
+                _add(oid, ts, int(cents or 0))
+        for p in db.query(WhopPayment).filter(or_(WhopPayment.amount_cents == 0, WhopPayment.amount_cents.is_(None))):
+            if (p.status or "").lower() in WHOP_PAID_STATUSES:
+                _add(p.org_id, p.created_at, stored_or_raw_amount_cents(p))
     except Exception:
         db.rollback()
 
+    # Manual: one grouped query (was three).
     manual_all: Dict[UUID, float] = {}
     manual_30: Dict[UUID, float] = {}
     manual_prev: Dict[UUID, float] = {}
     try:
-        pay_ts = func.timezone(
-            "UTC", func.coalesce(ManualPayment.payment_date, ManualPayment.created_at)
-        )
-        manual_all = _cents_map(
-            db.query(ManualPayment.org_id, func.coalesce(func.sum(ManualPayment.amount_cents), 0))
-            .group_by(ManualPayment.org_id)
-            .all()
-        )
-        manual_30 = _cents_map(
-            db.query(ManualPayment.org_id, func.coalesce(func.sum(ManualPayment.amount_cents), 0))
-            .filter(pay_ts >= thirty)
-            .group_by(ManualPayment.org_id)
-            .all()
-        )
-        manual_prev = _cents_map(
-            db.query(ManualPayment.org_id, func.coalesce(func.sum(ManualPayment.amount_cents), 0))
-            .filter(pay_ts >= sixty, pay_ts < thirty)
+        pay_ts = func.timezone("UTC", func.coalesce(ManualPayment.payment_date, ManualPayment.created_at))
+        manual_all, manual_30, manual_prev = _split(
+            db.query(ManualPayment.org_id, *_windows(ManualPayment.amount_cents, pay_ts))
             .group_by(ManualPayment.org_id)
             .all()
         )

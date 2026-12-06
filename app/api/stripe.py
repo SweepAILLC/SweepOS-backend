@@ -11,6 +11,7 @@ from collections import defaultdict
 import time
 from decimal import Decimal
 import uuid
+from bisect import bisect_right
 
 from app.db.session import get_db
 from app.api.deps import get_current_user
@@ -296,6 +297,74 @@ def _has_processor_payment_in_range(
         .first()
     )
     return whop_hit is not None
+
+
+def _processor_paid_max_by_client(db: Session, org_id: uuid.UUID, until: datetime) -> dict:
+    """Latest paid Stripe/Whop payment per client at or before `until`, in two grouped queries.
+
+    A client "has a processor payment in (after, until]" exactly when this value is > after,
+    so loops over many clients can ask that without one query per client.
+    """
+    from app.services.whop_sync import WHOP_PAID_STATUSES
+
+    dest: dict = {}
+    stripe_rows = (
+        db.query(StripePayment.client_id, func.max(StripePayment.created_at))
+        .filter(
+            StripePayment.org_id == org_id,
+            StripePayment.client_id.isnot(None),
+            StripePayment.status == "succeeded",
+            StripePayment.created_at <= until,
+        )
+        .group_by(StripePayment.client_id)
+        .all()
+    )
+    whop_rows = (
+        db.query(WhopPayment.client_id, func.max(WhopPayment.created_at))
+        .filter(
+            WhopPayment.org_id == org_id,
+            WhopPayment.client_id.isnot(None),
+            WhopPayment.status.in_(tuple(WHOP_PAID_STATUSES)),
+            WhopPayment.created_at <= until,
+        )
+        .group_by(WhopPayment.client_id)
+        .all()
+    )
+    for cid, ts in list(stripe_rows) + list(whop_rows):
+        _fold_payment_max_ts(dest, cid, ts)
+    return dest
+
+
+def _processor_paid_times_by_client(db: Session, org_id: uuid.UUID) -> dict:
+    """Every paid Stripe/Whop payment time per client, sorted, in two narrow queries."""
+    from app.services.whop_sync import WHOP_PAID_STATUSES
+
+    out: dict = {}
+    stripe_rows = db.query(StripePayment.client_id, StripePayment.created_at).filter(
+        StripePayment.org_id == org_id,
+        StripePayment.client_id.isnot(None),
+        StripePayment.status == "succeeded",
+    )
+    whop_rows = db.query(WhopPayment.client_id, WhopPayment.created_at).filter(
+        WhopPayment.org_id == org_id,
+        WhopPayment.client_id.isnot(None),
+        WhopPayment.status.in_(tuple(WHOP_PAID_STATUSES)),
+    )
+    for cid, ts in list(stripe_rows) + list(whop_rows):
+        if cid and ts:
+            out.setdefault(cid, []).append(ts)
+    for times in out.values():
+        times.sort()
+    return out
+
+
+def _paid_in_range(paid_times: dict, client_id, after: datetime, until: datetime) -> bool:
+    """Same answer as _has_processor_payment_in_range, from _processor_paid_times_by_client."""
+    times = paid_times.get(client_id)
+    if not times:
+        return False
+    i = bisect_right(times, after)
+    return i < len(times) and times[i] <= until
 
 
 def _count_whop_failed_in_range(
@@ -1526,6 +1595,7 @@ def get_stripe_summary(
     for client_id, last_payment_date in _whop_last_paid_by_client(db, org_id).items():
         _fold_payment_max_ts(last_paid_by_client, client_id, last_payment_date)
     
+    paid_max_until_end = _processor_paid_max_by_client(db, org_id, end_date)
     for client_id, last_payment_date in last_paid_by_client.items():
         if not client_id or not last_payment_date:
             continue
@@ -1536,9 +1606,8 @@ def get_stripe_summary(
         
         # Check if last payment was before grace period cutoff
         if last_payment_date < grace_period_cutoff:
-            has_renewal = _has_processor_payment_in_range(
-                db, org_id, client_id, last_payment_date, end_date
-            )
+            latest = paid_max_until_end.get(client_id)
+            has_renewal = latest is not None and latest > last_payment_date
             
             if not has_renewal:
                 # Churn date is last_payment_date + 30 days
@@ -3033,6 +3102,7 @@ def get_churn_analytics(
     client_churn_history = {}  # client_id -> list of (churn_date, next_payment_date) tuples
     
     # Process months from oldest to newest (reverse order)
+    paid_times = _processor_paid_times_by_client(db, org_id)
     for i in reversed(range(months)):
         month_start = datetime.utcnow().replace(day=1) - timedelta(days=30 * i)
         month_end = (month_start + timedelta(days=32)).replace(day=1) - timedelta(seconds=1)
@@ -3116,9 +3186,7 @@ def get_churn_analytics(
             
             # Check if last payment was before the grace period cutoff
             if last_payment_date < grace_period_cutoff:
-                has_renewal = _has_processor_payment_in_range(
-                    db, org_id, client_id, last_payment_date, month_end
-                )
+                has_renewal = _paid_in_range(paid_times, client_id, last_payment_date, month_end)
                 
                 if not has_renewal:
                     # Client churned: last payment was 30+ days ago and no renewal
@@ -3135,8 +3203,8 @@ def get_churn_analytics(
                             if last_churn_info:
                                 last_churn_date = last_churn_info[0]
                                 # Check if client made any payment after last churn but before this churn
-                                has_payment_after_churn = _has_processor_payment_in_range(
-                                    db, org_id, client_id, last_churn_date, churn_date
+                                has_payment_after_churn = _paid_in_range(
+                                    paid_times, client_id, last_churn_date, churn_date
                                 )
                                 
                                 has_sub_after_churn = db.query(StripeSubscription).filter(

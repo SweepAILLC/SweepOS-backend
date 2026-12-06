@@ -128,10 +128,15 @@ def build_calendar_monthly_coaching_periods(db: Session, org: Organization) -> C
 
     periods_out: List[CalendarMonthlyRateRow] = []
 
+    from app.services.kpi_integration_sync import org_conversion_dates
+
+    conv_dates = org_conversion_dates(db, org_id)  # once, not per month
     while month_cursor <= now_utc_dash:
         month_end_exclusive = min(admin_api._add_one_calendar_month_first(month_cursor), now_utc_dash)
 
-        _rates = admin_api._org_sales_call_rates(db, org_id, month_cursor, month_end_exclusive, now_utc_dash)
+        _rates = admin_api._org_sales_call_rates(
+            db, org_id, month_cursor, month_end_exclusive, now_utc_dash, conv_dates
+        )
         sup = _rates["show_up_rate_pct"]
         cr = _rates["close_rate_pct"]
 
@@ -231,6 +236,9 @@ def build_terminal_monthly_trends(db: Session, org: Organization) -> TerminalMon
 
     periods_out: List[HealthTrendPeriod] = []
 
+    from app.services.kpi_integration_sync import org_conversion_dates
+
+    conv_dates = org_conversion_dates(db, org_id)  # once, not per month
     while month_cursor <= now_utc_dash:
         month_end_full = admin_api._add_one_calendar_month_first(month_cursor)
         # Cash / show-up / close-rate are "as of now" for the current month.
@@ -327,7 +335,9 @@ def build_terminal_monthly_trends(db: Session, org: Organization) -> TerminalMon
             or 0
         )
 
-        _rates = admin_api._org_sales_call_rates(db, org_id, month_cursor, month_end_exclusive, now_utc_dash)
+        _rates = admin_api._org_sales_call_rates(
+            db, org_id, month_cursor, month_end_exclusive, now_utc_dash, conv_dates
+        )
         sup = _rates["show_up_rate_pct"]
         cr = _rates["close_rate_pct"]
 
