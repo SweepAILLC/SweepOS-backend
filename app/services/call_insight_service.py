@@ -482,6 +482,24 @@ def run_call_insight_for_fathom_record(
         row.id,
     )
 
+    # Sweep's own consulting clients: the call's takeaways become draft tasks on the
+    # roadmap of the org they run (the coach approves before the client sees them).
+    try:
+        from app.services.roadmap_call_tasks import draft_tasks_from_call_insight
+
+        sp = db.begin_nested()
+        try:
+            if draft_tasks_from_call_insight(db, row):
+                sp.commit()
+                db.commit()
+            else:
+                sp.rollback()
+        except Exception:
+            sp.rollback()
+            raise
+    except Exception as e:
+        logger.warning("roadmap call takeaways skipped insight=%s: %s", row.id, e)
+
     try:
         from app.services.org_sales_theme_service import record_from_completed_insight
 

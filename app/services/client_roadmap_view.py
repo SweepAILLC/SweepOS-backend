@@ -183,6 +183,7 @@ def _task_dict(t: ClientRoadmapTask, docs: Dict[str, Dict[str, Any]]) -> Dict[st
         "resource_doc_id": t.resource_doc_id,
         "sort_order": t.sort_order,
         "source": t.source,
+        "pending_approval": bool(t.pending_approval),
         "completed": t.completed_at is not None,
         "completed_at": t.completed_at,
     }
@@ -202,6 +203,7 @@ def build_view(
     *,
     week: Optional[date] = None,
     today: Optional[date] = None,
+    include_drafts: bool = False,
 ) -> Dict[str, Any]:
     org_id = roadmap.org_id
     today = today or org_today(db, org_id)
@@ -230,7 +232,12 @@ def build_view(
             func.count(ClientRoadmapTask.id),
             func.count(ClientRoadmapTask.completed_at),
         )
-        .filter(ClientRoadmapTask.roadmap_id == roadmap.id, ClientRoadmapTask.org_id == org_id)
+        .filter(
+            ClientRoadmapTask.roadmap_id == roadmap.id,
+            ClientRoadmapTask.org_id == org_id,
+            # Drafts aren't tasks yet: they don't count toward progress.
+            ClientRoadmapTask.pending_approval.is_(False),
+        )
         .group_by(ClientRoadmapTask.week_start)
         .all()
     }
@@ -326,16 +333,27 @@ def build_view(
     sel = next(w for w in weeks if w["week_start"] == selected_start)
     sel_row = week_rows.get(selected_start)
 
-    tasks = (
-        db.query(ClientRoadmapTask)
-        .filter(
-            ClientRoadmapTask.roadmap_id == roadmap.id,
-            ClientRoadmapTask.org_id == org_id,
-            ClientRoadmapTask.week_start == selected_start,
-        )
-        .order_by(ClientRoadmapTask.sort_order, ClientRoadmapTask.created_at)
-        .all()
+    task_q = db.query(ClientRoadmapTask).filter(
+        ClientRoadmapTask.roadmap_id == roadmap.id,
+        ClientRoadmapTask.org_id == org_id,
+        ClientRoadmapTask.week_start == selected_start,
     )
+    if not include_drafts:
+        task_q = task_q.filter(ClientRoadmapTask.pending_approval.is_(False))
+    tasks = task_q.order_by(ClientRoadmapTask.sort_order, ClientRoadmapTask.created_at).all()
+    # Coach view: how many drafts each week holds (call takeaways waiting for approval).
+    drafts_by_week: Dict[date, int] = {}
+    if include_drafts:
+        drafts_by_week = {
+            ws: int(n)
+            for ws, n in db.query(ClientRoadmapTask.week_start, func.count(ClientRoadmapTask.id))
+            .filter(
+                ClientRoadmapTask.roadmap_id == roadmap.id,
+                ClientRoadmapTask.org_id == org_id,
+                ClientRoadmapTask.pending_approval.is_(True),
+            )
+            .group_by(ClientRoadmapTask.week_start)
+        }
     # The doc catalog reads every doc's body; skip it when no task links one.
     docs = _docs_by_id(db, org_id) if any(t.resource_doc_id for t in tasks) else {}
     sel_kpi = weekly_kpi.get(selected_start, {})
@@ -406,6 +424,7 @@ def build_view(
                 "week_in_month": w["week_in_month"],
                 "tasks_total": total,
                 "tasks_done": done,
+                "drafts": drafts_by_week.get(w["week_start"], 0),
                 "completed": bool(row and row.completed_at),
             }
         )
