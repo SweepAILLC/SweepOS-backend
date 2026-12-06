@@ -275,3 +275,88 @@ def test_no_drafts_outside_the_program_low_signal_or_unlinked(db, world):
     world["client"].email = "someone-else@example.test"
     db.flush()
     assert draft_tasks_from_call_insight(db, _insight(db, world, when=inside)) == 0
+
+
+# ----- edge cases ---------------------------------------------------------------------------
+
+
+def test_drafts_respect_the_weekly_task_cap(db, world):
+    from app.models.client_roadmap import MAX_TASKS_PER_WEEK, ClientRoadmapTask
+    from app.services.client_roadmap_view import get_roadmap
+    from app.services.roadmap_call_tasks import draft_tasks_from_call_insight
+
+    _roadmap(db, world)
+    call_day = START + timedelta(days=9)
+    week = call_day - timedelta(days=call_day.weekday())
+    r = get_roadmap(db, world["org"].id, published_only=False)
+    have = db.query(ClientRoadmapTask).filter(ClientRoadmapTask.roadmap_id == r.id, ClientRoadmapTask.week_start == week).count()
+    for i in range(MAX_TASKS_PER_WEEK - 1 - have):
+        db.add(ClientRoadmapTask(id=uuid.uuid4(), roadmap_id=r.id, org_id=r.org_id, week_start=week, title=f"t{i}", sort_order=i))
+    db.flush()
+    when = datetime.combine(call_day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=15)
+    assert draft_tasks_from_call_insight(db, _insight(db, world, when=when)) == 1  # only one slot left
+    db.flush()
+    total = db.query(ClientRoadmapTask).filter(ClientRoadmapTask.roadmap_id == r.id, ClientRoadmapTask.week_start == week).count()
+    assert total == MAX_TASKS_PER_WEEK
+
+
+def test_client_cannot_delete_a_draft_and_coach_can(db, world):
+    from app.api import portal
+    from app.services.roadmap_call_tasks import draft_tasks_from_call_insight
+
+    coach, base = _roadmap(db, world)
+    call_day = START + timedelta(days=9)
+    when = datetime.combine(call_day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=15)
+    draft_tasks_from_call_insight(db, _insight(db, world, when=when))
+    db.flush()
+    week = (call_day - timedelta(days=call_day.weekday())).isoformat()
+    draft = next(t for t in coach.get(f"{base}?week={week}").json()["week"]["tasks"] if t["pending_approval"])
+
+    client = _app(db, world["owner"])
+    client.app.dependency_overrides[portal.require_consulting_org_id] = lambda: world["org"].id
+    assert client.delete(f"/portal/roadmap/tasks/{draft['id']}").status_code == 404
+    assert coach.delete(f"{base}/tasks/{draft['id']}").status_code == 204
+    left = [t for t in coach.get(f"{base}?week={week}").json()["week"]["tasks"] if t["id"] == draft["id"]]
+    assert left == []
+
+
+def test_approve_drafts_only_touches_that_week(db, world):
+    from app.services.roadmap_call_tasks import draft_tasks_from_call_insight
+
+    coach, base = _roadmap(db, world)
+    days = (START + timedelta(days=9), START + timedelta(days=16))
+    for d in days:
+        when = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=15)
+        draft_tasks_from_call_insight(db, _insight(db, world, when=when))
+    db.flush()
+    w1, w2 = ((d - timedelta(days=d.weekday())).isoformat() for d in days)
+    assert coach.post(f"{base}/weeks/{w1}/approve-drafts").json() == {"approved": 3}
+    assert coach.post(f"{base}/weeks/{w1}/approve-drafts").json() == {"approved": 0}
+    still = [t for t in coach.get(f"{base}?week={w2}").json()["week"]["tasks"] if t["pending_approval"]]
+    assert len(still) == 3
+
+
+def test_dates_never_cross_into_a_pipeline_outside_sweep(db, world):
+    from app.models.client import Client
+    from app.services.client_org_link import push_client_program_to_org, push_org_program_to_client
+
+    _roadmap(db, world)
+    org = world["org"]
+    before = (org.program_start_date, org.program_end_date)
+    stranger = Client(id=uuid.uuid4(), org_id=org.id, email=world["owner"].email,
+                      program_start_date=datetime(2020, 1, 1), program_end_date=datetime(2020, 6, 1))
+    db.add(stranger)
+    db.flush()
+    assert push_client_program_to_org(db, stranger) is None
+    db.refresh(org)
+    assert (org.program_start_date, org.program_end_date) == before
+
+    # An end before the start is ignored rather than written.
+    c = world["client"]
+    c.program_start_date = datetime.combine(START, datetime.min.time())
+    c.program_end_date = datetime.combine(START - timedelta(days=1), datetime.min.time())
+    assert push_client_program_to_org(db, c) is None
+
+    # An org without dates leaves the drawer alone.
+    org.program_start_date = None
+    assert push_org_program_to_client(db, org) is None
