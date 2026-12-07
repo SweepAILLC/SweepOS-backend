@@ -289,13 +289,16 @@ def _resolve_client_board_tags(
     pipe: Optional[Dict[str, Any]] = None,
     recent_insights: Optional[List[ClientCallInsight]] = None,
     offer_terms: Optional[set] = None,
+    core_offer: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """
     Kanban/drawer tag chips: merge persisted summary, latest insight tags, and win-based testimonial.
 
     The testimonial chip is decided last by the testimonial bar (repeated sizeable wins, at least
     half tied to the core offer's promise; see roi_signal_validation.evaluate_testimonial_bar).
-    offer_terms: the org's offer outcome words, when the caller already resolved them.
+    With JEV_TESTIMONIAL_MODE=on, a confident cached Jev read decides instead (testimonial_jev.py).
+    offer_terms / core_offer: the org's offer outcome words and core offer, when the caller
+    already resolved them.
     """
     stored = [str(t).lower().strip() for t in (stored_tags or []) if str(t).strip()]
     fb = [str(t).lower().strip() for t in (fallback_tags or []) if str(t).strip()]
@@ -315,11 +318,18 @@ def _resolve_client_board_tags(
     )
     if _lifecycle_str(client).lower().strip() in TESTIMONIAL_ELIGIBLE_LIFECYCLES:
         if offer_terms is None:
-            offer_terms = offer_outcome_terms(resolve_org_offer_ladder(db, org_id))
+            ladder = resolve_org_offer_ladder(db, org_id)
+            offer_terms = offer_outcome_terms(ladder)
+            core_offer = ladder.get("core_offer") if isinstance(ladder, dict) else None
         rows = recent_insights if recent_insights is not None else _recent_complete_insights(db, org_id, client.id)
-        evidence = evaluate_testimonial_bar(_client_win_texts(client, rows), offer_terms)
+        wins = _client_win_texts(client, rows)
+        from app.services import testimonial_jev
+
+        worthy = testimonial_jev.cached_decision(client, core_offer, wins)
+        if worthy is None:
+            worthy = bool(evaluate_testimonial_bar(wins, offer_terms)["worthy"])
         tags = [t for t in tags if t != "testimonial"]
-        if evidence["worthy"]:
+        if worthy:
             tags.insert(0, "testimonial")
     return tags
 
@@ -1140,7 +1150,9 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
     client_by_id = {c.id: c for c in clients}
     fallback_map = _batch_fallback_opportunity_tags(db, org_id, client_ids)
     pipes = _batch_lead_pipeline_snapshots(db, org_id, client_ids)
-    offer_terms = offer_outcome_terms(resolve_org_offer_ladder(db, org_id))
+    ladder = resolve_org_offer_ladder(db, org_id)
+    offer_terms = offer_outcome_terms(ladder)
+    core_offer = ladder.get("core_offer") if isinstance(ladder, dict) else None
     # 6 latest complete insights per client, one query (testimonial chip check).
     ranked = (
         db.query(
@@ -1183,6 +1195,7 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
             pipe=pipes.get(cid),
             recent_insights=recent_by_cid.get(cid, []),
             offer_terms=offer_terms,
+            core_offer=core_offer,
         )
         headline = (summ.headline or "")[:120] if summ else ""
         out[str(cid)] = {"tags": tags, "headline": headline}

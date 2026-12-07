@@ -266,6 +266,18 @@ def _dispatcher_loop() -> None:
                         except Exception:
                             pass
                     try:
+                        from app.services.testimonial_jev import refresh_testimonial_reads_all_orgs
+
+                        n = refresh_testimonial_reads_all_orgs(db)
+                        if n:
+                            LOG.info("jev testimonial pass read %d client(s)", n)
+                    except Exception:
+                        LOG.exception("jev testimonial pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
                         from app.services.client_automation import sweep_expired_follow_ups_all_orgs
 
                         n = sweep_expired_follow_ups_all_orgs(db)

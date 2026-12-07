@@ -295,6 +295,7 @@ class Settings(BaseSettings):
     JEV_CALL_LIBRARY_MODE: str = "off"
     JEV_PICKER_MODE: str = "off"
     JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score
+    JEV_TESTIMONIAL_MODE: str = "off"  # Jev decides the testimonial chip (testimonial_jev.py)
     JEV_SHADOW_SAMPLE_RATE: float = 1.0
 
     # Fathom sentiment: skip LLM when combined input is too small (saves calls; default neutral locally)
