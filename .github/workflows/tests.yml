@@ -36,7 +36,7 @@ jobs:
         with:
           python-version-file: .python-version
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt pytest==7.4.3 pytest-asyncio==0.21.1
       - name: Build schema (models + helper tables; alembic from empty fails at 046)
         run: python scripts/ci_create_schema.py
       - run: python -m pytest -q -p no:warnings
