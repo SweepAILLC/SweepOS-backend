@@ -615,3 +615,120 @@ def merge_client_roi_meta(client: Any, roi_delta: Dict[str, Any]) -> None:
             pass
     meta["roi_state"] = roi
     client.meta = meta
+
+
+# ----- testimonial bar ---------------------------------------------------------------
+#
+# The board's testimonial chip (and, on the frontend, account priority) needs more than one
+# loosely worded win. A client earns it with repeated *sizeable* wins, at least half of them
+# tied to the outcome the core offer promises (Intelligence -> Offers & Ladder). Without a
+# promise on file the offer check can't run, so sizeable wins alone decide.
+
+MIN_SIZEABLE_WINS_FOR_TESTIMONIAL = 2
+
+_NUM = r"(?:\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|dozen)"
+_SIZEABLE_PATTERNS = re.compile(
+    r"\$\s*\d|"
+    r"\b\d[\d,]*(?:\.\d+)?\s*(?:%|percent\b|k\b|m\b|x\b|lbs?\b|kgs?\b|pounds?\b|dollars?\b|figures?\b)|"
+    rf"\b{_NUM}\s+(?:\w+\s+){{0,2}}(?:clients?|customers?|members?|students?|sales?|deals?|signups?|sign-ups?|"
+    r"leads?|appointments?|calls? booked|bookings?|followers?|subscribers?|inches|reps?|sizes?)\b|"
+    r"\b(?:doubled|tripled|quadrupled|10x(?:ed)?)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_OUTCOMES = (
+    "goal weight",
+    "goal body",
+    "marathon",
+    "promotion",
+    "paid off",
+    "debt free",
+    "quit my job",
+    "quit his job",
+    "quit her job",
+    "full-time",
+    "personal record",
+)
+
+
+# Not results: targets and plans ("a target of $10k months", "$500 expected in September"),
+# and the client paying the coach (down payments, deposits, enrolling).
+_NOT_A_RESULT = re.compile(
+    r"\b(?:expect(?:s|ed|ing)?|will (?:be|have|hit|reach|get|make|close)|plans?|planning|aims?|aiming|targets?|goal of|hopes?|hoping|wants?|"
+    r"wanting|would like|projected|on track to)\b|"
+    r"\b(?:down ?payment|deposit|installments?|payment plan|paid in full|enroll(?:ed|s)?|"
+    r"committed to the program|signed up for the program|project slot)\b",
+    re.IGNORECASE,
+)
+
+
+def is_sizeable_win(text: str) -> bool:
+    """A quantified result (money, %, weight, clients, sales…) or a named life-size outcome.
+
+    Stricter than is_substantial_outcome, which also accepts bare verbs like "hit" or "up".
+    Targets, plans and the client's own payments to the coach don't count."""
+    t = (text or "").strip()
+    if len(t) < 12:
+        return False
+    if _NOT_A_RESULT.search(t):
+        return False
+    if _SIZEABLE_PATTERNS.search(t):
+        return True
+    low = t.lower()
+    return any(c in low for c in _CONCRETE_OUTCOMES)
+
+
+def offer_outcome_terms(ladder: Optional[Dict[str, Any]]) -> Set[str]:
+    """Meaningful words of the core offer's promise (what the client is paying to achieve)."""
+    from app.services.offer_ladder import _meaningful_tokens
+
+    core = (ladder or {}).get("core_offer") if isinstance(ladder, dict) else None
+    if not isinstance(core, dict):
+        return set()
+    return _meaningful_tokens(core.get("promise"))
+
+
+def _stem(token: str) -> str:
+    return token[:5]
+
+
+def win_ties_to_offer(text: str, offer_terms: Set[str]) -> bool:
+    if not offer_terms:
+        return False
+    from app.services.offer_ladder import _meaningful_tokens
+
+    stems = {_stem(t) for t in offer_terms}
+    return any(_stem(t) in stems for t in _meaningful_tokens(text))
+
+
+def insight_win_texts(insight_json: Any) -> List[str]:
+    """Win statements of one call insight: wins[], testimonial stories and transcript moments."""
+    ij = insight_json if isinstance(insight_json, dict) else {}
+    out: List[str] = []
+    for key in ("wins", "testimonial_stories"):
+        for w in ij.get(key) or []:
+            if isinstance(w, str) and w.strip():
+                out.append(w.strip())
+    for m in ij.get("testimonial_moments") or []:
+        if isinstance(m, dict) and str(m.get("quote") or "").strip():
+            out.append(str(m["quote"]).strip())
+    return out
+
+
+def evaluate_testimonial_bar(win_texts: List[str], offer_terms: Set[str]) -> Dict[str, Any]:
+    """Count distinct sizeable wins and how many tie to the offer's promised outcome."""
+    seen: Set[str] = set()
+    sizeable: List[str] = []
+    for w in win_texts:
+        key = " ".join(w.lower().split())
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_sizeable_win(w):
+            sizeable.append(w)
+    aligned = [w for w in sizeable if win_ties_to_offer(w, offer_terms)]
+    n, a = len(sizeable), len(aligned)
+    if offer_terms:
+        worthy = n >= MIN_SIZEABLE_WINS_FOR_TESTIMONIAL and a >= 1 and 2 * a >= n
+    else:
+        worthy = n >= MIN_SIZEABLE_WINS_FOR_TESTIMONIAL
+    return {"sizeable_wins": n, "offer_aligned_wins": a, "offer_check": bool(offer_terms), "worthy": worthy}
