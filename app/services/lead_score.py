@@ -230,7 +230,8 @@ def apply_scores(
         score, band, factors = score_lead(signals[c.id], now=now)
         if use_jev:
             extra = lead_score_jev.jev_factors_for(
-                db, c, insights.get(c.id), deterministic_score=score, allow_call=allow_jev_call
+                db, c, insights.get(c.id), deterministic_score=score, allow_call=allow_jev_call,
+                signals=signals[c.id],
             )
             if extra:
                 factors = factors + extra
