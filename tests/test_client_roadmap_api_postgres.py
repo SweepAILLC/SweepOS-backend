@@ -202,8 +202,11 @@ def test_coach_task_doc_validation_and_overrides(db, world):
     assert bad.status_code == 422
     ok = coach.post(f"{base}/tasks", json={"week_start": wk, "title": "ICP", "resource_doc_id": "defining-your-icp"})
     assert ok.status_code == 201
+    before = coach.get(base).json()["week"]["targets"]["calls_booked"]
+    # Weekly targets always follow the month goal: old clients may still send overrides, they're ignored.
     assert coach.put(f"{base}/weeks/{wk}", json={"target_overrides": {"calls_booked": 12}}).status_code == 200
-    assert coach.get(base).json()["week"]["targets"]["calls_booked"] == 12
+    w = coach.get(base).json()["week"]
+    assert w["targets"]["calls_booked"] == before and w["target_overrides"] == {}
     assert coach.put(f"{base}/weeks/{wk}", json={"target_overrides": {"bogus": 1}}).status_code == 422
     assert coach.put(f"{base}/months/2", json={"revenue_goal_cents": 1, "rate_overrides": {"closePct": 30}}).status_code == 200
     m2 = coach.get(base).json()["months"][1]
@@ -214,13 +217,14 @@ def test_pacing_reads_kpi_cash(db, world):
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 
     org, user, coach, base = _build(db, world)
-    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=START + timedelta(days=3), cash_collected=50_000, calls_booked=6))
+    # Goal is $100k every month; ~$70k is planned 21 days in, so $90k is ahead.
+    db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=START + timedelta(days=3), cash_collected=90_000, calls_booked=6))
     db.flush()
     v = coach.get(base).json()
-    assert v["pacing"]["actual_to_date_cents"] == 5_000_000
+    assert v["pacing"]["actual_to_date_cents"] == 9_000_000
     assert v["pacing"]["basis"] == "cash_collected"
     assert v["pacing"]["status"] == "ahead"
-    assert v["header"]["current_monthly_revenue_cents"] == 5_000_000
+    assert v["header"]["current_monthly_revenue_cents"] == 9_000_000
 
 
 def test_actuals_do_not_double_count_per_host_rows(db, world):
@@ -314,8 +318,6 @@ def test_client_card_dates_drive_the_roadmap(db, world):
 
 
 def test_changing_goal_rescales_only_current_and_future_months(db, world):
-    from app.services import client_roadmap as rm
-
     org, user = world["a"]
     coach = _app(db, user)
     base = f"/admin/organizations/{org.id}/roadmap"
@@ -323,16 +325,52 @@ def test_changing_goal_rescales_only_current_and_future_months(db, world):
     v = coach.put(base, json={"start_date": start.isoformat(), "baseline_monthly_revenue_cents": 1_000_000, "target_monthly_revenue_cents": 3_000_000}).json()
     # Created with starting content, no template step needed.
     assert v["months"][0]["phase_name"] and v["months"][0]["phase_name"] != "Month 1"
+    # One goal, every month.
+    assert [m["revenue_goal_cents"] for m in v["months"]] == [3_000_000] * len(v["months"])
     past = [m["revenue_goal_cents"] for m in v["months"][:2]]
+    wk_before = v["week"]["targets"]["revenue_cents"]
     v = coach.put(base, json={"target_monthly_revenue_cents": 5_000_000}).json()
     goals = [m["revenue_goal_cents"] for m in v["months"]]
     assert goals[:2] == past
-    assert goals[-1] == 5_000_000
-    # Current revenue changed mid-program: the rest of the plan scales from it.
+    assert goals[2:] == [5_000_000] * (len(goals) - 2)
+    # The current week's targets follow the new goal.
+    assert v["week"]["targets"]["revenue_cents"] > wk_before
+    # The baseline is just the starting point; it doesn't move the goals.
     v = coach.put(base, json={"baseline_monthly_revenue_cents": 2_500_000}).json()
-    goals2 = [m["revenue_goal_cents"] for m in v["months"]]
-    assert goals2[:2] == past
-    assert goals2[2:] == rm.ramp_month_goals(2_500_000, 5_000_000, len(goals2) - 2)
+    assert [m["revenue_goal_cents"] for m in v["months"]] == goals
+
+
+def test_months_report_cash_collected(db, world):
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    start = date.today() - timedelta(days=45)  # month 1 is over, month 2 in progress
+    coach.put(base, json={"start_date": start.isoformat(), "target_monthly_revenue_cents": 3_000_000})
+    for d, cash in ((start, 1000), (start + timedelta(days=10), 500), (date.today(), 250)):
+        db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=d, cash_collected=cash))
+    db.flush()
+    months = coach.get(base).json()["months"]
+    assert months[0]["state"] == "completed" and months[0]["cash_collected_cents"] == 150_000
+    assert months[1]["cash_collected_cents"] == 25_000
+    assert all(m["cash_collected_cents"] is None for m in months[2:])
+
+
+def test_month_without_a_row_runs_at_the_goal(db, world):
+    from app.models.client_roadmap import ClientRoadmapMonth
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    coach.put(base, json={"start_date": START.isoformat(), "target_monthly_revenue_cents": 2_000_000})
+    # The program end moved out a month on the client card without a re-sync.
+    org.program_end_date = org.program_end_date + timedelta(days=31)
+    db.flush()
+    n_rows = db.query(ClientRoadmapMonth).filter(ClientRoadmapMonth.org_id == org.id).count()
+    months = coach.get(base).json()["months"]
+    assert len(months) == n_rows + 1
+    assert months[-1]["revenue_goal_cents"] == 2_000_000
 
 
 def test_paid_leads_by_day_matches_full_funnel_scan(db, world):

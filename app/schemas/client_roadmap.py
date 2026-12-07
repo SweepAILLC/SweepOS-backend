@@ -79,6 +79,7 @@ class CoachWeekUpdateIn(_Strict):
     focus: Optional[str] = Field(None, max_length=4000)
     pro_tip: Optional[str] = Field(None, max_length=1000)
     coach_note: Optional[str] = Field(None, max_length=4000)
+    # Deprecated: weekly targets always follow the month goal. Accepted for old clients, ignored.
     target_overrides: Optional[Dict[str, Optional[float]]] = None
     completed: Optional[bool] = None
 

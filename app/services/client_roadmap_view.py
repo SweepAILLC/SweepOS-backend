@@ -66,14 +66,14 @@ def roadmap_span(db: Session, roadmap: ClientRoadmap) -> Tuple[date, date, int]:
 
 
 def sync_months(db: Session, r: ClientRoadmap) -> None:
-    """Make month rows match the program span: add missing (ramped goal), drop extras."""
+    """Make month rows match the program span: add missing (at the monthly goal), drop extras."""
     existing = {
         m.month_index: m
         for m in db.query(ClientRoadmapMonth)
         .filter(ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == r.org_id)
         .all()
     }
-    goals = rm.ramp_month_goals(r.baseline_monthly_revenue_cents, r.target_monthly_revenue_cents, r.duration_months)
+    goals = rm.flat_month_goals(r.target_monthly_revenue_cents or 0, r.duration_months)
     for i in range(1, r.duration_months + 1):
         if i not in existing:
             db.add(
@@ -104,7 +104,7 @@ def measured_monthly_revenue_cents(db: Session, org_id, today: date) -> int:
 
 
 def replan(db: Session, r: ClientRoadmap) -> None:
-    """Re-scale monthly revenue goals from current revenue to the goal by the end date."""
+    """Set this month and every later one to the roadmap's monthly goal."""
     start, end, n = roadmap_span(db, r)
     rows = {
         m.month_index: m
@@ -118,7 +118,6 @@ def replan(db: Session, r: ClientRoadmap) -> None:
         months=n,
         today=org_today(db, r.org_id),
         current_goals=[int(rows[i].revenue_goal_cents) if i in rows else 0 for i in range(1, n + 1)],
-        current_cents=r.baseline_monthly_revenue_cents or 0,
         target_cents=r.target_monthly_revenue_cents or 0,
     )
     for i, m in rows.items():
@@ -216,7 +215,9 @@ def build_view(
         .all()
     )
     by_index = {m.month_index: m for m in months}
-    month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else 0 for i in range(1, n + 1)]
+    # A month without a row yet (program extended, not re-synced) runs at the monthly goal.
+    goal = int(roadmap.target_monthly_revenue_cents or 0)
+    month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else goal for i in range(1, n + 1)]
 
     weeks = rm.build_weeks(start, n, end)
     week_rows = {
@@ -242,16 +243,15 @@ def build_view(
         .all()
     }
 
-    # Targets for every week (pure maths, cheap).
+    # Targets for every week (pure maths, cheap). Always derived from the month goal,
+    # so they follow it when the goal changes; old per-week overrides are ignored.
     for w in weeks:
         m = by_index.get(w["month_index"])
-        row = week_rows.get(w["week_start"])
         w["targets"] = rm.weekly_targets(
             month_goal_cents=month_goals[w["month_index"] - 1],
             weeks_in_month=w["weeks_in_month"],
             aov_cents=roadmap.aov_cents or 0,
             rates=rm.effective_rates(roadmap.rates, m.rate_overrides if m else None),
-            overrides=row.target_overrides if row else None,
         )
 
     # Content model: posts and views each week needs, from its new-client target.
@@ -398,6 +398,10 @@ def build_view(
     for i in range(1, n + 1):
         first, last = rm.month_bounds(start, i, end)
         m = by_index.get(i)
+        # Cash collected in the month so far (None before it starts).
+        collected = (
+            sum(v for d, v in cash_by_day.items() if first <= d <= last) if first <= actual_end else None
+        )
         month_payload.append(
             {
                 "month_index": i,
@@ -407,6 +411,7 @@ def build_view(
                 "phase_name": m.phase_name if m else "",
                 "focus": m.focus if m else "",
                 "revenue_goal_cents": month_goals[i - 1],
+                "cash_collected_cents": collected,
                 "rate_overrides": (m.rate_overrides if m else {}) or {},
                 "intangible_goals": (m.intangible_goals if m else []) or [],
             }
@@ -494,7 +499,7 @@ def build_view(
             "pro_tip": sel_row.pro_tip if sel_row else "",
             "coach_note": sel_row.coach_note if sel_row else "",
             "client_note": sel_row.client_note if sel_row else "",
-            "target_overrides": (sel_row.target_overrides if sel_row else {}) or {},
+            "target_overrides": {},
             "completed": bool(sel_row and sel_row.completed_at),
             "completed_at": sel_row.completed_at if sel_row else None,
             "targets": sel["targets"],
