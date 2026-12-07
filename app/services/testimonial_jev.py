@@ -27,17 +27,12 @@ goes through typesafe_client.ask, which strips the client's name and handle.
 """
 from __future__ import annotations
 
-import hashlib
 import logging
-import random
-import uuid
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
-from sqlalchemy.orm.attributes import flag_modified
 
-from app.core.config import settings
+from app.services.jev_feature import JevFeature, client_identity
 
 LOG = logging.getLogger(__name__)
 
@@ -45,6 +40,7 @@ FEATURE = "testimonial"
 QUESTION_SET_VERSION = "testimonial-v1"
 MODE_SETTING = "JEV_TESTIMONIAL_MODE"
 META_CACHE_KEY = "testimonial_jev"
+KIT = JevFeature(FEATURE, QUESTION_SET_VERSION, MODE_SETTING, META_CACHE_KEY)
 MIN_CONFIDENCE = 0.6
 RESULTS_BAR = 2.5  # between "one concrete result" (2) and "several" (3)
 MAX_WINS = 25
@@ -80,11 +76,7 @@ def questions(has_promise: bool) -> Dict[str, Dict[str, Any]]:
 
 
 def mode() -> str:
-    from app.services.typesafe_client import feature_mode, jev_available
-
-    if not jev_available():
-        return "off"
-    return feature_mode(MODE_SETTING)
+    return KIT.mode()
 
 
 def build_state(core_offer: Optional[Dict[str, Any]], win_texts: List[str]) -> str:
@@ -107,28 +99,6 @@ def build_state(core_offer: Optional[Dict[str, Any]], win_texts: List[str]) -> s
     lines.append("Results reported on this client's coaching calls:")
     lines.extend(f"- {w}" for w in wins[:MAX_WINS])
     return "\n".join(lines)[:MAX_STATE_CHARS]
-
-
-def _hash(state: str) -> str:
-    return hashlib.sha256(f"{QUESTION_SET_VERSION}\n{state}".encode("utf-8")).hexdigest()[:32]
-
-
-def _cached(client: Any, state_hash: str) -> Optional[Dict[str, Any]]:
-    meta = client.meta if isinstance(getattr(client, "meta", None), dict) else {}
-    cached = meta.get(META_CACHE_KEY)
-    if isinstance(cached, dict) and cached.get("hash") == state_hash and isinstance(cached.get("answers"), dict):
-        return cached["answers"]
-    return None
-
-
-def _store_cache(client: Any, state_hash: str, answers: Dict[str, Any]) -> None:
-    meta = dict(client.meta) if isinstance(getattr(client, "meta", None), dict) else {}
-    meta[META_CACHE_KEY] = {"hash": state_hash, "answers": answers, "at": datetime.utcnow().isoformat() + "Z"}
-    client.meta = meta
-    try:
-        flag_modified(client, "meta")
-    except Exception:
-        pass  # plain objects in unit tests
 
 
 def decision_from_answers(answers: Dict[str, Any], *, has_promise: bool) -> Optional[bool]:
@@ -155,19 +125,10 @@ def cached_decision(client: Any, core_offer: Optional[Dict[str, Any]], win_texts
     state = build_state(core_offer, win_texts)
     if not state:
         return None
-    answers = _cached(client, _hash(state))
+    answers = KIT.cached(client, KIT.state_hash(state))
     if answers is None:
         return None
     return decision_from_answers(answers, has_promise=bool((core_offer or {}).get("promise")))
-
-
-def _identity(client: Any):
-    from app.services.typesafe_client import Identity
-
-    names = [n for n in (getattr(client, "first_name", None), getattr(client, "last_name", None)) if n]
-    full = " ".join(names)
-    handles = [h for h in (getattr(client, "instagram", None),) if h]
-    return Identity(client_names=[full, *names] if full else names, other_terms=handles)
 
 
 def refresh_client(
@@ -186,55 +147,26 @@ def refresh_client(
     state = build_state(core_offer, win_texts)
     if not state:
         return False
-    state_hash = _hash(state)
-    if _cached(client, state_hash) is not None:
+    state_hash = KIT.state_hash(state)
+    if KIT.cached(client, state_hash) is not None:
         return False
-    if current == "shadow" and random.random() > float(settings.JEV_SHADOW_SAMPLE_RATE or 0):
+    if current == "shadow" and not KIT.shadow_sampled():
         return False
     has_promise = bool((core_offer or {}).get("promise"))
-    try:
-        from app.services.typesafe_client import JevUnavailableError, ask
-
-        result = ask(
-            state,
-            questions(has_promise),
-            org_id=getattr(client, "org_id", None),
-            feature=FEATURE,
-            question_set_version=QUESTION_SET_VERSION,
-            identity=_identity(client),
-        )
-        answers = result.to_json()["answers"]
-    except JevUnavailableError as e:
-        LOG.info("jev testimonial unavailable for %s: %s", getattr(client, "id", "?"), e)
+    answers = KIT.ask(
+        state, questions(has_promise), org_id=getattr(client, "org_id", None),
+        identity=client_identity(client), subject_id=getattr(client, "id", "?"),
+    )
+    if answers is None:
         return False
-    except Exception:
-        LOG.exception("jev testimonial failed for %s", getattr(client, "id", "?"))
-        return False
-    _store_cache(client, state_hash, answers)
+    KIT.store(client, state_hash, answers)
     if current == "shadow":
-        _record_shadow(db, client, answers, has_promise=has_promise, rule_decision=rule_decision)
+        KIT.record_shadow(
+            db, org_id=client.org_id, subject_type="client", subject_id=client.id,
+            jev_json={"answers": answers, "decision": decision_from_answers(answers, has_promise=has_promise)},
+            baseline_json={"rule_decision": rule_decision},
+        )
     return True
-
-
-def _record_shadow(db: Optional[Session], client: Any, answers: Dict[str, Any], *, has_promise: bool, rule_decision: bool) -> None:
-    if db is None:
-        return
-    try:
-        from app.models.jev_shadow_result import JevShadowResult
-
-        with db.begin_nested():
-            db.add(JevShadowResult(
-                id=uuid.uuid4(),
-                org_id=client.org_id,
-                feature=FEATURE,
-                subject_type="client",
-                subject_id=str(client.id),
-                question_set_version=QUESTION_SET_VERSION,
-                jev_json={"answers": answers, "decision": decision_from_answers(answers, has_promise=has_promise)},
-                llm_json={"rule_decision": rule_decision},
-            ))
-    except Exception:
-        LOG.exception("jev testimonial shadow write failed")
 
 
 def refresh_testimonial_reads_all_orgs(db: Session, *, batch: int = WORKER_BATCH) -> int:

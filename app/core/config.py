@@ -297,6 +297,11 @@ class Settings(BaseSettings):
     JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score
     JEV_TESTIMONIAL_MODE: str = "off"  # Jev decides the testimonial chip (testimonial_jev.py)
     JEV_SHADOW_SAMPLE_RATE: float = 1.0
+    # Compliance gate (Jev PRD issue 1): no data goes to TypeSafe until the vendor and legal
+    # checklist is signed off and this is set true. Applies to every JEV_*_MODE, shadow included.
+    JEV_PROCESSING_APPROVED: bool = False
+    JEV_ORG_OPT_OUT: str = ""  # comma-separated org ids that never send data to Jev
+    JEV_SHADOW_RETENTION_DAYS: int = 90  # jev_shadow_results rows older than this are purged; 0 keeps
 
     # Fathom sentiment: skip LLM when combined input is too small (saves calls; default neutral locally)
     FATHOM_SENTIMENT_MIN_INPUT_CHARS: int = 80

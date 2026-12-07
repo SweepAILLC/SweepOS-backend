@@ -31,6 +31,8 @@ QUESTIONS = {
 @pytest.fixture(autouse=True)
 def jev_settings(monkeypatch):
     monkeypatch.setattr(settings, "JEV_API_KEY", "test-key", raising=False)
+    monkeypatch.setattr(settings, "JEV_PROCESSING_APPROVED", True, raising=False)
+    monkeypatch.setattr(settings, "JEV_ORG_OPT_OUT", "", raising=False)
     monkeypatch.setattr(settings, "JEV_MAX_RETRIES", 2, raising=False)
     monkeypatch.setattr(ts.time, "sleep", lambda s: None)
 
