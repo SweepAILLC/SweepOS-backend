@@ -278,6 +278,18 @@ def _dispatcher_loop() -> None:
                         except Exception:
                             pass
                     try:
+                        from app.services.jev_feature import purge_shadow_rows
+
+                        n = purge_shadow_rows(db)
+                        if n:
+                            LOG.info("jev shadow retention purged %d row(s)", n)
+                    except Exception:
+                        LOG.exception("jev shadow retention purge failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
                         from app.services.client_automation import sweep_expired_follow_ups_all_orgs
 
                         n = sweep_expired_follow_ups_all_orgs(db)
