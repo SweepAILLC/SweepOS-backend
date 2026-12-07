@@ -1,8 +1,10 @@
 """
 Deterministic lead score (0-100) for pre-payment pipeline cards.
 
-No LLM: every point comes from a stored signal, so the score is free to
-compute, the same on every run, and explainable factor by factor. The
+The base score uses no model: every point comes from a stored signal, so it
+is free to compute, the same on every run, and explainable factor by factor.
+With JEV_LEAD_SCORE_MODE=on, a Jev (TypeSafe) read of buying intent and open
+objections is added as extra factors (see lead_score_jev.py). The
 factor list mirrors client_health_score.py so the profile drawer can show
 why a lead scored what it did.
 
@@ -183,15 +185,57 @@ def _is_lead(client: Client) -> bool:
     return value in {s.value for s in PRE_PAYMENT_LIFECYCLE_STATES}
 
 
-def apply_scores(db: Session, org_id: uuid.UUID, clients: Iterable[Client], *, now: Optional[datetime] = None) -> int:
-    """Score the given clients of one org in place. Non-lead stages are skipped. Returns count scored."""
+def _latest_insights(db: Session, org_id: uuid.UUID, ids: List[uuid.UUID]) -> Dict[uuid.UUID, Dict[str, Any]]:
+    """Latest complete call-insight JSON per client, one DISTINCT ON query."""
+    from app.models.client_call_insight import ClientCallInsight
+
+    rows = (
+        db.query(ClientCallInsight.client_id, ClientCallInsight.insight_json)
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.client_id.in_(ids),
+            ClientCallInsight.status == "complete",
+        )
+        .distinct(ClientCallInsight.client_id)
+        .order_by(ClientCallInsight.client_id, ClientCallInsight.computed_at.desc())
+        .all()
+    )
+    return {cid: data for cid, data in rows if isinstance(data, dict)}
+
+
+def apply_scores(
+    db: Session,
+    org_id: uuid.UUID,
+    clients: Iterable[Client],
+    *,
+    now: Optional[datetime] = None,
+    allow_jev_call: bool = False,
+) -> int:
+    """
+    Score the given clients of one org in place. Non-lead stages are skipped.
+    With JEV_LEAD_SCORE_MODE=on, a Jev buying-intent read is added on top of the
+    deterministic factors (lead_score_jev.py). Only the worker pass sets
+    allow_jev_call; request paths reuse the cached Jev answer. Returns count scored.
+    """
+    from app.services import lead_score_jev
+
     leads = [c for c in clients if _is_lead(c)]
     if not leads:
         return 0
     now = _naive(now or datetime.utcnow())
     signals = gather_signals(db, org_id, leads)
+    use_jev = lead_score_jev.mode() != "off"
+    insights = _latest_insights(db, org_id, [c.id for c in leads]) if use_jev else {}
     for c in leads:
         score, band, factors = score_lead(signals[c.id], now=now)
+        if use_jev:
+            extra = lead_score_jev.jev_factors_for(
+                db, c, insights.get(c.id), deterministic_score=score, allow_call=allow_jev_call
+            )
+            if extra:
+                factors = factors + extra
+                score = max(0, min(100, sum(f["points"] for f in factors)))
+                band = band_for(score)
         c.lead_score = score
         c.lead_score_band = band
         c.lead_score_factors = factors
@@ -222,7 +266,7 @@ def rescore_stale_leads_all_orgs(db: Session, *, now: Optional[datetime] = None,
         by_org.setdefault(c.org_id, []).append(c)
     total = 0
     for org_id, rows in by_org.items():
-        total += apply_scores(db, org_id, rows, now=now)
+        total += apply_scores(db, org_id, rows, now=now, allow_jev_call=True)
     if total:
         db.commit()
     return total
