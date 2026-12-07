@@ -125,6 +125,36 @@ def replan(db: Session, r: ClientRoadmap) -> None:
             m.revenue_goal_cents = goals[i - 1]
 
 
+def align_open_months(db: Session, r: ClientRoadmap, today: Optional[date] = None) -> bool:
+    """Make the current and future months carry the roadmap's monthly goal.
+
+    Goal edits already do this, but roadmaps planned under the old ramp (or edited
+    by an older client) can still hold stale future goals. Run on read so every
+    roadmap, published or not, follows the one monthly goal. Finished months keep
+    their goals. Returns True when a row changed (the caller commits).
+    """
+    goal = int(r.target_monthly_revenue_cents or 0)
+    if goal <= 0:
+        return False
+    today = today or org_today(db, r.org_id)
+    start, end, n = roadmap_span(db, r)
+    if today > end:
+        return False
+    changed = False
+    for m in (
+        db.query(ClientRoadmapMonth)
+        .filter(ClientRoadmapMonth.roadmap_id == r.id, ClientRoadmapMonth.org_id == r.org_id)
+        .all()
+    ):
+        if not 1 <= m.month_index <= n:
+            continue
+        _, last = rm.month_bounds(start, m.month_index, end)
+        if last >= today and int(m.revenue_goal_cents or 0) != goal:
+            m.revenue_goal_cents = goal
+            changed = True
+    return changed
+
+
 def sync_roadmap_to_program(db: Session, org: Organization) -> Optional[ClientRoadmap]:
     """Re-fit the org's roadmap to its program dates after they change."""
     r = get_roadmap(db, org.id, published_only=False)

@@ -49,6 +49,7 @@ from app.schemas.client_roadmap import (
 from app.services import client_roadmap as rm
 from app.services import roadmap_templates as tpl
 from app.services.client_roadmap_view import (
+    align_open_months,
     build_view,
     doc_is_visible,
     get_roadmap,
@@ -181,6 +182,12 @@ def _view(db: Session, roadmap: ClientRoadmap, week: Optional[date], *, coach: b
     return build_view(db, roadmap, week=week, include_drafts=coach)
 
 
+def _aligned(db: Session, roadmap: ClientRoadmap) -> None:
+    """Bring stale current/future month goals up to the monthly goal before reading."""
+    if align_open_months(db, roadmap):
+        db.commit()
+
+
 # ---------------------------------------------------------------------------
 # portal (client)
 # ---------------------------------------------------------------------------
@@ -200,6 +207,7 @@ def portal_get_roadmap(
     r = get_roadmap(db, org_id, published_only=True)
     if r is None:
         return {"roadmap": None}
+    _aligned(db, r)
     return _view(db, r, week, coach=False)
 
 
@@ -342,6 +350,7 @@ def admin_get_roadmap(
     r = get_roadmap(db, org_id, published_only=False)
     if r is None:
         return {"roadmap": None}
+    _aligned(db, r)
     return _view(db, r, week, coach=True)
 
 

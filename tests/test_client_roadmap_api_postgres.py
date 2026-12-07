@@ -210,7 +210,8 @@ def test_coach_task_doc_validation_and_overrides(db, world):
     assert coach.put(f"{base}/weeks/{wk}", json={"target_overrides": {"bogus": 1}}).status_code == 422
     assert coach.put(f"{base}/months/2", json={"revenue_goal_cents": 1, "rate_overrides": {"closePct": 30}}).status_code == 200
     m2 = coach.get(base).json()["months"][1]
-    assert m2["revenue_goal_cents"] == 1 and m2["rate_overrides"] == {"closePct": 30.0}
+    # An upcoming month runs at the one monthly goal; a per-month goal doesn't stick.
+    assert m2["revenue_goal_cents"] == 10_000_000 and m2["rate_overrides"] == {"closePct": 30.0}
 
 
 def test_pacing_reads_kpi_cash(db, world):
@@ -494,3 +495,28 @@ def test_content_failure_does_not_undo_a_coach_edit(db, world, monkeypatch):
     monkeypatch.undo()
     ca._rate_cache.clear()
     assert coach.get(base).json()["roadmap"]["title"] == "Edited by coach"
+
+
+def test_stale_future_goals_follow_the_monthly_goal_on_read(db, world):
+    """A published roadmap still holding old ramped goals: opening it (coach or client)
+    brings the current and future months up to the goal; finished months keep theirs."""
+    from app.models.client_roadmap import ClientRoadmapMonth
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    start = date.today() - timedelta(days=45)  # month 1 over, month 2 current
+    coach.put(base, json={"start_date": start.isoformat(), "target_monthly_revenue_cents": 3_000_000})
+    assert coach.post(f"{base}/publish").json()["status"] == "published"
+    rows = db.query(ClientRoadmapMonth).filter(ClientRoadmapMonth.org_id == org.id).order_by(ClientRoadmapMonth.month_index).all()
+    for i, m in enumerate(rows):  # simulate the old ramp
+        m.revenue_goal_cents = 500_000 * (i + 1)
+    db.flush()
+
+    goals = [m["revenue_goal_cents"] for m in _app(db, user).get("/portal/roadmap").json()["months"]]
+    assert goals[0] == 500_000
+    assert goals[1:] == [3_000_000] * (len(goals) - 1)
+    db.expire_all()
+    assert [m.revenue_goal_cents for m in rows][1:] == [3_000_000] * (len(rows) - 1)
+    # Coach view agrees.
+    assert [m["revenue_goal_cents"] for m in coach.get(base).json()["months"]] == goals
