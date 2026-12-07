@@ -122,7 +122,10 @@ def cached_signals(client: Any, lifecycle: str, insights: List[Dict[str, Any]]) 
     if not state:
         return none
     answers = KIT.cached(client, KIT.state_hash(state))
-    return decisions_from_answers(answers) if answers is not None else none
+    try:
+        return decisions_from_answers(answers) if answers is not None else none
+    except (TypeError, ValueError):
+        return none  # malformed cache entry: rules decide
 
 
 def latest_signals(client: Any) -> Dict[str, Optional[bool]]:
@@ -135,7 +138,10 @@ def latest_signals(client: Any) -> Dict[str, Optional[bool]]:
     hit = meta.get(KIT.meta_cache_key)
     if not isinstance(hit, dict) or not isinstance(hit.get("answers"), dict):
         return none
-    return decisions_from_answers(hit["answers"])
+    try:
+        return decisions_from_answers(hit["answers"])
+    except (TypeError, ValueError):
+        return none
 
 
 def apply_to_tags(tags: List[str], decisions: Dict[str, Optional[bool]]) -> List[str]:
@@ -148,6 +154,12 @@ def apply_to_tags(tags: List[str], decisions: Dict[str, Optional[bool]]) -> List
         if d:
             out.append(tag)
     return out
+
+
+def needs_ask(client: Any, lifecycle: str, insights: List[Dict[str, Any]]) -> bool:
+    """True when the client has something to read and no cached answer for it."""
+    state = build_state(lifecycle, insights)
+    return bool(state) and KIT.cached(client, KIT.state_hash(state)) is None
 
 
 def refresh_client(
@@ -190,7 +202,7 @@ def refresh_account_signals_all_orgs(db: Session, *, batch: int = WORKER_BATCH) 
     from app.services.call_insight_service import _opportunity_tags_from_insight_row, _recent_complete_insights
 
     org_ids = [r[0] for r in db.query(ClientCallInsight.org_id).filter(ClientCallInsight.status == "complete").distinct().all()]
-    asked = 0
+    asked = attempts = 0
     for org_id in org_ids:
         clients = (
             db.query(Client)
@@ -198,14 +210,23 @@ def refresh_account_signals_all_orgs(db: Session, *, batch: int = WORKER_BATCH) 
             .all()
         )
         for c in clients:
-            rows = _recent_complete_insights(db, org_id, c.id)
-            if not rows:
-                continue
-            state_val = getattr(c.lifecycle_state, "value", c.lifecycle_state)
-            rule_tags = next((t for t in (_opportunity_tags_from_insight_row(r) for r in rows) if t), [])
-            if refresh_client(db, c, str(state_val).lower(), [r.insight_json for r in rows], rule_tags=rule_tags):
-                asked += 1
+            if attempts >= batch:
+                break
+            try:
+                rows = _recent_complete_insights(db, org_id, c.id)
+                if not rows:
+                    continue
+                state_val = str(getattr(c.lifecycle_state, "value", c.lifecycle_state)).lower()
+                insights = [r.insight_json for r in rows]
+                if not needs_ask(c, state_val, insights):
+                    continue
+                attempts += 1  # failed asks count too, so a Jev outage can't make a pass unbounded
+                rule_tags = next((t for t in (_opportunity_tags_from_insight_row(r) for r in rows) if t), [])
+                if refresh_client(db, c, state_val, insights, rule_tags=rule_tags):
+                    asked += 1
+            except Exception:
+                LOG.exception("account_signal_jev: client %s skipped", getattr(c, "id", "?"))
         db.commit()
-        if asked >= batch:
+        if attempts >= batch:
             break
     return asked

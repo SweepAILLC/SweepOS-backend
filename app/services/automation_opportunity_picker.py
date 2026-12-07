@@ -39,7 +39,9 @@ LOG = logging.getLogger(__name__)
 
 _VALID_NAMES = ("referral", "upsell", "testimonial")
 _MAX_CHOICES = 3
-PROMPT_VERSION = "v1.1"  # v1.1: DATA.signals.jev_account_signals (account_signal_jev.py)
+PROMPT_VERSION = "v1.0"
+# v1.1 = v1.0 plus the jev_account_signals rule; used only when JEV_ACCOUNT_SIGNALS_MODE is not off.
+PROMPT_VERSION_JEV = "v1.1"
 
 
 # Picks WHICH opportunity type to pursue (a constrained JSON decision), not the
@@ -72,8 +74,6 @@ _PICKER_SYSTEM = (
     "  and contraindications (no fit = drop upsell).\n"
     "- DATA.insight.wins / opportunity_tags: a fresh win unlocks all three asks; explicit "
     "  ROI tags (referral/upsell/testimonial) are very strong evidence.\n"
-    "- DATA.signals.jev_account_signals: an independent read across the client's recent calls. "
-    "true = very strong evidence for that ask; false = drop it unless other evidence is strong; null = no read.\n"
     "- DATA.deterministic_scores: a system baseline -- use as a hint, override when the "
     "  contextual story warrants it.\n\n"
     "Calibration:\n"
@@ -291,9 +291,10 @@ def _call_llm_picker(
     )
     user_prompt = "DATA = " + json.dumps(payload, ensure_ascii=False, default=str)
     user_prompt = truncate_for_tokens(user_prompt, 12000)
+    jev_on = "jev_account_signals" in payload.get("signals", {})
     raw = chat_json(
-        _PICKER_SYSTEM, user_prompt, temperature=0.2, org_id=org_id,
-        feature="automation", prompt_version=PROMPT_VERSION,
+        _PICKER_SYSTEM + (_JEV_SIGNALS_RULE if jev_on else ""), user_prompt, temperature=0.2, org_id=org_id,
+        feature="automation", prompt_version=PROMPT_VERSION_JEV if jev_on else PROMPT_VERSION,
     )
     chosen = _validate_names(raw.get("chosen") or [])[:cap]
     if not chosen:
@@ -312,13 +313,22 @@ def _call_llm_picker(
     return {"chosen": chosen, "rationale": rationale, "per_choice": per_choice}
 
 
-def _jev_account_signals(client: Client) -> Dict[str, Any]:
-    try:
-        from app.services.account_signal_jev import latest_signals
+_JEV_SIGNALS_RULE = (
+    "\n- DATA.signals.jev_account_signals: an independent read across the client's recent calls. "
+    "true = very strong evidence for that ask; false = drop it unless other evidence is strong; null = no read.\n"
+)
 
-        return latest_signals(client)
+
+def _jev_account_signals(client: Client) -> Optional[Dict[str, Any]]:
+    """Cached Jev read for the payload, or None (key left out) when the feature is off or fails."""
+    try:
+        from app.services import account_signal_jev
+
+        if account_signal_jev.mode() == "off":
+            return None
+        return account_signal_jev.latest_signals(client)
     except Exception:
-        return {}
+        return None
 
 
 def _build_llm_payload(
@@ -378,7 +388,8 @@ def _build_llm_payload(
         else str(client.lifecycle_state)
     )
 
-    return {
+    jev_signals = _jev_account_signals(client)
+    payload = {
         "playbook": rule.playbook,
         "max_choices": cap,
         "signals": {
@@ -391,8 +402,6 @@ def _build_llm_payload(
             "lifetime_revenue_cents": int(client.lifetime_revenue_cents or 0),
             "lifecycle_state": lifecycle,
             "in_offboarding_window": bool(in_offboarding),
-            # JEV_ACCOUNT_SIGNALS_MODE=on: cached Jev read across recent calls (None = no confident read).
-            "jev_account_signals": _jev_account_signals(client),
         },
         "intelligence": {
             "ai_profile": profile_excerpt,
@@ -404,3 +413,7 @@ def _build_llm_payload(
             for o in ranked
         ],
     }
+    if jev_signals is not None:
+        # JEV_ACCOUNT_SIGNALS_MODE shadow/on: cached Jev read across recent calls (null = no confident read).
+        payload["signals"]["jev_account_signals"] = jev_signals
+    return payload

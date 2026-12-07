@@ -336,10 +336,13 @@ def _resolve_client_board_tags(
         if lifecycle in EXPANSION_ROI_LIFECYCLES:
             # JEV_ACCOUNT_SIGNALS_MODE=on: upsell/referral follow a confident cached Jev read across
             # the client's recent calls; otherwise the rules above stand (account_signal_jev.py).
-            from app.services import account_signal_jev
+            try:
+                from app.services import account_signal_jev
 
-            decisions = account_signal_jev.cached_signals(client, lifecycle, [r.insight_json for r in rows])
-            tags = account_signal_jev.apply_to_tags(tags, decisions)
+                decisions = account_signal_jev.cached_signals(client, lifecycle, [r.insight_json for r in rows])
+                tags = account_signal_jev.apply_to_tags(tags, decisions)
+            except Exception:
+                logger.exception("account_signal_jev board read failed for %s; rule tags kept", client.id)
     return tags
 
 
