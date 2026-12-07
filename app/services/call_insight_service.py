@@ -22,6 +22,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.services.call_insight_ai import compute_call_insight_json, headline_from_insight, validate_and_normalize_insight_json
 from app.services.offer_ladder import resolve_org_offer_ladder
 from app.services.roi_signal_validation import (
+    EXPANSION_ROI_LIFECYCLES,
     TESTIMONIAL_ELIGIBLE_LIFECYCLES,
     apply_roi_validation,
     client_has_expansion_win_basis,
@@ -331,6 +332,14 @@ def _resolve_client_board_tags(
         tags = [t for t in tags if t != "testimonial"]
         if worthy:
             tags.insert(0, "testimonial")
+        lifecycle = _lifecycle_str(client).lower().strip()
+        if lifecycle in EXPANSION_ROI_LIFECYCLES:
+            # JEV_ACCOUNT_SIGNALS_MODE=on: upsell/referral follow a confident cached Jev read across
+            # the client's recent calls; otherwise the rules above stand (account_signal_jev.py).
+            from app.services import account_signal_jev
+
+            decisions = account_signal_jev.cached_signals(client, lifecycle, [r.insight_json for r in rows])
+            tags = account_signal_jev.apply_to_tags(tags, decisions)
     return tags
 
 
