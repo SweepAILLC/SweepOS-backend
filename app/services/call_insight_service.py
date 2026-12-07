@@ -511,12 +511,17 @@ def run_call_insight_for_fathom_record(
 
     org_offer_ladder = resolve_org_offer_ladder(db, org_id)
     org_sales_lens = resolve_org_sales_lens(db, org_id)
-    insight_json = compute_call_insight_json(
+    from app.services.call_insight_jev import run_call_insight
+
+    insight_json = run_call_insight(
         context_pack=pack,
         lifecycle=_lifecycle_str(client),
         org_id=org_id,
         offer_ladder=org_offer_ladder,
         sales_lens=org_sales_lens,
+        attendees=rec.attendees_json if isinstance(rec.attendees_json, list) else None,
+        db=db,
+        subject_id=fathom_call_record_id,
     )
     if not insight_json:
         row = existing or ClientCallInsight(

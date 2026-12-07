@@ -292,6 +292,9 @@ class Settings(BaseSettings):
     JEV_MAX_STATE_CHARS: int = 110000  # ~28k tokens; model limit is 32k state + longest question
     JEV_SENTIMENT_MODE: str = "off"
     JEV_CALL_INSIGHT_MODE: str = "off"
+    JEV_TAG_ON: float = 0.7  # call insight: a Jev tag/signal is set at p >= this
+    JEV_TAG_OFF: float = 0.3  # ... cleared below this; in between cleared and recorded as uncertain
+    JEV_SUBSTANTIVE_MIN: float = 0.2  # below this the call is low-signal and the LLM is skipped
     JEV_CALL_LIBRARY_MODE: str = "off"
     JEV_PICKER_MODE: str = "off"
     JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score

@@ -52,6 +52,8 @@ def main() -> None:
         agree = "n/a" if r["agreement_pct"] is None else f"{r['agreement_pct']}%"
         print(f"\n{feature}: {r['rows']} rows, versions {r['question_set_versions']}")
         print(f"  agreement {agree} over {r['compared']} compared; Jev undecided {r['jev_undecided']}")
+        for key, pct in r.get("field_agreement_pct", {}).items():
+            print(f"  field {key}: {pct}% agree")
         for key, hist in r["confidence_histogram"].items():
             print(f"  confidence {key}: " + " ".join(f"{b}:{n}" for b, n in hist.items()))
         for d in r["disagreements"]:
