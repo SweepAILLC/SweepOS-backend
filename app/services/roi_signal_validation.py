@@ -13,7 +13,7 @@ OFFBOARDING_WINDOW_AFTER_END_DAYS = 21
 # for expansion tags when testimonial_trigger_at is missing (legacy rows). Set to 2 for stricter policy.
 MIN_LIFETIME_WINS_FOR_EXPANSION = 1
 
-LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "nurturing", "qualified", "booked"})
+LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
 # Testimonial chip + tag only for paying-client lifecycles (never leads).
 TESTIMONIAL_ELIGIBLE_LIFECYCLES = frozenset({"active", "offboarding", "dead"})
 EXPANSION_ROI_LIFECYCLES = frozenset({"active", "offboarding"})

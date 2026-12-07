@@ -247,9 +247,9 @@ def _ensure_schema_columns_on_startup() -> None:
         # lifecyclestate: ensure lowercase labels exist (migration 047) for ORM + API writes
         for label in (
             "cold_lead",
-            "nurturing",
-            "qualified",
+            "engaged",
             "booked",
+            "no_show",
             "active",
             "offboarding",
             "dead",

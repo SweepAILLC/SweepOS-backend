@@ -44,7 +44,7 @@ class ClientBase(BaseModel):
     emails: Optional[List[str]] = None  # Additional emails; client can have multiple
     phone: Optional[str] = None
     instagram: Optional[str] = None
-    lifecycle_state: LifecycleState = LifecycleState.QUALIFIED
+    lifecycle_state: LifecycleState = LifecycleState.ENGAGED
     source_channel: Optional[str] = None  # "organic" | "paid"
     source_funnel_id: Optional[uuid.UUID] = None
     stripe_customer_id: Optional[str] = None
@@ -361,7 +361,7 @@ class ClientImportRow(BaseModel):
 
 class ClientImportRequest(BaseModel):
     rows: List[ClientImportRow]
-    default_pipeline_column: LifecycleState = LifecycleState.QUALIFIED
+    default_pipeline_column: LifecycleState = LifecycleState.ENGAGED
     run_lifecycle_reconcile: bool = True
     source_filename: Optional[str] = None
 

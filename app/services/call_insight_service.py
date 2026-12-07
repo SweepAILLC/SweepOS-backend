@@ -84,10 +84,10 @@ def apply_lead_follow_up_from_insight(client: Client, insight_json: Dict[str, An
     """
     Persist follow-up due date from call-insight lead_follow_up (LLM structured field).
 
-    Only pre-payment pipeline stages (cold_lead, nurturing, qualified, booked): when confirmed_on_call
+    Only pre-payment pipeline stages (cold_lead, engaged, booked, no_show): when confirmed_on_call
     and due_date_iso parse, set meta.follow_up_due_at;
     """
-    if _lifecycle_str(client) not in ("cold_lead", "nurturing", "qualified", "booked"):
+    if _lifecycle_str(client) not in ("cold_lead", "engaged", "booked", "no_show"):
         return
     lf = insight_json.get("lead_follow_up")
     if not isinstance(lf, dict):

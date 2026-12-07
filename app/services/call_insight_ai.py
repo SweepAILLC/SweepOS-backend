@@ -13,7 +13,7 @@ ALLOWED_TAGS = frozenset(
 )
 CLIP_KINDS = frozenset({"testimonial", "win", "objection", "question", "other"})
 
-LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "nurturing", "qualified", "booked"})
+LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
 
 
 def _is_lead_pipeline(lifecycle: str) -> bool:
@@ -142,7 +142,7 @@ SYSTEM_PROMPT = (
     '"evidence_quote": string or null (verbatim substring from transcript when confirmed_on_call is true, else null) '
     "}, "
     "LEAD_FOLLOW_UP_TOOL RULES: Only for pre-payment pipeline lifecycles "
-    "(cold_lead, nurturing, qualified, booked) in DATA.lifecycle. "
+    "(cold_lead, engaged, booked, no_show) in DATA.lifecycle. "
     "If the transcript explicitly confirms a specific calendar date or unambiguous day for the next follow-up "
     "(e.g. they agree to reconnect Tuesday, next Friday the 15th), set confirmed_on_call true and due_date_iso to that date. "
     "If the call only says vague timing ('soon', 'next week' without a date), or no follow-up date was agreed, "

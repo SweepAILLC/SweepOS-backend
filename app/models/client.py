@@ -20,27 +20,36 @@ def _as_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 class LifecycleState(str, enum.Enum):
     COLD_LEAD = "cold_lead"
-    NURTURING = "nurturing"
-    QUALIFIED = "qualified"
+    ENGAGED = "engaged"
     BOOKED = "booked"
+    NO_SHOW = "no_show"
     ACTIVE = "active"
     OFFBOARDING = "offboarding"
     DEAD = "dead"
 
 
+# Retired stage names still present in the Postgres enum, old snapshots, CSVs,
+# and API callers. Migration 128 rewrote the rows; this covers everything else.
+LEGACY_LIFECYCLE_ALIASES = {
+    "warm_lead": LifecycleState.BOOKED,
+    "nurturing": LifecycleState.ENGAGED,
+    "qualified": LifecycleState.ENGAGED,
+}
+
+
 def parse_lifecycle_state_from_db(raw: object) -> LifecycleState:
-    """Map DB lifecyclestate (any legacy casing) to LifecycleState."""
+    """Map DB lifecyclestate (any legacy casing or retired name) to LifecycleState."""
     if raw is None:
-        return LifecycleState.QUALIFIED
+        return LifecycleState.ENGAGED
     if isinstance(raw, LifecycleState):
         return raw
     key = str(raw).strip().lower()
-    if key == "warm_lead":
-        return LifecycleState.BOOKED
+    if key in LEGACY_LIFECYCLE_ALIASES:
+        return LEGACY_LIFECYCLE_ALIASES[key]
     try:
         return LifecycleState(key)
     except ValueError:
-        return LifecycleState.QUALIFIED
+        return LifecycleState.ENGAGED
 
 
 def lifecyclestate_bind_value(state: LifecycleState | str) -> str:
@@ -54,8 +63,8 @@ def lifecyclestate_bind_value(state: LifecycleState | str) -> str:
         key = state.value
     else:
         key = str(state).strip().lower()
-    if key == "warm_lead":
-        key = "booked"
+    if key in LEGACY_LIFECYCLE_ALIASES:
+        key = LEGACY_LIFECYCLE_ALIASES[key].value
     return key.upper()
 
 
@@ -78,13 +87,13 @@ class PgLifecycleState(TypeDecorator):
         return parse_lifecycle_state_from_db(value)
 
 
-# Pre-payment pipeline stages (funnel → qualified → booked → active).
+# Pre-payment pipeline stages (funnel → engaged → booked → active).
 PRE_PAYMENT_LIFECYCLE_STATES = frozenset(
     {
         LifecycleState.COLD_LEAD,
-        LifecycleState.NURTURING,
-        LifecycleState.QUALIFIED,
+        LifecycleState.ENGAGED,
         LifecycleState.BOOKED,
+        LifecycleState.NO_SHOW,
     }
 )
 
@@ -107,7 +116,7 @@ class Client(Base):
     dialed_at = Column(DateTime, nullable=True)
     lifecycle_state = Column(
         PgLifecycleState(),
-        default=LifecycleState.QUALIFIED,
+        default=LifecycleState.ENGAGED,
         nullable=False,
     )
     # Attribution channel — set automatically at creation (create_lead_from_funnel

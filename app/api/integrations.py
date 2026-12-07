@@ -2460,8 +2460,8 @@ def create_clients_from_brevo_contacts(
                     
                     # Update lifecycle_state to cold_lead if it's currently null or if we want to reset it
                     # Only update if it's not already in a more advanced state
-                    if existing_client.lifecycle_state is None or existing_client.lifecycle_state == LifecycleState.QUALIFIED:
-                        existing_client.lifecycle_state = LifecycleState.QUALIFIED
+                    if existing_client.lifecycle_state is None or existing_client.lifecycle_state == LifecycleState.ENGAGED:
+                        existing_client.lifecycle_state = LifecycleState.ENGAGED
                         if "lifecycle_state" not in updated_fields:
                             updated_fields.append("lifecycle_state")
                     
@@ -2495,7 +2495,7 @@ def create_clients_from_brevo_contacts(
                     first_name=first_name,
                     last_name=last_name,
                     phone=phone,
-                    lifecycle_state=LifecycleState.QUALIFIED,
+                    lifecycle_state=LifecycleState.ENGAGED,
                     notes=f"Created from Brevo contact ID: {contact_id}"
                 )
                 

@@ -194,7 +194,7 @@ class Settings(BaseSettings):
     # Optional: only act on Checkout Sessions created from this Payment Link (plink_...),
     # the one behind the SWEEP Setter buy button.
     SWEEP_SETTER_PAYMENT_LINK_ID: Optional[str] = None
-    # Worker: pipeline follow-up expiry sweep (qualified → nurturing → cold_lead). Also runs on boot.
+    # Worker: pipeline follow-up expiry sweep (no_show → engaged, engaged → cold_lead). Also runs on boot.
     FOLLOW_UP_SWEEP_INTERVAL_SEC: int = 900
     
     # Brevo
