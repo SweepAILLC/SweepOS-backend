@@ -632,11 +632,23 @@ def update_expired_follow_ups(db: Session, client: Client) -> bool:
     if not is_follow_up_expired(client):
         return False
     print(f"[CLIENT_AUTOMATION] Client {client.id}: 7-day window ended in {state} → {target.value.upper()}")
+    window_ended_at = get_follow_up_due_at(client)
+    client.lifecycle_state = target
     if target == LifecycleState.ENGAGED:
-        client.lifecycle_state = target
         restart_follow_up_timer(client)
-    else:
-        client.lifecycle_state = target
+    from app.models.pipeline_notification import PipelineNotificationKind
+    from app.services.pipeline_notifications import record_transition
+
+    record_transition(
+        db,
+        client,
+        PipelineNotificationKind.WENT_COLD
+        if target == LifecycleState.COLD_LEAD
+        else PipelineNotificationKind.NO_SHOW_REENGAGED,
+        from_state=state,
+        to_state=target.value,
+        window_ended_at=window_ended_at,
+    )
     return True
 
 
@@ -736,6 +748,16 @@ def update_client_lifecycle_state(db: Session, client: Client, force: bool = Fal
     db.refresh(client)
 
     if target_str == LifecycleState.OFFBOARDING.value:
+        from app.models.pipeline_notification import PipelineNotificationKind
+        from app.services.pipeline_notifications import record_transition
+
+        record_transition(
+            db,
+            client,
+            PipelineNotificationKind.ENTERED_OFFBOARDING,
+            from_state=state,
+            to_state=target_str,
+        )
         try:
             from app.services.automation_engine import on_lifecycle_entered_offboarding
 

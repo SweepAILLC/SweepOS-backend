@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -133,6 +133,7 @@ app.include_router(auth_google.router, prefix="/auth", tags=["auth-google"])
 app.include_router(mcp_oauth.router, tags=["mcp-oauth"])
 app.include_router(mcp_server.router, tags=["mcp"])
 app.include_router(clients.router, prefix="/clients", tags=["clients"])
+app.include_router(pipeline_notifications.router, prefix="/pipeline-notifications", tags=["pipeline-notifications"])
 app.include_router(automations.router, prefix="/automations", tags=["automations"])
 app.include_router(outreach.router, prefix="/outreach", tags=["outreach"])
 # Before content_studio.router: more specific /content-studio prefix.

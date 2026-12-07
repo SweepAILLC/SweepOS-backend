@@ -1,0 +1,150 @@
+"""Pipeline stages + lead score + follow-up notifications end to end on real Postgres.
+
+Runs when TEST_POSTGRES_URL is set (a DB migrated to head). Everything runs
+in one outer transaction that is rolled back.
+"""
+import os
+import uuid
+from datetime import datetime, timedelta
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+PG_URL = os.environ.get("TEST_POSTGRES_URL")
+pytestmark = pytest.mark.skipif(not PG_URL, reason="TEST_POSTGRES_URL not set")
+
+
+@pytest.fixture()
+def db():
+    engine = create_engine(PG_URL)
+    conn = engine.connect()
+    outer = conn.begin()
+    session = Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
+    try:
+        yield session
+    finally:
+        session.close()
+        outer.rollback()
+        conn.close()
+        engine.dispose()
+
+
+def _org(db):
+    from app.models.organization import Organization
+    from app.models.user import User
+
+    o = Organization(id=uuid.uuid4(), name=f"pn-test-{uuid.uuid4().hex[:6]}")
+    db.add(o)
+    db.flush()
+    u = User(id=uuid.uuid4(), org_id=o.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(u)
+    db.flush()
+    return o, u
+
+
+def _client(db, org, state, *, days_idle=7.5, **kw):
+    from app.models.client import Client
+
+    c = Client(
+        id=uuid.uuid4(),
+        org_id=org.id,
+        first_name="Ana",
+        last_name="Rivera",
+        email=f"{uuid.uuid4().hex[:8]}@lead.test",
+        lifecycle_state=state,
+        last_activity_at=datetime.utcnow() - timedelta(days=days_idle),
+        created_at=datetime.utcnow() - timedelta(days=40),
+        meta={},
+        **kw,
+    )
+    db.add(c)
+    db.flush()
+    return c
+
+
+def _api(db, user):
+    from app.api import pipeline_notifications as api
+    from app.api.deps import get_current_user
+    from app.db.session import get_db
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/pipeline-notifications")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    return TestClient(app)
+
+
+def test_engaged_decay_writes_one_notification_with_score(db):
+    from app.models.client import LifecycleState
+    from app.models.pipeline_notification import PipelineNotification
+    from app.services.client_automation import update_expired_follow_ups
+
+    org, _ = _org(db)
+    c = _client(db, org, LifecycleState.ENGAGED, lead_priority_override="high")
+    assert update_expired_follow_ups(db, c) is True
+    db.flush()
+    assert c.lifecycle_state == LifecycleState.COLD_LEAD
+    assert c.lead_score is not None and c.lead_score_band is not None
+    rows = db.query(PipelineNotification).filter_by(client_id=c.id).all()
+    assert len(rows) == 1
+    assert rows[0].kind == "went_cold" and rows[0].priority == "high"
+
+    # Same move recorded again the same day: no duplicate.
+    from app.services.pipeline_notifications import record_transition
+
+    assert record_transition(db, c, "went_cold", from_state="engaged", to_state="cold_lead") is False
+    assert db.query(PipelineNotification).filter_by(client_id=c.id).count() == 1
+
+
+def test_backlog_decay_moves_card_without_notifying(db):
+    from app.models.client import LifecycleState
+    from app.models.pipeline_notification import PipelineNotification
+    from app.services.client_automation import update_expired_follow_ups
+
+    org, _ = _org(db)
+    c = _client(db, org, LifecycleState.ENGAGED, days_idle=30)
+    assert update_expired_follow_ups(db, c) is True
+    assert c.lifecycle_state == LifecycleState.COLD_LEAD
+    assert db.query(PipelineNotification).filter_by(client_id=c.id).count() == 0
+
+
+def test_bell_is_org_scoped_and_snooze_hides(db):
+    from app.models.client import LifecycleState
+    from app.services.client_automation import update_expired_follow_ups
+
+    org_a, user_a = _org(db)
+    org_b, user_b = _org(db)
+    c = _client(db, org_a, LifecycleState.NO_SHOW)
+    assert update_expired_follow_ups(db, c) is True
+    db.flush()
+
+    a, b = _api(db, user_a), _api(db, user_b)
+    items = a.get("/pipeline-notifications").json()
+    assert len(items) == 1 and items[0]["kind"] == "no_show_reengaged"
+    assert items[0]["client_stage"] == "engaged"
+    assert a.get("/pipeline-notifications/unread-count").json()["unread"] == 1
+
+    assert b.get("/pipeline-notifications").json() == []
+    nid = items[0]["id"]
+    assert b.post(f"/pipeline-notifications/{nid}/read").status_code == 404
+
+    assert a.post(f"/pipeline-notifications/{nid}/snooze", json={"hours": 24}).status_code == 200
+    assert a.get("/pipeline-notifications/unread-count").json()["unread"] == 0
+
+    r = a.post(f"/pipeline-notifications/{nid}/read")
+    assert r.status_code == 200 and r.json()["read_at"]
+
+
+def test_scores_persist_for_leads_only(db):
+    from app.models.client import LifecycleState
+    from app.services.lead_score import apply_scores
+
+    org, _ = _org(db)
+    lead = _client(db, org, LifecycleState.ENGAGED, days_idle=1, source_channel="paid")
+    active = _client(db, org, LifecycleState.ACTIVE, days_idle=1)
+    assert apply_scores(db, org.id, [lead, active]) == 1
+    assert lead.lead_score == 20  # paid 5 + active in last 3 days 15
+    assert active.lead_score is None

@@ -136,7 +136,7 @@ def test_batch_pipeline_snapshots_match_per_client_queries(db):
     empty = _client(db, org, "cold_lead")
     past_only = _client(db, org, "booked")
     _checkin(db, org, past_only, now - timedelta(days=3), sales=False)
-    busy = _client(db, org, "qualified")
+    busy = _client(db, org, "engaged")
     _checkin(db, org, busy, now - timedelta(days=9), sales=True, closed=True)
     _checkin(db, org, busy, now - timedelta(days=2), sales=True, closed=None)  # latest sales call: open deal
     _checkin(db, org, busy, now - timedelta(days=1), sales=True, cancelled=True)  # cancelled: ignored

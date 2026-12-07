@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, Text, ForeignKey, Index, or_, TypeDecorator, func
+from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, func
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
@@ -134,6 +134,15 @@ class Client(Base):
     meta = Column(JSON, nullable=True)
     # Intelligence offer ladder slot + payment-plan tracking (total/paid in cents)
     offer_enrollment = Column(JSON, nullable=True)
+
+    # Lead score (app/services/lead_score.py): deterministic 0-100 from funnel,
+    # call and engagement signals. Band: high (>=70) / medium (40-69) / low.
+    lead_score = Column(SmallInteger, nullable=True)
+    lead_score_band = Column(String(8), nullable=True)
+    lead_score_factors = Column(JSON, nullable=True)
+    lead_score_at = Column(DateTime, nullable=True)
+    # Operator pin: 'high' | 'low' | None. Overrides the band, not the score.
+    lead_priority_override = Column(String(8), nullable=True)
     
     # Program tracking fields
     program_start_date = Column(DateTime, nullable=True)  # When the program started
