@@ -1,4 +1,4 @@
-"""Client roadmap maths: monthly ramp, week bucketing, weekly targets, pacing.
+"""Client roadmap maths: monthly goals, week bucketing, weekly targets, pacing.
 
 Weekly targets reverse one funnel-agnostic chain from the cash goal:
 leads -> (lead->book %) -> calls booked -> (book->show %) -> calls taken
@@ -148,21 +148,13 @@ def build_weeks(start: date, duration_months: int, end: Optional[date] = None) -
 # ---------------------------------------------------------------------------
 # Goals and targets
 # ---------------------------------------------------------------------------
-def ramp_month_goals(baseline_cents: int, target_cents: int, months: int) -> List[int]:
-    """Monthly revenue goals from baseline to target; the last month hits target.
+def flat_month_goals(target_cents: int, months: int) -> List[int]:
+    """Every month gets the same goal: the roadmap's one monthly goal.
 
-    Geometric when there is a baseline (steady % growth, like the growth
-    planner's ``growthPct``), linear from zero otherwise.
+    The coach raises that goal as the client grows; past months keep the goal they
+    had (see ``replan_month_goals``), so the history shows the growth.
     """
-    months = max(1, int(months))
-    target = max(0, int(target_cents))
-    base = max(0, int(baseline_cents))
-    if target <= 0:
-        return [0] * months
-    if base <= 0 or base >= target:
-        return [int(round(target * i / months)) for i in range(1, months + 1)]
-    ratio = target / base
-    return [int(round(base * ratio ** (i / months))) for i in range(1, months + 1)]
+    return [max(0, int(target_cents))] * max(1, int(months))
 
 
 def normalize_rate_key(k: str) -> Optional[str]:
@@ -268,24 +260,20 @@ def replan_month_goals(
     months: int,
     today: date,
     current_goals: Sequence[int],
-    current_cents: int,
     target_cents: int,
 ) -> List[int]:
-    """Scale the plan from where the client is now to the goal by the end date.
+    """Apply the monthly goal to this month and every later one.
 
-    Months already over keep their goals (pacing to date stays honest). The month
-    containing ``today`` and every later month ramp from ``current_cents`` up to
-    ``target_cents``, landing on the target in the last month. Before the start
-    the whole program ramps; after the end nothing changes.
+    Months already over keep their goals, so pacing to date stays honest and the
+    timeline shows how the goal grew. Before the start every month takes the goal;
+    after the end nothing changes.
     """
     months = max(1, int(months))
     goals = [int(current_goals[i]) if i < len(current_goals) else 0 for i in range(months)]
     if today > end:
         return goals
     first = 1 if today < start else (month_index_for(start, months, today, end) or 1)
-    remaining = months - first + 1
-    ramp = ramp_month_goals(current_cents, target_cents, remaining)
-    goals[first - 1 :] = ramp
+    goals[first - 1 :] = flat_month_goals(target_cents, months - first + 1)
     return goals
 
 

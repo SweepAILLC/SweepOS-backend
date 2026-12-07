@@ -23,7 +23,7 @@ from app.models.client_roadmap import (
     ClientRoadmapTask,
     ClientRoadmapWeek,
 )
-from app.services.client_roadmap import build_weeks, ramp_month_goals
+from app.services.client_roadmap import build_weeks, flat_month_goals
 
 SWEEP_SCALING_FLOW = "sweep_scaling_flow_v1"
 
@@ -350,11 +350,7 @@ def apply_template(
         ClientRoadmapTask.source == TASK_SOURCE_COACH,
     ).delete(synchronize_session=False)
 
-    goals = ramp_month_goals(
-        roadmap.baseline_monthly_revenue_cents or 0,
-        roadmap.target_monthly_revenue_cents or 0,
-        roadmap.duration_months,
-    )
+    goals = flat_month_goals(roadmap.target_monthly_revenue_cents or 0, roadmap.duration_months)
     for i in range(1, roadmap.duration_months + 1):
         tm = template_month(template, i)
         db.add(

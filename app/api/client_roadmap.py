@@ -356,9 +356,9 @@ def admin_upsert_roadmap(
     r = get_roadmap(db, org_id, published_only=False)
     fields = body.model_dump(exclude_unset=True)
     # Program dates live on the org; the roadmap follows them.
+    # The baseline is only the starting point shown on the timeline; it doesn't set goals.
     replan_needed = r is None or any(
-        k in fields
-        for k in ("start_date", "end_date", "duration_months", "baseline_monthly_revenue_cents", "target_monthly_revenue_cents")
+        k in fields for k in ("start_date", "end_date", "duration_months", "target_monthly_revenue_cents")
     )
     req_start = fields.pop("start_date", None)
     req_end = fields.pop("end_date", None)
@@ -454,7 +454,7 @@ def admin_ramp_goals(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    """Re-scale monthly revenue goals from current revenue to the goal by the end date."""
+    """Set this month and every later one to the roadmap's monthly goal."""
     r = _coach_roadmap(db, org_id)
     sync_months(db, r)
     db.flush()
@@ -527,8 +527,6 @@ def admin_update_week(
     for k in ("focus", "pro_tip", "coach_note"):
         if fields.get(k) is not None:
             setattr(row, k, fields[k])
-    if fields.get("target_overrides") is not None:
-        row.target_overrides = fields["target_overrides"]
     if fields.get("completed") is not None:
         row.completed_at = datetime.utcnow() if fields["completed"] else None
     db.commit()

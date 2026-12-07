@@ -28,17 +28,11 @@ def test_build_weeks_are_mondays_and_cover_program():
         assert 4 <= len(same) <= 5
 
 
-def test_ramp_geometric_hits_target_and_grows():
-    goals = rm.ramp_month_goals(4_000_000, 10_000_000, 6)  # $40k -> $100k
-    assert len(goals) == 6
-    assert goals[-1] == 10_000_000
-    assert all(a < b for a, b in zip(goals, goals[1:]))
-    assert goals[0] > 4_000_000
-
-
-def test_ramp_linear_from_zero_and_flat_cases():
-    assert rm.ramp_month_goals(0, 600_000, 6) == [100_000, 200_000, 300_000, 400_000, 500_000, 600_000]
-    assert rm.ramp_month_goals(500, 0, 3) == [0, 0, 0]
+def test_flat_month_goals_put_the_goal_on_every_month():
+    assert rm.flat_month_goals(3_000_000, 6) == [3_000_000] * 6
+    assert rm.flat_month_goals(0, 3) == [0, 0, 0]
+    assert rm.flat_month_goals(-5, 2) == [0, 0]
+    assert rm.flat_month_goals(100, 0) == [100]
 
 
 def test_effective_rates_month_overrides_roadmap():
@@ -174,33 +168,53 @@ def test_template_shape_and_sop_links():
     assert template_month(tpl, 1) is tpl["months"][0]
 
 
-def test_replan_keeps_past_months_and_ramps_the_rest():
+def test_replan_keeps_past_months_and_sets_the_rest_to_the_goal():
     start = date(2026, 1, 1)
     end = rm.roadmap_end(start, 6)
     old = [100, 200, 300, 400, 500, 600]
-    # Mid month 3: months 1-2 keep their goals, 3-6 ramp from current to target.
+    # Mid month 3: months 1-2 keep their goals, 3-6 take the new goal.
     out = rm.replan_month_goals(
         start=start, end=end, months=6, today=date(2026, 3, 10),
-        current_goals=old, current_cents=1_000_000, target_cents=2_000_000,
+        current_goals=old, target_cents=2_000_000,
     )
-    assert out[:2] == [100, 200]
-    assert out[2:] == rm.ramp_month_goals(1_000_000, 2_000_000, 4)
-    assert out[-1] == 2_000_000
+    assert out == [100, 200, 2_000_000, 2_000_000, 2_000_000, 2_000_000]
+    # Last day of month 2 still counts as month 2 (not over yet).
+    out = rm.replan_month_goals(
+        start=start, end=end, months=6, today=date(2026, 2, 28),
+        current_goals=old, target_cents=7,
+    )
+    assert out == [100, 7, 7, 7, 7, 7]
 
 
-def test_replan_before_start_ramps_everything_after_end_changes_nothing():
+def test_replan_raising_the_goal_each_month_records_the_growth():
+    start = date(2026, 1, 1)
+    end = rm.roadmap_end(start, 4)
+    goals = [0, 0, 0, 0]
+    for today, goal in ((date(2025, 12, 20), 1_000_000), (date(2026, 2, 3), 1_500_000), (date(2026, 3, 9), 2_000_000)):
+        goals = rm.replan_month_goals(start=start, end=end, months=4, today=today, current_goals=goals, target_cents=goal)
+    assert goals == [1_000_000, 1_500_000, 2_000_000, 2_000_000]
+
+
+def test_replan_before_start_sets_everything_after_end_changes_nothing():
     start = date(2026, 1, 1)
     end = rm.roadmap_end(start, 3)
     before = rm.replan_month_goals(
         start=start, end=end, months=3, today=date(2025, 12, 1),
-        current_goals=[0, 0, 0], current_cents=0, target_cents=3_000_000,
+        current_goals=[0, 0, 0], target_cents=3_000_000,
     )
-    assert before == rm.ramp_month_goals(0, 3_000_000, 3)
+    assert before == [3_000_000] * 3
     after = rm.replan_month_goals(
         start=start, end=end, months=3, today=date(2026, 6, 1),
-        current_goals=[1, 2, 3], current_cents=0, target_cents=3_000_000,
+        current_goals=[1, 2, 3], target_cents=3_000_000,
     )
     assert after == [1, 2, 3]
+    # A short (partial) last month that hasn't ended yet still takes the goal.
+    short_end = date(2026, 3, 15)
+    out = rm.replan_month_goals(
+        start=start, end=short_end, months=3, today=date(2026, 3, 15),
+        current_goals=[1, 2, 3], target_cents=9,
+    )
+    assert out == [1, 2, 9]
 
 
 def test_content_targets_follow_new_clients():
