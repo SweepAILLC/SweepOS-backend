@@ -35,7 +35,7 @@ def display_name(client: Client) -> str:
     first = (client.first_name or "").strip()
     last = (client.last_name or "").strip()
     if first and last:
-        return f"{first} {last[0]}."
+        return f"{first[0].upper()}{first[1:]} {last[0].upper()}."
     if first or last:
         return first or last
     return "A lead"

@@ -83,6 +83,7 @@ def _client(**kw):
 def test_display_name_uses_last_initial():
     assert display_name(_client()) == "Ana R."
     assert display_name(_client(first_name=None, last_name=None)) == "A lead"
+    assert display_name(_client(first_name="jonathan", last_name="cornejo")) == "Jonathan C."
 
 
 def test_went_cold_writes_high_priority_for_pinned_lead():
