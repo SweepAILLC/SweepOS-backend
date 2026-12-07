@@ -56,7 +56,7 @@ from app.utils.stripe_ids import normalize_stripe_id_for_dedup
 router = APIRouter()
 
 
-from app.services.client_automation import process_pipeline_lifecycle_for_client
+from app.services.client_automation import process_pipeline_lifecycle_for_client, update_booked_to_no_show
 
 
 # Check-in endpoints - MUST be before /{client_id}/check-ins to avoid route conflicts
@@ -310,12 +310,22 @@ def update_check_in(
         db.commit()
         db.refresh(check_in)
 
-        if check_in.client_id and (is_sales_call is not None or sale_closed is not None):
+        if check_in.client_id and (
+            is_sales_call is not None or sale_closed is not None or no_show is not None
+        ):
             client = db.query(Client).filter(
                 Client.id == check_in.client_id,
                 Client.org_id == org_id,
             ).first()
-            if client and process_pipeline_lifecycle_for_client(db, client):
+            # Marking a sales call no-show is a fresh signal from the operator, so it
+            # moves a booked card to No Show even inside the manual-move lock.
+            moved = bool(
+                client
+                and no_show
+                and check_in.is_sales_call
+                and update_booked_to_no_show(db, client)
+            )
+            if client and (process_pipeline_lifecycle_for_client(db, client) or moved):
                 db.commit()
 
         # Terminal graph reads is_sales_call / sale_closed — invalidate even without Stripe.

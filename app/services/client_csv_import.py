@@ -41,7 +41,7 @@ def import_clients(
     org_id: uuid.UUID,
     rows: list,
     *,
-    default_pipeline_column: LifecycleState = LifecycleState.QUALIFIED,
+    default_pipeline_column: LifecycleState = LifecycleState.ENGAGED,
     run_lifecycle_reconcile: bool = True,
     source_filename: Optional[str] = None,
 ) -> dict:

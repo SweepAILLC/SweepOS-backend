@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, Text, ForeignKey, Index, or_, TypeDecorator, func
+from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, func
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
@@ -20,27 +20,36 @@ def _as_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 class LifecycleState(str, enum.Enum):
     COLD_LEAD = "cold_lead"
-    NURTURING = "nurturing"
-    QUALIFIED = "qualified"
+    ENGAGED = "engaged"
     BOOKED = "booked"
+    NO_SHOW = "no_show"
     ACTIVE = "active"
     OFFBOARDING = "offboarding"
     DEAD = "dead"
 
 
+# Retired stage names still present in the Postgres enum, old snapshots, CSVs,
+# and API callers. Migration 128 rewrote the rows; this covers everything else.
+LEGACY_LIFECYCLE_ALIASES = {
+    "warm_lead": LifecycleState.BOOKED,
+    "nurturing": LifecycleState.ENGAGED,
+    "qualified": LifecycleState.ENGAGED,
+}
+
+
 def parse_lifecycle_state_from_db(raw: object) -> LifecycleState:
-    """Map DB lifecyclestate (any legacy casing) to LifecycleState."""
+    """Map DB lifecyclestate (any legacy casing or retired name) to LifecycleState."""
     if raw is None:
-        return LifecycleState.QUALIFIED
+        return LifecycleState.ENGAGED
     if isinstance(raw, LifecycleState):
         return raw
     key = str(raw).strip().lower()
-    if key == "warm_lead":
-        return LifecycleState.BOOKED
+    if key in LEGACY_LIFECYCLE_ALIASES:
+        return LEGACY_LIFECYCLE_ALIASES[key]
     try:
         return LifecycleState(key)
     except ValueError:
-        return LifecycleState.QUALIFIED
+        return LifecycleState.ENGAGED
 
 
 def lifecyclestate_bind_value(state: LifecycleState | str) -> str:
@@ -54,8 +63,8 @@ def lifecyclestate_bind_value(state: LifecycleState | str) -> str:
         key = state.value
     else:
         key = str(state).strip().lower()
-    if key == "warm_lead":
-        key = "booked"
+    if key in LEGACY_LIFECYCLE_ALIASES:
+        key = LEGACY_LIFECYCLE_ALIASES[key].value
     return key.upper()
 
 
@@ -78,15 +87,26 @@ class PgLifecycleState(TypeDecorator):
         return parse_lifecycle_state_from_db(value)
 
 
-# Pre-payment pipeline stages (funnel → qualified → booked → active).
+# Pre-payment pipeline stages (funnel → engaged → booked → active).
 PRE_PAYMENT_LIFECYCLE_STATES = frozenset(
     {
         LifecycleState.COLD_LEAD,
-        LifecycleState.NURTURING,
-        LifecycleState.QUALIFIED,
+        LifecycleState.ENGAGED,
         LifecycleState.BOOKED,
+        LifecycleState.NO_SHOW,
     }
 )
+
+def lifecycle_state_in(*states: "LifecycleState"):
+    """
+    Case-insensitive lifecycle filter. Older rows carry lowercase labels
+    (cold_lead) while the ORM binds UPPERCASE (COLD_LEAD), so a plain
+    Client.lifecycle_state.in_(...) silently skips the lowercase rows.
+    """
+    from sqlalchemy import String, cast
+
+    return func.lower(cast(Client.lifecycle_state, String)).in_([s.value for s in states])
+
 
 # Stages that show follow-up urgency bars and receive lead call-insight rules.
 LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
@@ -107,7 +127,7 @@ class Client(Base):
     dialed_at = Column(DateTime, nullable=True)
     lifecycle_state = Column(
         PgLifecycleState(),
-        default=LifecycleState.QUALIFIED,
+        default=LifecycleState.ENGAGED,
         nullable=False,
     )
     # Attribution channel — set automatically at creation (create_lead_from_funnel
@@ -125,6 +145,15 @@ class Client(Base):
     meta = Column(JSON, nullable=True)
     # Intelligence offer ladder slot + payment-plan tracking (total/paid in cents)
     offer_enrollment = Column(JSON, nullable=True)
+
+    # Lead score (app/services/lead_score.py): deterministic 0-100 from funnel,
+    # call and engagement signals. Band: high (>=70) / medium (40-69) / low.
+    lead_score = Column(SmallInteger, nullable=True)
+    lead_score_band = Column(String(8), nullable=True)
+    lead_score_factors = Column(JSON, nullable=True)
+    lead_score_at = Column(DateTime, nullable=True)
+    # Operator pin: 'high' | 'low' | None. Overrides the band, not the score.
+    lead_priority_override = Column(String(8), nullable=True)
     
     # Program tracking fields
     program_start_date = Column(DateTime, nullable=True)  # When the program started

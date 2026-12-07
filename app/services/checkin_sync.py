@@ -600,10 +600,11 @@ def sync_calcom_bookings(
                     str(booking.get("status") or "").lower() in ("cancelled", "canceled", "rejected")
                     or booking.get("cancelled", False)
                 )
-                absent_host = booking.get("absentHost", False)
                 raw_attendees = booking.get("attendees") or []
                 attendee_absent = any(a.get("absent") for a in raw_attendees if isinstance(a, dict))
-                no_show = bool(absent_host or attendee_absent)
+                # Only the lead missing the call is a no-show. A host no-show is the
+                # coach's miss; it must not move the lead to the No Show column.
+                no_show = bool(attendee_absent)
                 et = booking.get("eventType") or {}
                 event_type_id = str(et.get("id") or booking.get("eventTypeId") or "")
                 event_type_label = str(et.get("title") or et.get("slug") or booking.get("title") or "") or None

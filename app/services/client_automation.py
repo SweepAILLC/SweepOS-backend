@@ -1,8 +1,12 @@
 """
 Client lifecycle automation service.
 
-Handles pipeline stage transitions (funnel → qualified → booked → nurturing → cold),
+Handles pipeline stage transitions (funnel → engaged → booked → no_show/engaged → cold),
 payment → active, and program progress → offboarding → dead.
+
+Lead stages run on a 7-day clock: engaged decays to cold_lead, and no_show
+returns to engaged, one week after the card entered the stage (or after the
+last real activity, whichever is later).
 """
 from __future__ import annotations
 
@@ -19,10 +23,14 @@ from app.models.client import (
     Client,
     LifecycleState,
     LEAD_PIPELINE_LIFECYCLE_STATES,
+    LEGACY_LIFECYCLE_ALIASES,
     PRE_PAYMENT_LIFECYCLE_STATES,
+    lifecycle_state_in,
 )
 
-DEFAULT_FOLLOW_UP_DAYS = 14
+DEFAULT_FOLLOW_UP_DAYS = 7
+# How long a manual column move shields the card from automated stage changes.
+MANUAL_LIFECYCLE_LOCK_DAYS = 7
 META_FOLLOW_UP_DUE_AT = "follow_up_due_at"
 META_FOLLOW_UP_ANCHOR_AT = "follow_up_anchor_at"
 META_LIFECYCLE_MANUAL_AT = "lifecycle_manual_at"
@@ -32,13 +40,8 @@ META_LIFECYCLE_MANUAL_STAGE = "lifecycle_manual_stage"
 # reactivating on any payment the client has ever had (see move_client_to_active_on_payment).
 META_LIFECYCLE_TERMINAL_AT = "lifecycle_terminal_at"
 
-LEGACY_LIFECYCLE_ALIASES = {
-    "warm_lead": LifecycleState.BOOKED,
-}
-
-
 def resolve_lifecycle_state(raw) -> LifecycleState:
-    """Accept enum, column id, or legacy DB values (e.g. warm_lead → booked)."""
+    """Accept enum, column id, or legacy values (warm_lead → booked, nurturing/qualified → engaged)."""
     if isinstance(raw, LifecycleState):
         return raw
     key = str(raw).strip().lower()
@@ -61,7 +64,7 @@ def is_manual_lifecycle_protected(client: Client, *, now: Optional[datetime] = N
     if manual_at is None:
         return False
     now_naive = _as_naive_utc(now or datetime.utcnow())
-    return (now_naive - manual_at) < timedelta(days=DEFAULT_FOLLOW_UP_DAYS)
+    return (now_naive - manual_at) < timedelta(days=MANUAL_LIFECYCLE_LOCK_DAYS)
 
 
 def _lifecycle_str(state) -> str:
@@ -485,9 +488,71 @@ def update_to_booked_on_upcoming_sales_call(db: Session, client: Client) -> bool
     return True
 
 
-def update_booked_to_nurturing(db: Session, client: Client) -> bool:
+def _latest_past_sales_call_was_no_show(
+    db: Session,
+    org_id: uuid.UUID,
+    client_id: uuid.UUID,
+    *,
+    now: Optional[datetime] = None,
+) -> bool:
+    """The most recent past, non-cancelled sales call is marked no-show."""
+    from app.models.client_checkin import ClientCheckIn
+
+    now_naive = _as_naive_utc(now or datetime.utcnow())
+    rows = (
+        db.query(ClientCheckIn)
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id == client_id,
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.cancelled.is_(False),
+        )
+        .order_by(ClientCheckIn.start_time.desc())
+        .limit(10)
+        .all()
+    )
+    for row in rows:
+        start = _as_naive_utc(row.start_time)
+        if start is None or start > now_naive:
+            continue
+        return bool(getattr(row, "no_show", False))
+    return False
+
+
+def enter_lead_stage(client: Client, new_state: LifecycleState, *, now: Optional[datetime] = None) -> None:
     """
-    Booked leads who had a sales call that did not close and have not paid → nurturing.
+    Automated move into a lead stage. Engaged and No Show each get a fresh
+    7-day window, so the card decays one week after it entered the stage.
+    """
+    now_naive = _as_naive_utc(now or datetime.utcnow())
+    client.lifecycle_state = new_state
+    client.last_activity_at = now_naive
+    if new_state in (LifecycleState.ENGAGED, LifecycleState.NO_SHOW):
+        restart_follow_up_timer(client, now=now_naive)
+
+
+def update_booked_to_no_show(db: Session, client: Client) -> bool:
+    """
+    Booked lead whose latest past sales call was marked no-show → no_show,
+    unless another sales call is already on the calendar.
+    """
+    if _lifecycle_str(client.lifecycle_state) != LifecycleState.BOOKED.value:
+        return False
+    if client_has_recorded_payment(db, client.org_id, client.id):
+        return False
+    if _has_upcoming_sales_call(db, client.org_id, client.id):
+        return False
+    if not _latest_past_sales_call_was_no_show(db, client.org_id, client.id):
+        return False
+    print(f"[CLIENT_AUTOMATION] Client {client.id}: booked + no-show sales call → NO_SHOW")
+    enter_lead_stage(client, LifecycleState.NO_SHOW)
+    db.flush()
+    return True
+
+
+def update_booked_to_engaged(db: Session, client: Client) -> bool:
+    """
+    Booked leads who had a sales call that did not close and have not paid → engaged.
     """
     if _lifecycle_str(client.lifecycle_state) != LifecycleState.BOOKED.value:
         return False
@@ -497,11 +562,8 @@ def update_booked_to_nurturing(db: Session, client: Client) -> bool:
         return False
     if not _has_unclosed_past_sales_call(db, client.org_id, client.id):
         return False
-    print(
-        f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
-        "booked + unclosed past sales call → NURTURING"
-    )
-    client.lifecycle_state = LifecycleState.NURTURING
+    print(f"[CLIENT_AUTOMATION] Client {client.id}: booked + unclosed past sales call → ENGAGED")
+    enter_lead_stage(client, LifecycleState.ENGAGED)
     db.flush()
     return True
 
@@ -519,11 +581,10 @@ def revert_booked_without_sales_call(db: Session, client: Client) -> bool:
         return False
     if _has_unclosed_past_sales_call(db, client.org_id, client.id):
         return False
-    print(
-        f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
-        "booked without sales call basis → QUALIFIED"
-    )
-    client.lifecycle_state = LifecycleState.QUALIFIED
+    if _latest_past_sales_call_was_no_show(db, client.org_id, client.id):
+        return False
+    print(f"[CLIENT_AUTOMATION] Client {client.id}: booked without sales call basis → ENGAGED")
+    enter_lead_stage(client, LifecycleState.ENGAGED)
     db.flush()
     return True
 
@@ -546,16 +607,24 @@ def restart_follow_up_timer(client: Client, *, now: Optional[datetime] = None) -
         pass
 
 
+# Lead stages the 7-day clock moves on its own: stage → where it goes when the window ends.
+LEAD_STAGE_DECAY = {
+    LifecycleState.ENGAGED.value: LifecycleState.COLD_LEAD,
+    LifecycleState.NO_SHOW.value: LifecycleState.ENGAGED,
+}
+
+
 def update_expired_follow_ups(db: Session, client: Client) -> bool:
     """
-    Follow-up bar hit 100% on an unpaid lead with no upcoming sales call:
-    - qualified -> nurturing, with a fresh follow-up window
-    - nurturing / booked -> cold_lead
-    One step per run, so a qualified lead gets a full nurturing window before
-    it can reach cold_lead.
+    The 7-day window ran out on an unpaid lead with no upcoming sales call:
+    - engaged → cold_lead
+    - no_show → engaged, with a fresh 7-day window
+    Booked cards aren't decayed here: they leave Booked through the call
+    rules (closed → active, no-show → no_show, no close → engaged).
     """
     state = _lifecycle_str(client.lifecycle_state)
-    if state not in {s.value for s in (LifecycleState.QUALIFIED, LifecycleState.NURTURING, LifecycleState.BOOKED)}:
+    target = LEAD_STAGE_DECAY.get(state)
+    if target is None:
         return False
     if client_has_recorded_payment(db, client.org_id, client.id):
         return False
@@ -563,43 +632,41 @@ def update_expired_follow_ups(db: Session, client: Client) -> bool:
         return False
     if not is_follow_up_expired(client):
         return False
-    if state == LifecycleState.QUALIFIED.value:
-        print(
-            f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
-            "follow-up expired in qualified → NURTURING"
-        )
-        client.lifecycle_state = LifecycleState.NURTURING
+    print(f"[CLIENT_AUTOMATION] Client {client.id}: 7-day window ended in {state} → {target.value.upper()}")
+    window_ended_at = get_follow_up_due_at(client)
+    client.lifecycle_state = target
+    if target == LifecycleState.ENGAGED:
         restart_follow_up_timer(client)
-        return True
-    print(
-        f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
-        f"follow-up expired in {state} → COLD_LEAD"
+    from app.models.pipeline_notification import PipelineNotificationKind
+    from app.services.pipeline_notifications import record_transition
+
+    record_transition(
+        db,
+        client,
+        PipelineNotificationKind.WENT_COLD
+        if target == LifecycleState.COLD_LEAD
+        else PipelineNotificationKind.NO_SHOW_REENGAGED,
+        from_state=state,
+        to_state=target.value,
+        window_ended_at=window_ended_at,
     )
-    client.lifecycle_state = LifecycleState.COLD_LEAD
     return True
 
 
 def sweep_expired_follow_ups_all_orgs(db: Session, *, now: Optional[datetime] = None) -> int:
     """
-    Worker sweep: apply the follow-up expiry rule to every lead card already
-    at 100%, across all orgs. Runs on worker boot (so a deploy applies it to
-    existing cards immediately) and on an interval after that — the rule
-    otherwise only fires during a calendar sync.
+    Worker sweep: apply the 7-day decay to every engaged / no_show card whose
+    window has ended, across all orgs. Runs on worker boot (so a deploy applies
+    it to existing cards immediately) and on an interval after that.
 
-    Qualified and nurturing only: booked cards keep their existing sync-time
-    handling (booked->nurturing on an unclosed past call comes first there), so
-    the sweep never jumps a booked card straight to cold_lead on its own.
-
-    Only the follow-up rule runs here, not the full lifecycle pass. Honors the
-    manual-lock like apply_automatic_lifecycle_for_client does. The expiry
-    check is pure Python and runs first, so the per-client payment/upcoming-call
-    queries only run for cards that are actually due.
+    Only the decay rule runs here, not the full lifecycle pass. Honors the
+    manual lock like apply_automatic_lifecycle_for_client does. The expiry
+    check is pure Python and runs first, so the per-client payment and
+    upcoming-call queries only run for cards that are actually due.
     """
     candidates = (
         db.query(Client)
-        .filter(
-            Client.lifecycle_state.in_([LifecycleState.QUALIFIED, LifecycleState.NURTURING])
-        )
+        .filter(lifecycle_state_in(LifecycleState.ENGAGED, LifecycleState.NO_SHOW))
         .all()
     )
     changed = 0
@@ -622,11 +689,10 @@ def sweep_expired_follow_ups_all_orgs(db: Session, *, now: Optional[datetime] = 
 
 
 def apply_funnel_lead_lifecycle(client: Client) -> bool:
-    """Funnel capture moves early-stage leads to qualified."""
+    """Funnel capture (a new opt-in) moves cold and no-show leads back to engaged."""
     state = _lifecycle_str(client.lifecycle_state)
-    if state in (LifecycleState.COLD_LEAD.value, LifecycleState.NURTURING.value):
-        client.lifecycle_state = LifecycleState.QUALIFIED
-        client.last_activity_at = datetime.utcnow()
+    if state in (LifecycleState.COLD_LEAD.value, LifecycleState.NO_SHOW.value):
+        enter_lead_stage(client, LifecycleState.ENGAGED)
         return True
     return False
 
@@ -683,6 +749,16 @@ def update_client_lifecycle_state(db: Session, client: Client, force: bool = Fal
     db.refresh(client)
 
     if target_str == LifecycleState.OFFBOARDING.value:
+        from app.models.pipeline_notification import PipelineNotificationKind
+        from app.services.pipeline_notifications import record_transition
+
+        record_transition(
+            db,
+            client,
+            PipelineNotificationKind.ENTERED_OFFBOARDING,
+            from_state=state,
+            to_state=target_str,
+        )
         try:
             from app.services.automation_engine import on_lifecycle_entered_offboarding
 
@@ -728,15 +804,16 @@ def apply_automatic_lifecycle_for_client(
     1. Payment → active
     2. Upcoming sales call → booked (pre-payment)
     3. Program progress → offboarding @ 75%, dead @ 100%
-    4. Past unclosed sales call without payment → nurturing
-    5. Booked without sales call basis → qualified (backfill)
-    6. Follow-up expired → qualified steps to nurturing; nurturing/booked to cold_lead
+    4. Latest past sales call marked no-show → no_show
+    5. Past unclosed sales call without payment → engaged
+    6. Booked without sales call basis → engaged (backfill)
+    7. 7-day window ended → engaged to cold_lead, no_show to engaged
 
-    The manual-lock (`is_manual_lifecycle_protected`) only gates 3-6 — automation
+    The manual-lock (`is_manual_lifecycle_protected`) only gates 3-7 — automation
     second-guessing or downgrading a stage an operator just set by hand. It never
     blocks 1 or 2: a real payment or a brand-new booking is a new external signal,
     not automation re-litigating stale state, so neither should sit blocked for
-    the 14-day window just because the card was dragged for an unrelated reason
+    the 7-day lock just because the card was dragged for an unrelated reason
     earlier. This is what lets Manual Payment and Whop payments (which route
     through this function) behave the same as Stripe's payment webhook (which
     bypasses this function and calls move_client_to_active_on_payment directly)
@@ -767,7 +844,9 @@ def apply_automatic_lifecycle_for_client(
     if state not in {s.value for s in PRE_PAYMENT_LIFECYCLE_STATES}:
         return changed
 
-    if update_booked_to_nurturing(db, client):
+    if update_booked_to_no_show(db, client):
+        changed = True
+    elif update_booked_to_engaged(db, client):
         changed = True
     elif revert_booked_without_sales_call(db, client):
         changed = True
@@ -777,7 +856,7 @@ def apply_automatic_lifecycle_for_client(
 
 
 def process_pipeline_lifecycle_for_client(db: Session, client: Client) -> bool:
-    """Run upcoming-call→booked, booked→nurturing, and follow-up expiry rules for one client."""
+    """Run the lead-stage rules (booking, no-show, no close, 7-day decay) for one client."""
     return apply_automatic_lifecycle_for_client(db, client)
 
 
@@ -820,7 +899,7 @@ def reconcile_org_client_lifecycles(
 ) -> int:
     """
     Re-evaluate lifecycle for every client in the org (backfill / board refresh).
-    ``force=True`` bypasses the 14-day manual column-move shield so misclassified
+    ``force=True`` bypasses the 7-day manual column-move lock so misclassified
     existing profiles can be corrected.
     """
     return run_pipeline_lifecycle_for_org(db, org_id, force=force)

@@ -194,7 +194,7 @@ class Settings(BaseSettings):
     # Optional: only act on Checkout Sessions created from this Payment Link (plink_...),
     # the one behind the SWEEP Setter buy button.
     SWEEP_SETTER_PAYMENT_LINK_ID: Optional[str] = None
-    # Worker: pipeline follow-up expiry sweep (qualified → nurturing → cold_lead). Also runs on boot.
+    # Worker: pipeline follow-up expiry sweep (no_show → engaged, engaged → cold_lead). Also runs on boot.
     FOLLOW_UP_SWEEP_INTERVAL_SEC: int = 900
     
     # Brevo
@@ -294,6 +294,7 @@ class Settings(BaseSettings):
     JEV_CALL_INSIGHT_MODE: str = "off"
     JEV_CALL_LIBRARY_MODE: str = "off"
     JEV_PICKER_MODE: str = "off"
+    JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score
     JEV_SHADOW_SAMPLE_RATE: float = 1.0
 
     # Fathom sentiment: skip LLM when combined input is too small (saves calls; default neutral locally)

@@ -1349,8 +1349,8 @@ def get_organization_dashboard(
         LifecycleState.ACTIVE: 7,
         LifecycleState.OFFBOARDING: 6,
         LifecycleState.BOOKED: 5,
-        LifecycleState.QUALIFIED: 4,
-        LifecycleState.NURTURING: 3,
+        LifecycleState.NO_SHOW: 4,
+        LifecycleState.ENGAGED: 3,
         LifecycleState.COLD_LEAD: 2,
         LifecycleState.DEAD: 1,
     }

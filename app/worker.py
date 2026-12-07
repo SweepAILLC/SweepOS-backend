@@ -252,6 +252,19 @@ def _dispatcher_loop() -> None:
                         LOG.exception("call_library worker drain failed")
                     last_call_library_drain = now
                 if now - last_follow_up_sweep >= follow_up_sweep_interval:
+                    # Rescore stale leads first so went-cold notifications carry a fresh priority.
+                    try:
+                        from app.services.lead_score import rescore_stale_leads_all_orgs
+
+                        n = rescore_stale_leads_all_orgs(db)
+                        if n:
+                            LOG.info("lead score pass rescored %d lead(s)", n)
+                    except Exception:
+                        LOG.exception("lead score pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
                     try:
                         from app.services.client_automation import sweep_expired_follow_ups_all_orgs
 
@@ -260,6 +273,19 @@ def _dispatcher_loop() -> None:
                             LOG.info("follow-up expiry sweep moved %d card(s)", n)
                     except Exception:
                         LOG.exception("follow-up expiry sweep failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    # Daily pipeline follow-up digest (sends once per org per day after send_hour).
+                    try:
+                        from app.services.pipeline_digest import flush_due_pipeline_digests
+
+                        n = flush_due_pipeline_digests(db)
+                        if n:
+                            LOG.info("pipeline follow-up digests: sent for %d org(s)", n)
+                    except Exception:
+                        LOG.exception("pipeline digest flush failed")
                         try:
                             db.rollback()
                         except Exception:

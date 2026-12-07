@@ -597,7 +597,7 @@ def upsert_funnel_lead(
         phone=phone or None,
         instagram=instagram or None,
         notes=notes or None,
-        lifecycle_state=LifecycleState.QUALIFIED,
+        lifecycle_state=LifecycleState.ENGAGED,
         source_channel="paid",
         source_funnel_id=funnel.id,
     )

@@ -442,11 +442,11 @@ def _llm_intent_instruction(client: Client, action: Dict[str, Any]) -> str:
             "interview to highlight their progress (not a sales pitch). Attach a non-sales / check-in scheduling link from "
             "sender_ai_profile.asset_links when one exists; otherwise ask for 2-3 times. Do not include an upsell."
         )
-    if lifecycle in ("cold_lead", "nurturing", "qualified", "booked") and pri == 1:
+    if lifecycle in ("cold_lead", "engaged", "booked", "no_show") and pri == 1:
         return (
             "Conversion intent: timely follow-up and call momentum. Reference sentiment and transcript cues if useful."
         )
-    if lifecycle in ("cold_lead", "nurturing", "qualified", "booked") and pri == 2:
+    if lifecycle in ("cold_lead", "engaged", "booked", "no_show") and pri == 2:
         return "Conversion intent: onboarding—clear next step, scheduling, or concise options."
     if lifecycle == "offboarding" and pri == 2:
         return "Conversion intent: re-engagement / re-sign / alumni path—respectful, specific hook."
