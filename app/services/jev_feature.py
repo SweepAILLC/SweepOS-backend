@@ -184,6 +184,7 @@ def shadow_report(rows: Iterable[Any], *, top: int = 10) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for feature, items in sorted(by_feature.items()):
         compared = agreed = undecided = 0
+        field_counts: Dict[str, List[int]] = defaultdict(lambda: [0, 0])  # field -> [agreed, compared]
         disagreements: List[Dict[str, Any]] = []
         hist: Dict[str, Counter] = defaultdict(Counter)
         versions: Counter = Counter()
@@ -195,6 +196,12 @@ def shadow_report(rows: Iterable[Any], *, top: int = 10) -> Dict[str, Any]:
                 if isinstance(ans, dict) and ans.get("confidence") is not None:
                     bucket = min(int(float(ans["confidence"]) * 10), 9) / 10
                     hist[key][f"{bucket:.1f}"] += 1
+            jf, bf = jev.get("fields"), base.get("fields")
+            if isinstance(jf, dict) and isinstance(bf, dict):
+                for k, v in jf.items():
+                    if k in bf and k != "uncertain":
+                        field_counts[k][1] += 1
+                        field_counts[k][0] += int(v == bf[k])
             j, b = jev.get("decision"), _baseline_decision(base)
             if isinstance(j, bool) and isinstance(b, bool):
                 compared += 1
@@ -211,6 +218,9 @@ def shadow_report(rows: Iterable[Any], *, top: int = 10) -> Dict[str, Any]:
             "agreement_pct": round(100 * agreed / compared, 1) if compared else None,
             "jev_undecided": undecided,
             "confidence_histogram": {k: dict(sorted(v.items())) for k, v in sorted(hist.items())},
+            "field_agreement_pct": {
+                k: round(100 * a / c, 1) for k, (a, c) in sorted(field_counts.items()) if c
+            },
             "disagreements": disagreements,
         }
     return out
