@@ -529,13 +529,24 @@ def generate_and_persist_report(
             objection_sop = get_document_content(
                 db, org_id, "objection-handling-sop", fallback=OBJECTION_HANDLING_SOP
             )
-            report_json = generate_call_library_report(
+            from app.services.call_library_jev import run_sales_report
+
+            client = None
+            if getattr(rec, "client_id", None):
+                from app.models.client import Client
+
+                client = db.query(Client).filter(Client.id == rec.client_id, Client.org_id == org_id).first()
+            report_json = run_sales_report(
                 transcript=transcript,
                 summary=summary,
                 org_id=org_id,
                 discovery_audit_sop=discovery_sop,
                 pitching_sop=pitching_sop,
                 objection_handling_sop=objection_sop,
+                rec=rec,
+                client=client,
+                db=db,
+                subject_id=fathom_record_id,
             )
     except RuntimeError as e:
         if "llm_budget" in str(e).lower() or "llm_slot" in str(e).lower():
