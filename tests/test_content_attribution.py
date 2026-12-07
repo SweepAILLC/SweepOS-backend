@@ -101,7 +101,7 @@ def _org(db):
     return o
 
 
-def _post(db, org, when, views, settled=True, product="REELS"):
+def _post(db, org, when, views, settled=True, product="REELS", saved=None, eng=None):
     from app.models.instagram_media import InstagramMedia
 
     db.add(
@@ -111,6 +111,8 @@ def _post(db, org, when, views, settled=True, product="REELS"):
             posted_at=when,
             views=views,
             reach=views // 2,
+            saved=saved,
+            engagement_rate_pct=eng,
             metrics_settled=settled,
             media_product_type=product,
         )
@@ -142,9 +144,9 @@ def test_weekly_series_counts_organic_only_and_new_client_cash(db):
 
     org = _org(db)
     last_week = MON - timedelta(weeks=1)
-    _post(db, org, _at(last_week), 1000)
-    _post(db, org, _at(last_week + timedelta(days=2)), 500)
-    _post(db, org, _at(last_week + timedelta(days=3)), 999, product="STORY")  # excluded
+    _post(db, org, _at(last_week), 1000, saved=30, eng=4.0)
+    _post(db, org, _at(last_week + timedelta(days=2)), 500, saved=12, eng=6.0)
+    _post(db, org, _at(last_week + timedelta(days=3)), 999, product="STORY", saved=99, eng=50.0)  # excluded
     _post(db, org, _at(MON), 200, settled=False)
     c = _client_paid(db, org, _at(last_week + timedelta(days=1)), 300_000)
     _client_paid(db, org, _at(last_week + timedelta(days=1)), 900_000, channel="paid")  # not organic
@@ -158,9 +160,12 @@ def test_weekly_series_counts_organic_only_and_new_client_cash(db):
     lw = weeks[last_week]
     assert (lw["posts"], lw["views"], lw["organic_clients"]) == (2, 1500, 1)
     assert lw["new_client_cash_cents"] == 400_000
+    # Saves sum and engagement rate is the median of the week's rated posts (the story stays out).
+    assert (lw["reach"], lw["saved"], lw["engagement_rate_pct"]) == (750, 42, 5.0)
     assert lw["provisional"] is False
     cur = weeks[MON]
     assert cur["in_progress"] and cur["provisional"] and cur["posts"] == 1
+    assert cur["saved"] == 0 and cur["engagement_rate_pct"] is None  # no rated posts that week
     assert v["totals"]["organic_clients"] == 1
     assert v["totals"]["posts_per_client"] == 3.0
     # Posting started last week: a new account, so the starter target applies.

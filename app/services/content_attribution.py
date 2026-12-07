@@ -176,14 +176,17 @@ def ratio(n: float, d: float) -> Optional[float]:
 def _weekly_posts(
     db: Session, org_id: uuid.UUID, tz, since_week: date, today: date
 ) -> Tuple[Dict[date, Dict[str, Any]], Optional[date]]:
-    """Posts, views and reach per org-local week from `since_week`, plus the first-ever
-    post day (for the new-account check). One narrow column scan."""
+    """Posts, views, reach, saves and engagement rates per org-local week from
+    `since_week`, plus the first-ever post day (for the new-account check). One narrow
+    column scan."""
     lo = datetime.combine(since_week - timedelta(days=1), datetime.min.time())  # tz slack
     rows = (
         db.query(
             InstagramMedia.posted_at,
             InstagramMedia.views,
             InstagramMedia.reach,
+            InstagramMedia.saved,
+            InstagramMedia.engagement_rate_pct,
             InstagramMedia.metrics_settled,
             InstagramMedia.media_product_type,
         )
@@ -191,16 +194,21 @@ def _weekly_posts(
         .all()
     )
     weeks: Dict[date, Dict[str, Any]] = {}
-    for posted_at, views, reach, settled, product in rows:
+    for posted_at, views, reach, saved, eng_rate, settled, product in rows:
         if (product or "").upper() in _EXCLUDED_PRODUCT_TYPES:
             continue
         d = _local_date(posted_at, tz)
         if d is None or d < since_week or d > today:
             continue
-        w = weeks.setdefault(monday_of(d), {"posts": 0, "views": 0, "reach": 0, "unsettled": 0})
+        w = weeks.setdefault(
+            monday_of(d), {"posts": 0, "views": 0, "reach": 0, "saved": 0, "eng_rates": [], "unsettled": 0}
+        )
         w["posts"] += 1
         w["views"] += int(views or 0)
         w["reach"] += int(reach or 0)
+        w["saved"] += int(saved or 0)
+        if eng_rate is not None:
+            w["eng_rates"].append(float(eng_rate))
         if not settled:
             w["unsettled"] += 1
 
@@ -365,6 +373,9 @@ def build_content_attribution(
                 "posts": p.get("posts", 0),
                 "views": p.get("views", 0),
                 "reach": p.get("reach", 0),
+                "saved": p.get("saved", 0),
+                # Median per-post engagement rate that week; None with no rated posts.
+                "engagement_rate_pct": round(median(p["eng_rates"]), 2) if p.get("eng_rates") else None,
                 "organic_clients": clients.get(wk, 0),
                 "new_client_cash_cents": cash.get(wk, 0),
                 "in_progress": wk == current_week,
