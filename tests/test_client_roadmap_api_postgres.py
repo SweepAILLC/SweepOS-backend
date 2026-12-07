@@ -357,6 +357,22 @@ def test_months_report_cash_collected(db, world):
     assert all(m["cash_collected_cents"] is None for m in months[2:])
 
 
+def test_month_without_a_row_runs_at_the_goal(db, world):
+    from app.models.client_roadmap import ClientRoadmapMonth
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    coach.put(base, json={"start_date": START.isoformat(), "target_monthly_revenue_cents": 2_000_000})
+    # The program end moved out a month on the client card without a re-sync.
+    org.program_end_date = org.program_end_date + timedelta(days=31)
+    db.flush()
+    n_rows = db.query(ClientRoadmapMonth).filter(ClientRoadmapMonth.org_id == org.id).count()
+    months = coach.get(base).json()["months"]
+    assert len(months) == n_rows + 1
+    assert months[-1]["revenue_goal_cents"] == 2_000_000
+
+
 def test_paid_leads_by_day_matches_full_funnel_scan(db, world):
     """The narrow paid-leads query must count exactly what the full funnel scan does,
     including opt-ins dated before their row (GHL import) and abandoned forms."""

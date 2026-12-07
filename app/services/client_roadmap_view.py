@@ -215,7 +215,9 @@ def build_view(
         .all()
     )
     by_index = {m.month_index: m for m in months}
-    month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else 0 for i in range(1, n + 1)]
+    # A month without a row yet (program extended, not re-synced) runs at the monthly goal.
+    goal = int(roadmap.target_monthly_revenue_cents or 0)
+    month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else goal for i in range(1, n + 1)]
 
     weeks = rm.build_weeks(start, n, end)
     week_rows = {
