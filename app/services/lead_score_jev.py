@@ -24,6 +24,7 @@ only calls Jev when the lead's text actually changed.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
@@ -33,7 +34,7 @@ from app.services.jev_feature import JevFeature, client_identity
 LOG = logging.getLogger(__name__)
 
 FEATURE = "lead_score"
-QUESTION_SET_VERSION = "lead-v1"
+QUESTION_SET_VERSION = "lead-v1.1"  # v1.1: state carries the "Lead facts" block (lead metadata)
 MODE_SETTING = "JEV_LEAD_SCORE_MODE"
 META_CACHE_KEY = "lead_score_jev"
 KIT = JevFeature(FEATURE, QUESTION_SET_VERSION, MODE_SETTING, META_CACHE_KEY)
@@ -57,8 +58,9 @@ def questions() -> Dict[str, Dict[str, Any]]:
 
     return {
         "intent": score(
-            "How ready is this prospect to buy a coaching program, based only on what they said "
-            "or what the coach recorded about them?",
+            "How ready is this prospect to buy a coaching program, based on what they said, what the "
+            "coach recorded about them, and the lead facts (how they came in, calls booked, attended "
+            "or missed, how recently they were active, the last call's outcome)?",
             INTENT_LEVELS,
         ),
         "open_objection": noul(
@@ -73,8 +75,86 @@ def mode() -> str:
     return KIT.mode()
 
 
-def build_state(client: Any, insight: Optional[Dict[str, Any]]) -> str:
-    """Plain-text state for Jev. Only what the lead or coach wrote; no contact fields."""
+def _age_bucket(then: Any, now: datetime) -> Optional[str]:
+    """Coarse buckets, so the state (and its cache hash) doesn't change every day."""
+    if not isinstance(then, datetime):
+        return None
+    if then.tzinfo is not None:
+        then = then.astimezone(timezone.utc).replace(tzinfo=None)
+    days = (now - then).days
+    for limit, label in ((3, "within 3 days"), (7, "within a week"), (14, "within 2 weeks"), (30, "within a month"), (90, "1-3 months ago")):
+        if days <= limit:
+            return label
+    return "over 3 months ago"
+
+
+def lead_facts(client: Any, insight: Optional[Dict[str, Any]], signals: Any = None,
+               now: Optional[datetime] = None) -> List[str]:
+    """Lead metadata as plain facts: stage, source, call history, recency, last call's outcome,
+    objections and follow-up. No contact fields, names, money amounts or exact dates."""
+    now = now or datetime.utcnow()
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    facts: List[str] = []
+    stage = getattr(client, "lifecycle_state", None)
+    stage = getattr(stage, "value", stage)
+    if stage:
+        facts.append(f"Pipeline stage: {str(stage).lower().replace('_', ' ')}")
+    channel = getattr(client, "source_channel", None)
+    if channel:
+        facts.append(f"Came in through: {channel}")
+    if signals is not None:
+        if getattr(signals, "application_submitted", False):
+            facts.append("Submitted a funnel application")
+        elif getattr(signals, "via_tracked_funnel", False):
+            facts.append("Opted in through a tracked funnel, no application")
+        facts.append(
+            f"Sales calls: {int(signals.sales_calls_booked)} booked, {int(signals.sales_calls_attended)} attended, "
+            f"{int(signals.no_shows)} missed"
+        )
+        tags = [t for t in (signals.insight_tags or []) if t]
+        if tags:
+            facts.append("Call insight tags: " + ", ".join(sorted(set(map(str, tags)))[:8]))
+    joined = _age_bucket(getattr(client, "opted_in_at", None) or getattr(client, "created_at", None), now)
+    if joined:
+        facts.append(f"Became a lead: {joined}")
+    active = _age_bucket(getattr(client, "last_activity_at", None), now)
+    if active:
+        facts.append(f"Last activity: {active}")
+    dc = insight.get("deal_context") if isinstance(insight, dict) and isinstance(insight.get("deal_context"), dict) else {}
+    if dc.get("call_type"):
+        facts.append(f"Last call type: {str(dc['call_type']).replace('_', ' ')}")
+    if dc.get("outcome"):
+        facts.append(f"Last call outcome: {str(dc['outcome']).replace('_', ' ')}")
+    objections = [o for o in (dc.get("objections") or []) if isinstance(o, dict)]
+    if objections:
+        facts.append("Objections on the last call: " + "; ".join(
+            f"{str(o.get('category') or 'other').replace('_', ' ')} ({'resolved' if o.get('resolved') else 'unresolved'})"
+            for o in objections[:6]
+        ))
+    for label, key in (("Why it didn't close", "why_not_closed"), ("Agreed next move", "next_move")):
+        v = str(dc.get(key) or "").strip()
+        if v:
+            facts.append(f"{label}: {v[:280]}")
+    fu = insight.get("lead_follow_up") if isinstance(insight, dict) and isinstance(insight.get("lead_follow_up"), dict) else {}
+    if fu:
+        facts.append("Follow-up date agreed on the call: " + ("yes" if fu.get("confirmed_on_call") else "no"))
+    return facts
+
+
+def build_state(client: Any, insight: Optional[Dict[str, Any]], signals: Any = None,
+                now: Optional[datetime] = None) -> str:
+    """Plain-text state for Jev: what the lead or coach wrote, then the lead facts. No contact fields."""
+    content = _written_state(client, insight)
+    facts = lead_facts(client, insight, signals, now)
+    if not content:
+        return ""  # facts alone are already scored by the deterministic factors
+    state = content + ("\n\nLead facts:\n" + "\n".join(f"- {f}" for f in facts) if facts else "")
+    return state[:MAX_STATE_CHARS]
+
+
+def _written_state(client: Any, insight: Optional[Dict[str, Any]]) -> str:
+    """What the lead or coach wrote (application answers, call summary, quotes, notes)."""
     parts: List[str] = []
     meta = client.meta if isinstance(getattr(client, "meta", None), dict) else {}
     prospect = meta.get("prospect") if isinstance(meta.get("prospect"), dict) else {}
@@ -98,7 +178,8 @@ def build_state(client: Any, insight: Optional[Dict[str, Any]]) -> str:
     notes = getattr(client, "notes", None)
     if isinstance(notes, str) and notes.strip():
         parts.append("Coach notes:\n" + notes.strip())
-    return "\n\n".join(parts)[:MAX_STATE_CHARS]
+    text = "\n\n".join(parts)[:MAX_STATE_CHARS]
+    return text if len(text) >= MIN_STATE_CHARS else ""
 
 
 def factors_from_answers(answers: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -134,6 +215,7 @@ def jev_factors_for(
     *,
     deterministic_score: int,
     allow_call: bool,
+    signals: Any = None,
 ) -> List[Dict[str, Any]]:
     """
     Jev factors to add to the score (empty unless mode is 'on'). Calls Jev only
@@ -143,8 +225,8 @@ def jev_factors_for(
     current = mode()
     if current == "off":
         return []
-    state = build_state(client, insight)
-    if len(state) < MIN_STATE_CHARS:
+    state = build_state(client, insight, signals)
+    if not state:
         return []
     state_hash = KIT.state_hash(state)
     answers = KIT.cached(client, state_hash)
