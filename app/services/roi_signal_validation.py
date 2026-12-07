@@ -650,12 +650,26 @@ _CONCRETE_OUTCOMES = (
 )
 
 
+# Not results: targets and plans ("a target of $10k months", "$500 expected in September"),
+# and the client paying the coach (down payments, deposits, enrolling).
+_NOT_A_RESULT = re.compile(
+    r"\b(?:expect(?:s|ed|ing)?|will (?:be|have|hit|reach|get|make|close)|plans?|planning|aims?|aiming|targets?|goal of|hopes?|hoping|wants?|"
+    r"wanting|would like|projected|on track to)\b|"
+    r"\b(?:down ?payment|deposit|installments?|payment plan|paid in full|enroll(?:ed|s)?|"
+    r"committed to the program|signed up for the program|project slot)\b",
+    re.IGNORECASE,
+)
+
+
 def is_sizeable_win(text: str) -> bool:
     """A quantified result (money, %, weight, clients, sales…) or a named life-size outcome.
 
-    Stricter than is_substantial_outcome, which also accepts bare verbs like "hit" or "up"."""
+    Stricter than is_substantial_outcome, which also accepts bare verbs like "hit" or "up".
+    Targets, plans and the client's own payments to the coach don't count."""
     t = (text or "").strip()
     if len(t) < 12:
+        return False
+    if _NOT_A_RESULT.search(t):
         return False
     if _SIZEABLE_PATTERNS.search(t):
         return True

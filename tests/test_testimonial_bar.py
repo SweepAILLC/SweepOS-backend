@@ -29,6 +29,7 @@ TERMS = offer_outcome_terms(LADDER)
         "Lost 12 lbs since starting",
         "Ran her first marathon",
         "Doubled his monthly revenue",
+        "Will closed 3 new clients this month",  # a name, not the future tense
     ],
 )
 def test_sizeable_wins(text):
@@ -43,6 +44,11 @@ def test_sizeable_wins(text):
         "Feels up about the next month",
         "Hit a good rhythm with content",
         "8 weeks into a 12-week package",  # time alone is not a result
+        "Another $500 payment expected in September",  # not happened yet
+        "She will hit $10k next month",
+        "He clearly stated a target of consistent $5-10k months",  # a goal, not a result
+        "Secured a project slot with a $500 down payment",  # paying the coach
+        "Committed to the program and made a $700 down payment via Affirm",
         "Short",
     ],
 )
