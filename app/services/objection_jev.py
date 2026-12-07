@@ -141,6 +141,35 @@ def _client(db: Session, org_id: Any, client_id: Any):
         return None
 
 
+def report_identity(db: Session, row: Any, client_id: Any):
+    """Client name/handle from the CRM plus every other call attendee as the coach side, so the
+    LLM's summaries ("Kai acknowledged Dana's budget") reach Jev as "Coach ... Client's"."""
+    from app.services.typesafe_client import Identity
+
+    base = client_identity(_client(db, row.org_id, client_id))
+    coach_names: List[str] = []
+    try:
+        from app.models.fathom_call_record import FathomCallRecord
+
+        rec_id = getattr(row, "fathom_call_record_id", None)
+        rec = (
+            db.query(FathomCallRecord)
+            .filter(FathomCallRecord.id == rec_id, FathomCallRecord.org_id == row.org_id)
+            .first()
+            if rec_id
+            else None
+        )
+        client_lower = {str(n).lower() for n in base.client_names}
+        for a in (rec.attendees_json if rec is not None and isinstance(rec.attendees_json, list) else []):
+            name = (a.get("name") or a.get("display_name")) if isinstance(a, dict) else None
+            if name and str(name).lower() not in client_lower:
+                coach_names.append(str(name))
+    except Exception:
+        LOG.exception("objection_jev: attendee lookup failed")
+    return Identity(client_names=list(base.client_names), coach_names=list(base.coach_names) + coach_names,
+                    other_terms=list(base.other_terms))
+
+
 def themes_for_report(db: Session, row: Any, client_id: Any) -> List[Optional[Tuple[str, str]]]:
     """One entry per report_json.objection_handling_audit.objections item: the category theme
     to use in place of the word-hash key, or None. Always None outside mode on. Never raises."""
@@ -164,7 +193,7 @@ def themes_for_report(db: Session, row: Any, client_id: Any) -> List[Optional[Tu
             answers = cache.get(h) if isinstance(cache.get(h), dict) else None
             if answers is None:
                 if identity is None:
-                    identity = client_identity(_client(db, row.org_id, client_id))
+                    identity = report_identity(db, row, client_id)
                 answers = KIT.ask(state, questions(), org_id=row.org_id, identity=identity,
                                   subject_id=f"{row.id}:{i}")
                 if answers is None:

@@ -161,3 +161,16 @@ def test_partner_objections_share_one_theme_when_on(db, m):
         assert [k for k in keys if not k.startswith("cat:")]  # the unclear one kept its hash key
     else:
         assert len(themes) == 3 and not any(k.startswith("cat:") for k in keys)
+
+
+def test_report_identity_redacts_client_and_coach():
+    from app.services.typesafe_client import redact_identity
+
+    client = SimpleNamespace(first_name="Jahdia", last_name="Smith", instagram=None)
+    rec = SimpleNamespace(attendees_json=[{"name": "Kai Louie-Badua"}, {"name": "Jahdia Smith"}])
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.side_effect = [client, rec]
+    row = SimpleNamespace(org_id=uuid.uuid4(), fathom_call_record_id=uuid.uuid4())
+    ident = oj.report_identity(db, row, uuid.uuid4())
+    text = redact_identity("Summary: Kai acknowledged Jahdia's limited funds.", ident)
+    assert "Kai" not in text and "Jahdia" not in text and "Coach acknowledged Client's" in text
