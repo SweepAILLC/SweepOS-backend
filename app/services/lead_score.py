@@ -22,7 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
-from app.models.client import Client, PRE_PAYMENT_LIFECYCLE_STATES
+from app.models.client import Client, PRE_PAYMENT_LIFECYCLE_STATES, lifecycle_state_in
 
 HIGH_THRESHOLD = 70
 MEDIUM_THRESHOLD = 40
@@ -255,7 +255,7 @@ def rescore_stale_leads_all_orgs(db: Session, *, now: Optional[datetime] = None,
     stale = (
         db.query(Client)
         .filter(
-            Client.lifecycle_state.in_(list(PRE_PAYMENT_LIFECYCLE_STATES)),
+            lifecycle_state_in(*PRE_PAYMENT_LIFECYCLE_STATES),
             (Client.lead_score_at.is_(None)) | (Client.lead_score_at < cutoff),
         )
         .limit(batch)

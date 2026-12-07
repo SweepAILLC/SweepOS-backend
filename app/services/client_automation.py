@@ -25,6 +25,7 @@ from app.models.client import (
     LEAD_PIPELINE_LIFECYCLE_STATES,
     LEGACY_LIFECYCLE_ALIASES,
     PRE_PAYMENT_LIFECYCLE_STATES,
+    lifecycle_state_in,
 )
 
 DEFAULT_FOLLOW_UP_DAYS = 7
@@ -665,7 +666,7 @@ def sweep_expired_follow_ups_all_orgs(db: Session, *, now: Optional[datetime] = 
     """
     candidates = (
         db.query(Client)
-        .filter(Client.lifecycle_state.in_([LifecycleState.ENGAGED, LifecycleState.NO_SHOW]))
+        .filter(lifecycle_state_in(LifecycleState.ENGAGED, LifecycleState.NO_SHOW))
         .all()
     )
     changed = 0

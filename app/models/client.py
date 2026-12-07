@@ -97,6 +97,17 @@ PRE_PAYMENT_LIFECYCLE_STATES = frozenset(
     }
 )
 
+def lifecycle_state_in(*states: "LifecycleState"):
+    """
+    Case-insensitive lifecycle filter. Older rows carry lowercase labels
+    (cold_lead) while the ORM binds UPPERCASE (COLD_LEAD), so a plain
+    Client.lifecycle_state.in_(...) silently skips the lowercase rows.
+    """
+    from sqlalchemy import String, cast
+
+    return func.lower(cast(Client.lifecycle_state, String)).in_([s.value for s in states])
+
+
 # Stages that show follow-up urgency bars and receive lead call-insight rules.
 LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
 

@@ -148,3 +148,21 @@ def test_scores_persist_for_leads_only(db):
     assert apply_scores(db, org.id, [lead, active]) == 1
     assert lead.lead_score == 20  # paid 5 + active in last 3 days 15
     assert active.lead_score is None
+
+
+def test_rescore_pass_includes_legacy_lowercase_rows(db):
+    """Older rows store 'cold_lead' lowercase; the ORM binds 'COLD_LEAD'. Both must be scored."""
+    from sqlalchemy import text
+
+    from app.models.client import Client, LifecycleState
+    from app.services.lead_score import rescore_stale_leads_all_orgs
+
+    org, _ = _org(db)
+    upper = _client(db, org, LifecycleState.COLD_LEAD)
+    lower = _client(db, org, LifecycleState.COLD_LEAD)
+    db.execute(text("UPDATE clients SET lifecycle_state = 'cold_lead'::lifecyclestate WHERE id = :id"), {"id": lower.id})
+    db.expire_all()
+    with __import__("unittest.mock").mock.patch.object(db, "commit", db.flush):
+        rescore_stale_leads_all_orgs(db, batch=100000)
+    scored = {c.id: c.lead_score for c in db.query(Client).filter(Client.id.in_([upper.id, lower.id]))}
+    assert scored[upper.id] is not None and scored[lower.id] is not None
