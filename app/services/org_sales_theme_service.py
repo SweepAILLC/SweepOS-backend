@@ -263,11 +263,16 @@ def record_from_completed_call_library_report(
     max_clients = int(getattr(settings, "ORG_SALES_THEME_MAX_CONTRIBUTING_CLIENTS", 500) or 500)
     max_samples = int(getattr(settings, "ORG_SALES_THEME_MAX_SAMPLE_QUOTES", 8) or 8)
 
+    # JEV_OBJECTIONS_MODE=on: objections Jev places in a category share one "cat:<category>"
+    # theme; the rest keep the word-hash key (objection_jev.py).
+    from app.services.objection_jev import themes_for_report
+
+    jev_themes = themes_for_report(db, row, client_id)
+    dict_items = [item for item in objections if isinstance(item, dict)]
+
     seen_keys: Set[str] = set()
-    for item in objections:
-        if not isinstance(item, dict):
-            continue
-        parsed = theme_key_and_label_from_clip(
+    for idx, item in enumerate(dict_items):
+        parsed = (jev_themes[idx] if idx < len(jev_themes) else None) or theme_key_and_label_from_clip(
             {
                 "quote": item.get("quote") or item.get("surface_quote"),
                 "label": item.get("objection_label"),

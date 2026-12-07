@@ -299,6 +299,7 @@ class Settings(BaseSettings):
     JEV_PICKER_MODE: str = "off"
     JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score
     JEV_TESTIMONIAL_MODE: str = "off"  # Jev decides the testimonial chip (testimonial_jev.py)
+    JEV_OBJECTIONS_MODE: str = "off"  # Jev category keys for sales call objection themes (objection_jev.py)
     JEV_SHADOW_SAMPLE_RATE: float = 1.0
     # Compliance gate (Jev PRD issue 1): no data goes to TypeSafe until the vendor and legal
     # checklist is signed off and this is set true. Applies to every JEV_*_MODE, shadow included.
