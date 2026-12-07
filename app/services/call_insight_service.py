@@ -26,8 +26,11 @@ from app.services.roi_signal_validation import (
     apply_roi_validation,
     client_has_expansion_win_basis,
     merge_client_roi_meta,
+    insight_win_texts,
     normalize_display_tags_for_client,
+    offer_outcome_terms,
     quote_in_transcript,
+    evaluate_testimonial_bar,
     upsell_referral_testimonial_gate_bypass,
     _insight_wins_are_substantial,
 )
@@ -285,9 +288,14 @@ def _resolve_client_board_tags(
     fallback_tags: Optional[List[str]] = None,
     pipe: Optional[Dict[str, Any]] = None,
     recent_insights: Optional[List[ClientCallInsight]] = None,
+    offer_terms: Optional[set] = None,
 ) -> List[str]:
     """
     Kanban/drawer tag chips: merge persisted summary, latest insight tags, and win-based testimonial.
+
+    The testimonial chip is decided last by the testimonial bar (repeated sizeable wins, at least
+    half tied to the core offer's promise; see roi_signal_validation.evaluate_testimonial_bar).
+    offer_terms: the org's offer outcome words, when the caller already resolved them.
     """
     stored = [str(t).lower().strip() for t in (stored_tags or []) if str(t).strip()]
     fb = [str(t).lower().strip() for t in (fallback_tags or []) if str(t).strip()]
@@ -298,13 +306,47 @@ def _resolve_client_board_tags(
         pipe = _lead_pipeline_snapshot(db, org_id, client.id)
     bypass = upsell_referral_testimonial_gate_bypass(client)
     win_basis = client_has_expansion_win_basis(client)
-    return normalize_display_tags_for_client(
+    tags = normalize_display_tags_for_client(
         _lifecycle_str(client),
         pipe,
         merged,
         testimonial_gate_bypass=bypass,
         has_expansion_win_basis=win_basis,
     )
+    if _lifecycle_str(client).lower().strip() in TESTIMONIAL_ELIGIBLE_LIFECYCLES:
+        if offer_terms is None:
+            offer_terms = offer_outcome_terms(resolve_org_offer_ladder(db, org_id))
+        rows = recent_insights if recent_insights is not None else _recent_complete_insights(db, org_id, client.id)
+        evidence = evaluate_testimonial_bar(_client_win_texts(client, rows), offer_terms)
+        tags = [t for t in tags if t != "testimonial"]
+        if evidence["worthy"]:
+            tags.insert(0, "testimonial")
+    return tags
+
+
+def _recent_complete_insights(db: Session, org_id: uuid.UUID, client_id: uuid.UUID, limit: int = 6) -> List[ClientCallInsight]:
+    return (
+        db.query(ClientCallInsight)
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.client_id == client_id,
+            ClientCallInsight.status == "complete",
+        )
+        .order_by(desc(ClientCallInsight.computed_at))
+        .limit(limit)
+        .all()
+    )
+
+
+def _client_win_texts(client: Client, rows: List[ClientCallInsight]) -> List[str]:
+    """Win statements from the client's recent call insights plus the best testimonial quote on record."""
+    texts: List[str] = []
+    for r in rows or []:
+        texts.extend(insight_win_texts(r.insight_json))
+    roi = (client.meta or {}).get("roi_state") if isinstance(client.meta, dict) else None
+    if isinstance(roi, dict) and str(roi.get("testimonial_best_quote") or "").strip():
+        texts.append(str(roi["testimonial_best_quote"]).strip())
+    return texts
 
 
 def _batch_fallback_opportunity_tags(
@@ -1098,6 +1140,7 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
     client_by_id = {c.id: c for c in clients}
     fallback_map = _batch_fallback_opportunity_tags(db, org_id, client_ids)
     pipes = _batch_lead_pipeline_snapshots(db, org_id, client_ids)
+    offer_terms = offer_outcome_terms(resolve_org_offer_ladder(db, org_id))
     # 6 latest complete insights per client, one query (testimonial chip check).
     ranked = (
         db.query(
@@ -1139,6 +1182,7 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
             fallback_tags=fb_tags,
             pipe=pipes.get(cid),
             recent_insights=recent_by_cid.get(cid, []),
+            offer_terms=offer_terms,
         )
         headline = (summ.headline or "")[:120] if summ else ""
         out[str(cid)] = {"tags": tags, "headline": headline}
