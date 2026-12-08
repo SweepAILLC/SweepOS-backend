@@ -67,7 +67,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.10.0",
+    "version": "1.11.0",
     "protocolVersion": "2025-03-26",
 }
 
@@ -125,7 +125,7 @@ TOOLS = [
                 "query": {"type": "string", "description": "Search name, email, or phone"},
                 "lifecycle_state": {
                     "type": "string",
-                    "description": "cold_lead | nurturing | qualified | booked | active | offboarding | dead",
+                    "description": "cold_lead | engaged | booked | no_show | active | offboarding | dead",
                 },
                 "source_channel": {"type": "string", "enum": ["organic", "paid"]},
                 "funnel_id": {"type": "string", "description": "Funnel UUID (from list_funnels)"},
@@ -163,20 +163,22 @@ TOOLS = [
     {
         "name": "get_marketing_intel",
         "description": (
-            "Primary Marketing Intel package for autonomous content ideation. Includes sales signals "
-            "(objection themes, struggles, wins, testimonial stories, prospect voice), operator knowledge "
-            "(objections/closings/reframes), sales playbook paragraphs, ICP/offer ladder, last drafted "
-            "TOF/MOF/BOF content bundle (if any), and content-ideation guidance. Prefer this tool first "
-            "when drafting short-form content from real sales data. Pair with get_instagram_performance "
-            "for pattern trends and top/underperformer posts with Instagram permalinks + metrics."
+            "Primary Marketing Intel package for content ideation: newest sales signals (objection "
+            "themes, struggles, wins, testimonial stories, prospect voice), operator knowledge, sales "
+            "playbook, ICP/offer ladder, and the drafted TOF/MOF/BOF ideas as titles + hooks. Call first "
+            "when drafting content from real sales data (with include_sop=true). Full lists: "
+            "get_org_sales_signals, get_marketing_ideas; post performance: get_instagram_performance."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include_sop": {
                     "type": "boolean",
-                    "default": True,
-                    "description": "Include content ideation SOP / marketing guidance text",
+                    "default": False,
+                    "description": (
+                        "Include the content ideation SOP / marketing guidance text (~3k tokens). "
+                        "Set true when drafting content; leave off for analysis."
+                    ),
                 },
             },
         },
@@ -184,8 +186,8 @@ TOOLS = [
     {
         "name": "get_marketing_ideas",
         "description": (
-            "Latest drafted Marketing Intel ideas only (TOF / MOF / BOF concepts: title, hook, bullets, "
-            "why_for_icp). Lighter than get_marketing_intel when you only need the content_bundle. "
+            "Latest drafted Marketing Intel ideas in full (TOF / MOF / BOF concepts: title, hook, "
+            "bullets, why_for_icp, funnel path). get_marketing_intel carries only titles + hooks. "
             "Cross-check hooks against get_instagram_performance top_posts / underperformers."
         ),
         "inputSchema": {"type": "object", "properties": {}},
@@ -195,9 +197,17 @@ TOOLS = [
         "description": (
             "Raw org sales signals mined from calls: recurring objection themes, recent insights "
             "(objection quotes, struggles, wins, stories, resonated/avoid phrasing), active-client "
-            "friction, and meeting summary excerpts."
+            "friction, and meeting summary excerpts. Newest first; page the insight lists with "
+            "limit/offset."
         ),
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 8, "minimum": 1, "maximum": 40,
+                          "description": "Insights per page (active-client insights and meeting summaries scale with it)"},
+                "offset": {"type": "integer", "default": 0, "minimum": 0},
+            },
+        },
     },
     {
         "name": "list_org_sales_themes",
@@ -219,11 +229,7 @@ TOOLS = [
                     "type": "string",
                     "enum": ["objection", "question", "all"],
                     "default": "all",
-                    "description": (
-                        "Narrow to \"objection\" (reasons someone hesitated to buy) or "
-                        "\"question\" (genuine client confusion, not objections). Default "
-                        "\"all\" returns both kinds mixed, matching prior behavior."
-                    ),
+                    "description": "objection = why someone hesitated; question = genuine confusion",
                 },
             },
         },
@@ -231,13 +237,11 @@ TOOLS = [
     {
         "name": "get_org_intelligence_profile",
         "description": (
-            "Org Intelligence bank: business context (business description, target audience/ICP, "
-            "unique selling proposition, coaching style, marketing strategy/channels), sales approach "
-            "(framework + tactics), pipeline priorities, brand voice, and the configured offer ladder "
-            "with pricing — plus call-derived signals (objections, wins, stories, themes), which are "
-            "always populated even when the org hasn't filled in the Intelligence tab. Call this for "
-            "insight into the org's offer and business context before advising on positioning, "
-            "pricing, or strategy; if intelligence_profile is empty, use signals instead of stopping."
+            "Org Intelligence bank: business context, ICP, USP, coaching style, sales approach, brand"
+            " voice, pipeline priorities and the offer ladder with pricing, plus compact call-derived"
+            " signals (full lists: get_org_sales_signals). Use before advising on positioning, "
+            "pricing or strategy; if intelligence_profile is empty, use the signals instead of "
+            "stopping."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -277,12 +281,10 @@ TOOLS = [
     {
         "name": "get_terminal_dashboard",
         "description": (
-            "SweepOS Terminal dashboard. DEFAULT mode='overview' is fast (summary, monthly_trends, "
-            "appointments, failed_payments) and should be preferred. Use mode='full' or an explicit "
-            "sections list only when you need finances/stripe/calendar/leads. If the response has "
-            "incomplete_sections or partial=true, retry those sections only — do not re-fetch everything. "
-            "For KPI Command Center funnel metrics (outreach, bookings, show-up, close rates), use "
-            "get_kpi_snapshot / get_kpi_monthly_rollups / get_kpi_trends instead."
+            "SweepOS Terminal dashboard. mode=overview (default, fast: summary, monthly trends, "
+            "appointments, failed payments); mode=full or sections for "
+            "finances/stripe/calendar/leads. If partial=true, re-fetch only incomplete_sections. For "
+            "KPI funnel metrics use get_kpi_snapshot / get_kpi_monthly_rollups / get_kpi_trends."
         ),
         "inputSchema": {
             "type": "object",
@@ -398,11 +400,10 @@ TOOLS = [
     {
         "name": "get_scale_readiness",
         "description": (
-            "Scale Planner verdict for the org's paid ads: break-even ROAS (fixed + variable costs), "
-            "gap above break-even, runway months from cash reserves, bulk / hold / cut verdict, and a "
-            "recommended daily spend sized so a worst-case month stays inside the reserve cushion. "
-            "Uses the last 8 complete weeks of paid spend and cash. Owners/admins only. Cite the "
-            "numbers it returns; if configured is false, ask the owner to fill in Business economics."
+            "Scale Planner verdict for paid ads (last 8 complete weeks): break-even ROAS, gap above "
+            "break-even, runway months from cash reserves, bulk / hold / cut verdict and a "
+            "recommended daily spend. Owners/admins only. Cite its numbers; if configured=false, ask "
+            "the owner to fill in Business economics."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -410,9 +411,8 @@ TOOLS = [
         "name": "get_pipeline_grid",
         "description": (
             "Pipeline Grid view: every client card with contact, lifecycle stage, channel tag "
-            "(organic/paid), source funnel, UTM (source/medium/campaign/term/content), funnel "
-            "metadata (quiz + opt-in answers), and latest sales-call booking status "
-            "(booked | not_yet | closed | canceled | no_show) with booking_at. Filter to answer "
+            "(organic/paid), source funnel, UTM (source/medium/campaign/term/content), funnel quiz + "
+            "opt-in answers, and latest sales-call booking status with booking_at. Filter to answer "
             "questions like 'which paid leads from funnel X haven't booked yet'."
         ),
         "inputSchema": {
@@ -421,7 +421,7 @@ TOOLS = [
                 "query": {"type": "string", "description": "Search name, email, or phone"},
                 "lifecycle_state": {
                     "type": "string",
-                    "description": "cold_lead | nurturing | qualified | booked | active | offboarding | dead",
+                    "description": "cold_lead | engaged | booked | no_show | active | offboarding | dead",
                 },
                 "source_channel": {"type": "string", "enum": ["organic", "paid"]},
                 "funnel_id": {"type": "string", "description": "Funnel UUID (from list_funnels)"},
@@ -431,7 +431,7 @@ TOOLS = [
                     "default": True,
                     "description": "Include flattened funnel quiz/opt-in answers per client",
                 },
-                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
+                "limit": {"type": "integer", "default": 40, "minimum": 1, "maximum": 500},
             },
         },
     },
@@ -517,10 +517,9 @@ TOOLS = [
     {
         "name": "update_funnel_ad_spend",
         "description": (
-            "WRITE. Set one week's ad spend + creative-velocity counts for a funnel (same as the "
-            "'Log spend & ads' popover). amount_usd=0 with no counts clears the week. Requires the "
-            "org to have enabled automated scorecard writes, and the connection to hold the "
-            "'funnels:write' scope."
+            "WRITE. Set one week's ad spend + creative-velocity counts for a funnel (same as the 'Log"
+            " spend & ads' popover). amount_usd=0 with no counts clears the week. Gated: "
+            "funnels:write scope + org write opt-in."
         ),
         "inputSchema": {
             "type": "object",
@@ -540,8 +539,7 @@ TOOLS = [
             "WRITE. Hand-edit one count row of the Funnels scorecard grid for one week (visitors, "
             "leads, booked_calls, calls_on_calendar, live_calls, deals_closed, or cash_collected). "
             "value=null reverts the cell to the computed number. For ad spend / ads / angles, use "
-            "update_funnel_ad_spend instead. Requires the org to have enabled automated scorecard "
-            "writes, and the connection to hold the 'funnels:write' scope."
+            "update_funnel_ad_spend instead. Gated: funnels:write scope + org write opt-in."
         ),
         "inputSchema": {
             "type": "object",
@@ -693,11 +691,9 @@ TOOLS = [
     {
         "name": "get_instagram_top_posts",
         "description": (
-            "Top Instagram posts by engagement rate, each with instagram_url and numerical metrics. "
-            "Identify posts by instagram_url (permalink) — captions are edited/truncated/duplicated "
-            "and are display-only, never a reliable identifier. Response includes last_synced_at so "
-            "you can tell the user how current the numbers are. Optionally filter by format_bucket "
-            "(reel|carousel|image|video) or theme_key."
+            "Top Instagram posts by engagement rate, each with instagram_url and metrics, plus "
+            "last_synced_at. Cite posts by instagram_url, not caption. Optional format_bucket "
+            "(reel|carousel|image|video) or theme_key filter."
         ),
         "inputSchema": {
             "type": "object",
@@ -712,10 +708,9 @@ TOOLS = [
     {
         "name": "get_instagram_underperforming_posts",
         "description": (
-            "Lowest-engagement Instagram posts in the window, each with instagram_url and numerical "
-            "metrics. Identify posts by instagram_url (permalink), not caption — captions are "
-            "display-only and can be edited/truncated/duplicated. Response includes last_synced_at. "
-            "Use with get_instagram_top_posts to contrast winners vs underperformers."
+            "Lowest-engagement Instagram posts in the window, each with instagram_url and metrics, "
+            "plus last_synced_at. Cite posts by instagram_url, not caption. Contrast with "
+            "get_instagram_top_posts."
         ),
         "inputSchema": {
             "type": "object",
@@ -884,22 +879,19 @@ TOOLS = [
     {
         "name": "owner_list_organizations",
         "description": (
-            "SYSTEM OWNER ONLY. List every organization on the platform with headline stats: "
-            "user/client/funnel counts, cash collected (last 30d, previous 30d, all-time), MRR, "
-            "and activity (online now, active seconds last 7d/30d). Use to find which org_id to "
-            "drill into with the other owner_* tools. Returns a permission error for non-system-owner callers."
+            "Owner only. List every organization on the platform with headline stats: "
+            "user/client/funnel counts, cash collected (last 30d, previous 30d, all-time), MRR, and "
+            "activity (online now, active seconds last 7d/30d). Use to find which org_id to drill "
+            "into with the other owner_* tools."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "owner_get_organization_dashboard",
         "description": (
-            "SYSTEM OWNER ONLY. Full performance dashboard for one organization — the same data as "
-            "the internal owner org-dashboard view: client pipeline counts by lifecycle stage, funnel "
-            "conversion metrics, Stripe MRR/ARR/subscriptions, cash collected (since onboarding, "
-            "all-time, manual, combined), Terminal-style KPI summary (cash/MRR/AOV/close rate/show-up "
-            "rate for the given range), 30-day growth signals (show-up/close rate, calls booked, "
-            "active-client cohort), and this org's LLM API usage/cost for the last 30 days."
+            "Owner only. One org's full dashboard: pipeline counts by stage, funnel conversion, "
+            "Stripe MRR/ARR/subscriptions, cash collected, Terminal-style KPI summary for the range, "
+            "30-day growth signals and LLM usage/cost."
         ),
         "inputSchema": {
             "type": "object",
@@ -926,9 +918,9 @@ TOOLS = [
     {
         "name": "owner_get_organization_kpi_snapshot",
         "description": (
-            "SYSTEM OWNER ONLY. Detailed KPI Command Center snapshot for one organization: cards "
-            "(outreach, calls booked/taken, closes, cash collected, rates), daily series, and "
-            "bottleneck/decline flags, for a given date range."
+            "Owner only. Detailed KPI Command Center snapshot for one organization: cards (outreach, "
+            "calls booked/taken, closes, cash collected, rates), daily series, and bottleneck/decline"
+            " flags, for a given date range."
         ),
         "inputSchema": {
             "type": "object",
@@ -946,9 +938,9 @@ TOOLS = [
     {
         "name": "owner_get_organization_shared_space",
         "description": (
-            "SYSTEM OWNER ONLY. Read the consulting-portal shared-space pad(s) for one organization "
-            "— the collaborative notes/doc shared between the coach and their client-facing portal. "
-            "Returns all pads (title + content + revision) unless pad_id narrows to one."
+            "Owner only. Read the consulting-portal shared-space pad(s) for one organization — the "
+            "collaborative notes/doc shared between the coach and their client-facing portal. Returns"
+            " all pads (title + content + revision) unless pad_id narrows to one."
         ),
         "inputSchema": {
             "type": "object",
@@ -962,8 +954,8 @@ TOOLS = [
     {
         "name": "owner_get_llm_usage_timeseries",
         "description": (
-            "SYSTEM OWNER ONLY. Daily estimated LLM API cost/usage over time — platform-wide (omit "
-            "org_id) or for one organization (pass org_id): calls, tokens, and estimated cost in USD."
+            "Owner only. Daily estimated LLM API cost/usage over time — platform-wide (omit org_id) "
+            "or for one organization (pass org_id): calls, tokens, and estimated cost in USD."
         ),
         "inputSchema": {
             "type": "object",
@@ -977,17 +969,94 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "get_messaging_matrix",
+        "description": (
+            "The org's Messaging Matrix: angles found in its transcribed Instagram posts and Meta "
+            "ads, each scored 0-100 vs the org's own content (organic_score, paid_score, "
+            "overall_score; 50 = average) with sample counts and reasoning. Use to answer 'what "
+            "messaging works' and to pick angles to recreate. Consulting tier."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "enum": ["organic", "paid"], "description": "Rank by one channel's score"},
+                "awareness_stage": {
+                    "type": "string",
+                    "enum": ["unaware", "problem_aware", "solution_aware", "product_aware", "most_aware"],
+                },
+                "min_samples": {"type": "integer", "default": 1, "minimum": 0, "maximum": 50},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "get_messaging_angle",
+        "description": (
+            "One Messaging Matrix angle with its evidence: every tagged post or ad, the verbatim "
+            "quote that carries the angle, its item score, metrics, and Instagram URL. Also returns "
+            "the latest Recreate draft if one exists. Get angle_id from get_messaging_matrix."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"angle_id": {"type": "string", "description": "Angle UUID"}},
+            "required": ["angle_id"],
+        },
+    },
+    {
+        "name": "recreate_messaging_angle",
+        "description": (
+            "Draft three new hooks, a script outline and a CTA that reuse a proven angle, built from "
+            "the angle's two best transcripts. Saved on the angle as an unapproved draft "
+            "(approved=false); nothing is posted or launched. Org admins/owners only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "angle_id": {"type": "string", "description": "Angle UUID"},
+                "channel": {"type": "string", "enum": ["organic", "paid"], "default": "organic"},
+            },
+            "required": ["angle_id"],
+        },
+    },
 ]
+
+# Payments/MRR, Meta Ads, call transcripts, Instagram posts + transcripts, EOD write.
+from app.mcp.extra_tools import (  # noqa: E402  (after TOOLS so extra_tools can import helpers lazily)
+    EXTRA_TOOL_NAMES,
+    EXTRA_TOOLS,
+    EXTRA_WRITE_TOOLS,
+    run_extra_tool,
+)
+
+TOOLS.extend(EXTRA_TOOLS)
+
+# Sales Data (sales dashboard, call audits), Meta Ads drill-downs, Content Engine survey and
+# funnel snapshots (read + model + gated save).
+from app.mcp.growth_tools import (  # noqa: E402
+    GROWTH_TOOL_NAMES,
+    GROWTH_TOOLS,
+    GROWTH_WRITE_TOOLS,
+    run_growth_tool,
+)
+
+TOOLS.extend(GROWTH_TOOLS)
 
 
 # Tool annotations: ChatGPT (and Claude) skip the write-confirmation prompt for read-only
-# tools. Everything is read-only except send_client_email (emails a real client) and the
-# two funnel-scorecard write tools (mutate scorecard numbers; gated by org opt-in + scope).
-_WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"}
+# tools. Everything is read-only except send_client_email (emails a real client), the
+# two funnel-scorecard write tools and the EOD write tool (mutate numbers; gated by org
+# opt-in + the funnels:write scope).
+# recreate_messaging_angle only saves an unapproved draft inside SweepOS: a write (so
+# clients confirm, and it spends LLM budget) but not open-world.
+_WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"} | EXTRA_WRITE_TOOLS
+# save_funnel_snapshot stores a what-if model inside SweepOS (gated like the scorecard
+# writes) but reaches nothing outside it, so it is a draft-style write too.
+_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS
 for _tool in TOOLS:
+    # No "title": it only repeated the name and cost ~1.5k tokens across the list.
     _tool["annotations"] = {
-        "title": _tool["name"].replace("_", " ").capitalize(),
-        "readOnlyHint": _tool["name"] not in _WRITE_TOOLS,
+        "readOnlyHint": _tool["name"] not in _WRITE_TOOLS | _DRAFT_WRITE_TOOLS,
         "destructiveHint": False,
         "openWorldHint": _tool["name"] in _WRITE_TOOLS,
     }
@@ -1032,9 +1101,13 @@ def _auth_context(request: Request) -> Optional[dict]:
 
 
 def _text_result(payload: Any) -> dict:
-    text = payload if isinstance(payload, str) else json.dumps(payload, default=str)
-    if len(text) > 140_000:
-        text = text[:140_000] + "\n…[truncated]"
+    """Wrap a payload as MCP text content. Compact JSON; the size budget is applied at
+    tools/call (app.mcp.budget.fit_result), which shortens lists while keeping valid JSON."""
+    from app.mcp.budget import dumps
+
+    text = payload if isinstance(payload, str) else dumps(payload)
+    if len(text) > 2_000_000:  # memory guard only; fit_result brings it under budget
+        text = text[:2_000_000]
     return {"content": [{"type": "text", "text": text}]}
 
 
@@ -1162,6 +1235,30 @@ def _require_funnel_write_access(db: Session, org_id: uuid.UUID, auth_ctx: Optio
     return None
 
 
+def _page_sales_signals(signals: Any, args: dict) -> Any:
+    """Page the three long lists of the sales-signals payload (newest first)."""
+    if not isinstance(signals, dict):
+        return signals
+    try:
+        limit = max(1, min(40, int(args.get("limit") or 8)))
+        offset = max(0, int(args.get("offset") or 0))
+    except (TypeError, ValueError):
+        limit, offset = 8, 0
+    sizes = {"insights": limit, "active_client_insights": max(1, (limit * 3) // 4), "meeting_summaries": max(1, limit // 2)}
+    out = dict(signals)
+    paging: dict = {}
+    for key, size in sizes.items():
+        rows = signals.get(key)
+        if not isinstance(rows, list):
+            continue
+        start = (offset * size) // limit
+        out[key] = rows[start:start + size]
+        paging[key] = {"returned": len(out[key]), "total": len(rows), "offset": start}
+    nxt = offset + limit
+    out["paging"] = {**paging, "next_offset": nxt if any(p["offset"] + p["returned"] < p["total"] for p in paging.values()) else None}
+    return out
+
+
 def _run_tool(
     name: str,
     arguments: dict,
@@ -1172,6 +1269,10 @@ def _run_tool(
     auth_ctx: Optional[dict] = None,
 ) -> dict:
     args = arguments or {}
+    if name in EXTRA_TOOL_NAMES:
+        return run_extra_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in GROWTH_TOOL_NAMES:
+        return run_growth_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_connection_context":
         from app.models.organization import Organization
         from app.models.user import User
@@ -1227,7 +1328,7 @@ def _run_tool(
                 funnel_id=funnel_id,
                 booking_status=args.get("booking_status"),
                 include_answers=True if include_answers is None else bool(include_answers),
-                limit=int(args.get("limit") or 100),
+                limit=int(args.get("limit") or 40),
             )
         )
     if name in FUNNEL_TEAM_TOOLS:
@@ -1237,6 +1338,8 @@ def _run_tool(
         if denial:
             return denial
         return _run_funnel_write_tool(name, args, org_id, db, user_id=user_id)
+    if name in MESSAGING_MATRIX_TOOLS:
+        return _run_messaging_matrix_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_client_profile":
         cid = args.get("client_id")
         if not cid:
@@ -1256,7 +1359,7 @@ def _run_tool(
     if name == "get_marketing_intel":
         include_sop = args.get("include_sop")
         if include_sop is None:
-            include_sop = True
+            include_sop = False
         return _text_result(
             get_marketing_intel_bootstrap_for_mcp(
                 db,
@@ -1266,7 +1369,7 @@ def _run_tool(
             )
         )
     if name == "get_org_sales_signals":
-        return _text_result(get_org_sales_signals_for_mcp(db, org_id))
+        return _text_result(_page_sales_signals(get_org_sales_signals_for_mcp(db, org_id), args))
     if name == "list_org_sales_themes":
         return _text_result(
             list_org_sales_themes_for_mcp(
@@ -1278,7 +1381,12 @@ def _run_tool(
             )
         )
     if name == "get_org_intelligence_profile":
-        return _text_result(get_org_intelligence_for_mcp(db, org_id, user_id=user_id))
+        from app.services.marketing_intel_bundle import compact_sales_signals
+
+        intel = get_org_intelligence_for_mcp(db, org_id, user_id=user_id)
+        if isinstance(intel.get("signals"), dict):
+            intel["signals"] = compact_sales_signals(intel["signals"])
+        return _text_result(intel)
     if name == "search_sales_clips":
         return _text_result(
             search_sales_clips_for_mcp(
@@ -1853,6 +1961,61 @@ def _run_funnel_team_tool(
     return _text_result({"error": f"Unknown tool: {name}"})
 
 
+MESSAGING_MATRIX_TOOLS = {"get_messaging_matrix", "get_messaging_angle", "recreate_messaging_angle"}
+
+
+def _run_messaging_matrix_tool(
+    name: str,
+    args: dict,
+    org_id: uuid.UUID,
+    db: Session,
+    *,
+    user_id: Optional[uuid.UUID] = None,
+    auth_ctx: Optional[dict] = None,
+) -> dict:
+    """Messaging Matrix tools. Org comes from the MCP token, never from arguments."""
+    from app.services import messaging_matrix_service as mm
+    if not mm.org_has_matrix_access(db, org_id):
+        return _text_result(
+            {"error": "consulting_tier_required", "message": "The Messaging Matrix is available on consulting tiers."}
+        )
+    if name == "get_messaging_matrix":
+        channel = args.get("channel") if args.get("channel") in ("organic", "paid") else None
+        return _text_result(
+            mm.list_matrix(
+                db,
+                org_id,
+                channel=channel,
+                awareness_stage=args.get("awareness_stage") or None,
+                min_samples=max(0, min(int(args.get("min_samples") or 1), 50)),
+                limit=max(1, min(int(args.get("limit") or 20), 100)),
+            )
+        )
+    try:
+        angle_id = _uuid_arg(args, "angle_id")
+    except ValueError:
+        angle_id = None
+    if angle_id is None:
+        return _text_result({"error": "invalid angle_id"})
+    if name == "get_messaging_angle":
+        try:
+            return _text_result(mm.angle_detail(db, org_id, angle_id))
+        except LookupError:
+            return _text_result({"error": "angle_not_found"})
+    role = str((auth_ctx or {}).get("role") or "").lower()
+    if role not in ("admin", "owner"):
+        return _text_result(
+            {"error": "forbidden", "message": "Only org admins or owners can create Recreate drafts."}
+        )
+    channel = args.get("channel") if args.get("channel") in ("organic", "paid") else "organic"
+    try:
+        return _text_result(mm.recreate_angle(db, org_id, angle_id, channel=channel, user_id=user_id))
+    except LookupError:
+        return _text_result({"error": "angle_not_found"})
+    except (ValueError, RuntimeError) as exc:
+        return _text_result({"error": "draft_failed", "message": str(exc)})
+
+
 _FUNNEL_WRITE_TOOLS = {"update_funnel_ad_spend", "set_funnel_scorecard_metric"}
 
 # metric_keys that belong to the dedicated ad-spend table, not the generic override
@@ -1964,6 +2127,65 @@ def _run_funnel_write_tool(
     return _text_result({"error": f"Unknown tool: {name}"})
 
 
+# Tools whose handlers already refuse when the org (or user) lacks a tab / tier. Hiding
+# them from tools/list keeps the per-conversation tool list small; calling one anyway still
+# returns the same "not enabled" error, so the gate itself never depends on this list.
+_TAB_GATED_TOOLS = {
+    "content_studio": {
+        "get_meta_ads_dashboard", "list_meta_ad_sets", "list_meta_ads", "get_meta_ads_alerts",
+        "get_meta_ads_campaign_breakdown", "get_funnel_creative_grid",
+        "get_meta_ads_funnel_mappings", "get_meta_ads_status",
+        "list_instagram_posts", "get_instagram_post", "get_instagram_account_history",
+        "transcribe_instagram_post", "get_content_engine_survey", "list_content_transcript_analyses",
+        "get_content_to_client",
+    },
+    "call_library": {"get_sales_dashboard", "list_sales_call_audits", "get_sales_call_audit"},
+}
+
+
+def _fit_resource_text(text: str) -> str:
+    """resources/read text under the same context budget as tool results (valid JSON)."""
+    from app.mcp.budget import fit_result
+
+    return fit_result(None, {"content": [{"type": "text", "text": text}]})["content"][0]["text"]
+
+
+def _visible_tools(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID]) -> list:
+    """TOOLS minus the ones this caller can't run: owner_* for non-owners, tools of a
+    locked tab, and Messaging Matrix tools without a consulting tier. Any lookup failure
+    shows the tool (the handler still enforces its own gate)."""
+    hidden: set = set()
+    try:
+        from app.api.deps import user_is_system_owner
+        from app.models.user import User
+
+        user = db.query(User).filter(User.id == user_id).first() if user_id else None
+        if not user or not user_is_system_owner(user, db):
+            hidden |= {t["name"] for t in TOOLS if t["name"].startswith("owner_")}
+    except Exception:
+        logger.warning("tools/list owner check failed; listing owner tools", exc_info=True)
+        db.rollback()
+    try:
+        from app.api.deps import check_tab_access
+
+        caller = _McpUser(user_id, org_id)
+        for tab, names in _TAB_GATED_TOOLS.items():
+            if not check_tab_access(tab, caller, db):
+                hidden |= names
+    except Exception:
+        logger.warning("tools/list tab check failed; listing all tab tools", exc_info=True)
+        db.rollback()
+    try:
+        from app.services import messaging_matrix_service as mm
+
+        if not mm.org_has_matrix_access(db, org_id):
+            hidden |= MESSAGING_MATRIX_TOOLS
+    except Exception:
+        logger.warning("tools/list matrix check failed; listing matrix tools", exc_info=True)
+        db.rollback()
+    return [t for t in TOOLS if t["name"] not in hidden]
+
+
 def _handle_jsonrpc(
     body: dict,
     org_id: uuid.UUID,
@@ -1997,12 +2219,14 @@ def _handle_jsonrpc(
     if method in ("notifications/initialized", "initialized"):
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _visible_tools(db, org_id, user_id)}}
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments") or {}
         result = _run_tool(name, arguments, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
-        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        from app.mcp.budget import fit_result
+
+        return {"jsonrpc": "2.0", "id": req_id, "result": fit_result(name, result)}
     if method == "resources/list":
         return {
             "jsonrpc": "2.0",
@@ -2135,7 +2359,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2164,7 +2388,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2176,7 +2400,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2188,7 +2412,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2200,7 +2424,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2214,7 +2438,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2226,7 +2450,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2238,7 +2462,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2250,7 +2474,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2262,7 +2486,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2274,7 +2498,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2286,7 +2510,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2298,7 +2522,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2311,7 +2535,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2325,7 +2549,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2338,7 +2562,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }
@@ -2355,7 +2579,7 @@ def _handle_jsonrpc(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {"uri": uri, "mimeType": "application/json", "text": text[:140_000]}
+                        {"uri": uri, "mimeType": "application/json", "text": _fit_resource_text(text)}
                     ]
                 },
             }

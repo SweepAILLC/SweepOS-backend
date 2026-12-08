@@ -170,6 +170,12 @@ def _dispatcher_loop() -> None:
         meta_ads_sync_check_interval = float(
             getattr(settings, "META_ADS_SYNC_INTERVAL_SEC", 86400) or 86400
         )
+    # Check hourly for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (6 h).
+    last_closeloop_sync = 0.0
+    last_sweep_setter_refresh = 0.0
+    closeloop_sync_check_interval = float(
+        getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 3600) or 3600
+    )
     while not _SHUTDOWN:
         loop_started = time.time()
         try:
@@ -246,6 +252,43 @@ def _dispatcher_loop() -> None:
                         LOG.exception("call_library worker drain failed")
                     last_call_library_drain = now
                 if now - last_follow_up_sweep >= follow_up_sweep_interval:
+                    # Rescore stale leads first so went-cold notifications carry a fresh priority.
+                    try:
+                        from app.services.lead_score import rescore_stale_leads_all_orgs
+
+                        n = rescore_stale_leads_all_orgs(db)
+                        if n:
+                            LOG.info("lead score pass rescored %d lead(s)", n)
+                    except Exception:
+                        LOG.exception("lead score pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
+                        from app.services.testimonial_jev import refresh_testimonial_reads_all_orgs
+
+                        n = refresh_testimonial_reads_all_orgs(db)
+                        if n:
+                            LOG.info("jev testimonial pass read %d client(s)", n)
+                    except Exception:
+                        LOG.exception("jev testimonial pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
+                        from app.services.jev_feature import purge_shadow_rows
+
+                        n = purge_shadow_rows(db)
+                        if n:
+                            LOG.info("jev shadow retention purged %d row(s)", n)
+                    except Exception:
+                        LOG.exception("jev shadow retention purge failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
                     try:
                         from app.services.client_automation import sweep_expired_follow_ups_all_orgs
 
@@ -254,6 +297,19 @@ def _dispatcher_loop() -> None:
                             LOG.info("follow-up expiry sweep moved %d card(s)", n)
                     except Exception:
                         LOG.exception("follow-up expiry sweep failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    # Daily pipeline follow-up digest (sends once per org per day after send_hour).
+                    try:
+                        from app.services.pipeline_digest import flush_due_pipeline_digests
+
+                        n = flush_due_pipeline_digests(db)
+                        if n:
+                            LOG.info("pipeline follow-up digests: sent for %d org(s)", n)
+                    except Exception:
+                        LOG.exception("pipeline digest flush failed")
                         try:
                             db.rollback()
                         except Exception:
@@ -334,6 +390,43 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("meta_ads sync enqueue failed")
                     last_meta_ads_sync = now
+                if (
+                    closeloop_sync_check_interval > 0
+                    and now - last_closeloop_sync >= closeloop_sync_check_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.closeloop_sync import sync_closeloop_all_orgs_job
+
+                        # Offloaded: a backfill is up to 365 spaced GETs per org.
+                        schedule_background_work(
+                            sync_closeloop_all_orgs_job,
+                            None,
+                            prefer_rq=True,
+                            job_timeout=1800,
+                        )
+                        LOG.info(
+                            "closeloop sync check enqueued (check_interval=%ss)",
+                            int(closeloop_sync_check_interval),
+                        )
+                    except Exception:
+                        LOG.exception("closeloop sync enqueue failed")
+                    last_closeloop_sync = now
+                if now - last_sweep_setter_refresh >= 120:
+                    # SWEEP Setter clients take ~15 min to provision; advance them even
+                    # when nobody has the tab open. Only touches provisioning rows.
+                    try:
+                        from app.db.session import SessionLocal as _SetterSession
+                        from app.services.sweep_setter import refresh_provisioning_accounts
+
+                        _db = _SetterSession()
+                        try:
+                            refresh_provisioning_accounts(_db)
+                        finally:
+                            _db.close()
+                    except Exception:
+                        LOG.exception("sweep setter provisioning refresh failed")
+                    last_sweep_setter_refresh = now
                 if attempted:
                     LOG.info("dispatcher: processed %d job(s)", attempted)
         except Exception:

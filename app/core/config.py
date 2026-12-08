@@ -130,6 +130,10 @@ class Settings(BaseSettings):
     # since "transcribe this many" and "ground ideation in this many" are the same cost
     # lever. Independent of PerformanceTab's own display count (always top 5, free to show).
     INSTAGRAM_TOP_POSTS_TRANSCRIBE_LIMIT: int = 5
+    # MCP transcribe_instagram_post (on-demand Whisper): per-org cap on transcription attempts
+    # per UTC day (counts every attempt, auto-sync ones included) and max posts per tool call.
+    MCP_IG_TRANSCRIBE_DAILY_LIMIT: int = 10
+    MCP_IG_TRANSCRIBE_MAX_PER_CALL: int = 2
 
     # Shared Meta Business app id/secret (currently doubles as the Instagram
     # Login app too — see META_ADS_APP_ID below for the Ads-specific override).
@@ -181,7 +185,16 @@ class Settings(BaseSettings):
     WHOP_CATCHUP_INTERVAL_SEC: int = 300
     # GHL lead reconcile pull per org without a live opt-in webhook (daily when one is live).
     GHL_LEAD_SYNC_INTERVAL_SEC: int = 900
-    # Worker: pipeline follow-up expiry sweep (qualified → nurturing → cold_lead). Also runs on boot.
+    # SWEEP Setter (white-labelled Closeloop partner API). Platform-level secrets, never per org.
+    CLOSELOOP_PARTNER_API_KEY: Optional[str] = None
+    CLOSELOOP_PARTNER_BASE_URL: str = "https://partners.closeloopdm.com/api/v1"
+    # Signing secret of the Stripe webhook endpoint (on Sweep's own Stripe account) that
+    # points at /webhooks/sweep-setter/stripe. Required: unsigned events are rejected.
+    SWEEP_SETTER_STRIPE_WEBHOOK_SECRET: Optional[str] = None
+    # Optional: only act on Checkout Sessions created from this Payment Link (plink_...),
+    # the one behind the SWEEP Setter buy button.
+    SWEEP_SETTER_PAYMENT_LINK_ID: Optional[str] = None
+    # Worker: pipeline follow-up expiry sweep (no_show → engaged, engaged → cold_lead). Also runs on boot.
     FOLLOW_UP_SWEEP_INTERVAL_SEC: int = 900
     
     # Brevo
@@ -279,9 +292,20 @@ class Settings(BaseSettings):
     JEV_MAX_STATE_CHARS: int = 110000  # ~28k tokens; model limit is 32k state + longest question
     JEV_SENTIMENT_MODE: str = "off"
     JEV_CALL_INSIGHT_MODE: str = "off"
+    JEV_TAG_ON: float = 0.7  # call insight: a Jev tag/signal is set at p >= this
+    JEV_TAG_OFF: float = 0.3  # ... cleared below this; in between cleared and recorded as uncertain
+    JEV_SUBSTANTIVE_MIN: float = 0.2  # below this the call is low-signal and the LLM is skipped
     JEV_CALL_LIBRARY_MODE: str = "off"
     JEV_PICKER_MODE: str = "off"
+    JEV_LEAD_SCORE_MODE: str = "off"  # buying-intent read added to the pipeline lead score
+    JEV_TESTIMONIAL_MODE: str = "off"  # Jev decides the testimonial chip (testimonial_jev.py)
+    JEV_OBJECTIONS_MODE: str = "off"  # Jev category keys for sales call objection themes (objection_jev.py)
     JEV_SHADOW_SAMPLE_RATE: float = 1.0
+    # Compliance gate (Jev PRD issue 1): no data goes to TypeSafe until the vendor and legal
+    # checklist is signed off and this is set true. Applies to every JEV_*_MODE, shadow included.
+    JEV_PROCESSING_APPROVED: bool = False
+    JEV_ORG_OPT_OUT: str = ""  # comma-separated org ids that never send data to Jev
+    JEV_SHADOW_RETENTION_DAYS: int = 90  # jev_shadow_results rows older than this are purged; 0 keeps
 
     # Fathom sentiment: skip LLM when combined input is too small (saves calls; default neutral locally)
     FATHOM_SENTIMENT_MIN_INPUT_CHARS: int = 80

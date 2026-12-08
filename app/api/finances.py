@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -60,8 +62,43 @@ def _stripe_succeeded_cents_since(
     return total
 
 
+_MEMO_KEY = "_finances_summary_memo"
+
+
+def _memo(db: Session, key: tuple, load):
+    """Reuse a loader's rows within one finances_summary request.
+
+    The summary asks for the same full payment lists for ~4 windows plus first-time AOV; without
+    this each ask re-reads the org's whole history. Off unless the summary turned it on, so other
+    endpoints (and anything that writes) always read fresh.
+    """
+    memo = getattr(db, "info", {}).get(_MEMO_KEY)
+    if memo is None:
+        return load()
+    if key not in memo:
+        memo[key] = load()
+    return memo[key]
+
+
+@contextmanager
+def payment_rows_memo(db: Session):
+    """Share loaded payment rows between the window helpers for the duration of a read-only block."""
+    if db.info.get(_MEMO_KEY) is not None:
+        yield
+        return
+    db.info[_MEMO_KEY] = {}
+    try:
+        yield
+    finally:
+        db.info.pop(_MEMO_KEY, None)
+
+
 def _stripe_succeeded_all(db: Session, org_id: uuid.UUID) -> List[StripePayment]:
     """Dedupe by stripe_id (latest row wins) across all time, no window filter."""
+    return _memo(db, ("stripe", org_id), lambda: _load_stripe_succeeded_all(db, org_id))
+
+
+def _load_stripe_succeeded_all(db: Session, org_id: uuid.UUID) -> List[StripePayment]:
     rows = (
         db.query(StripePayment)
         .filter(StripePayment.org_id == org_id, StripePayment.status == "succeeded")
@@ -95,11 +132,13 @@ def _stripe_order_count_since(db: Session, org_id: uuid.UUID, since: datetime, u
 
 
 def _whop_paid_all(db: Session, org_id: uuid.UUID) -> List[WhopPayment]:
-    return [
-        p
-        for p in db.query(WhopPayment).filter(WhopPayment.org_id == org_id).all()
-        if (p.status or "").lower() == "paid"
-    ]
+    return _memo(
+        db,
+        ("whop", org_id),
+        lambda: db.query(WhopPayment)
+        .filter(WhopPayment.org_id == org_id, func.lower(WhopPayment.status) == "paid")
+        .all(),
+    )
 
 
 def _whop_paid_in_window(
@@ -123,10 +162,12 @@ def _whop_order_count_since(db: Session, org_id: uuid.UUID, since: datetime, unt
 
 
 def _manual_all(db: Session, org_id: uuid.UUID) -> List[ManualPayment]:
-    return (
-        db.query(ManualPayment)
+    return _memo(
+        db,
+        ("manual", org_id),
+        lambda: db.query(ManualPayment)
         .filter(ManualPayment.org_id == org_id, ManualPayment.superseded_at.is_(None))
-        .all()
+        .all(),
     )
 
 
@@ -154,6 +195,10 @@ def _manual_order_count_since(db: Session, org_id: uuid.UUID, since: datetime, u
 
 
 def _first_time_payment_events(db: Session, org_id: uuid.UUID) -> List[Tuple[datetime, int]]:
+    return _memo(db, ("first_time", org_id), lambda: _load_first_time_payment_events(db, org_id))
+
+
+def _load_first_time_payment_events(db: Session, org_id: uuid.UUID) -> List[Tuple[datetime, int]]:
     """One event per *new* sale: a client's earliest payment across Stripe +
     Whop + manual (all-time), or any payment with no client_id — those can't
     be matched against a repeat, so each counts as its own first-time order.
@@ -220,6 +265,11 @@ def finances_summary(
     `start` / `end` (the shared date-range filter) override range/scope; `compare_*` sets the
     prior window, else it is the same length immediately before.
     """
+    with payment_rows_memo(db):
+        return _finances_summary(db, current_user, range_days, scope, start, end, compare_start, compare_end)
+
+
+def _finances_summary(db, current_user, range_days, scope, start, end, compare_start, compare_end):
     org_id = _org_id(current_user)
     now = datetime.utcnow()
     mtd_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)

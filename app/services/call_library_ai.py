@@ -27,6 +27,7 @@ from app.services.llm_client import chat_json, llm_available, truncate_for_token
 
 logger = logging.getLogger(__name__)
 
+PROMPT_VERSION_STAGE_B = "v2.0-jevB"  # scores fixed by Jev (call_library_jev.py), narrative only
 PROMPT_VERSION = "v2.0"  # combined per-section narrative+score, cash_collected_on_call, no customer_response
 # Both prompts in this file produce a structured coaching-audit report for the
 # coach/org, never shown to the client — exempt from LLM.md's "generative calls"
@@ -180,10 +181,24 @@ Keep objections[] as a real per-objection list (not a scored dimension).
 """
 
 
+# Stage B (JEV_CALL_LIBRARY_MODE=on): the same dimensions, no scoring arithmetic; scores arrive as FIXED_FACTS.
+STAGE_B_RUBRICS = """\
+DISCOVERY dimensions: pain_identification | pain_impact | tangible_goals | intangible_goals | rapport_trust_authority
+Write discovery_summary as ONE combined analysis naming which dimensions were strong/weak and why, quoting the transcript.
+PITCH dimensions: pain_weaving | natural_solution_framing | goal_bridge | positioning_clarity | credibility_in_context
+Write pitch_summary as ONE combined analysis, quoting the transcript.
+OBJECTIONS — fear before logistics. Dimensions: fear_handled_first | classification_accuracy | sop_path_adherence | resolution_quality
+Labels: think_about_it|too_expensive|bad_timing|wont_work|need_partner|other. Class: fear|logistics|mixed.
+Write objection_summary as ONE combined analysis. Keep objections[] as a real per-objection list.
+Copy every score in FIXED_FACTS into its field exactly; do not compute scores.
+"""
+
+
 def _build_system_prompt(
     discovery_audit_sop: str = "",
     pitching_sop: str = "",
     objection_handling_sop: str = "",
+    jev_facts: str = "",
 ) -> str:
     """Build a compact coach prompt: rubrics + short schema (no duplicated long SOP/schema)."""
     custom_bits: list[str] = []
@@ -198,16 +213,19 @@ def _build_system_prompt(
             continue
         custom_bits.append(f"{label}:\n{truncate_for_tokens(t, 800)}")
     custom_block = ("\n\nOrg custom guidance:\n" + "\n\n".join(custom_bits)) if custom_bits else ""
+    if jev_facts:
+        rubric_block = f"{STAGE_B_RUBRICS}\n{jev_facts}"
+    else:
+        rubric_block = (
+            f"Score with these rubrics:\n{DISCOVERY_AUDIT_RUBRIC}\n{PITCHING_RUBRIC}\n{OBJECTION_HANDLING_RUBRIC}"
+        )
 
     return f"""\
 You are an expert sales coach auditing this call to develop a world-class sales rep — be
 specific and critical, not encouraging-by-default. Analyze DATA and return ONE JSON object
 only (no markdown).
 
-Score with these rubrics:
-{DISCOVERY_AUDIT_RUBRIC}
-{PITCHING_RUBRIC}
-{OBJECTION_HANDLING_RUBRIC}
+{rubric_block}
 {custom_block}
 
 INTENTIONALITY & EMOTIONAL READ (apply throughout discovery_audit, objection_handling_audit,
@@ -323,8 +341,10 @@ def generate_call_library_report(
     discovery_audit_sop: Optional[str] = None,
     pitching_sop: Optional[str] = None,
     objection_handling_sop: Optional[str] = None,
+    jev_facts: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Call the LLM and return the structured report dict, or None on failure."""
+    """Call the LLM and return the structured report dict, or None on failure.
+    jev_facts: Stage A scores (call_library_jev.facts_for_stage_b); empty = today's prompt."""
     if not llm_available():
         return None
 
@@ -335,7 +355,7 @@ def generate_call_library_report(
     disc = (discovery_audit_sop or "").strip()
     pitch = (pitching_sop or "").strip()
     obj = (objection_handling_sop or "").strip()
-    system_prompt = _build_system_prompt(disc, pitch, obj)
+    system_prompt = _build_system_prompt(disc, pitch, obj, jev_facts)
 
     user_msg = "DATA:\n" + combined
     timeout = float(getattr(settings, "CALL_LIBRARY_LLM_TIMEOUT_SEC", 90) or 90)
@@ -358,7 +378,7 @@ def generate_call_library_report(
             max_input_chars=max_input,
             min_user_chars=min_user,
             feature="call_library",
-            prompt_version=PROMPT_VERSION,
+            prompt_version=PROMPT_VERSION_STAGE_B if jev_facts else PROMPT_VERSION,
         )
     except RuntimeError as e:
         if "llm_budget" in str(e).lower() or "llm_slot" in str(e).lower():

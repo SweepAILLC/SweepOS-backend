@@ -226,6 +226,27 @@ def get_client(
     return client
 
 
+@router.get("/{client_id}/linked-org")
+def get_client_linked_org(
+    client_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The consulting org this client runs (Sweep's own pipeline only), linked by email.
+    When linked, program dates mirror that org's roadmap and call takeaways land on it."""
+    client_uuid = parse_client_uuid(client_id)
+    org_id = scope_org_id(current_user)
+    client = db.query(Client).filter(Client.id == client_uuid, Client.org_id == org_id).first()
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found")
+    from app.services.client_org_link import linked_org_for_client
+
+    org = linked_org_for_client(db, client)
+    if org is None:
+        return {"linked": False, "org_id": None, "org_name": None}
+    return {"linked": True, "org_id": str(org.id), "org_name": org.name}
+
+
 @router.get("/{client_id}/profile")
 def get_client_profile(
     client_id: str,
@@ -394,6 +415,18 @@ def update_client(
                 client.program_end_date = None
                 client.program_duration_days = None
         
+        # Sweep's own pipeline: program dates mirror the client's org (and its roadmap).
+        if any(k in update_data for k in ("program_start_date", "program_end_date", "program_duration_days")):
+            link_sp = db.begin_nested()
+            try:
+                from app.services.client_org_link import push_client_program_to_org
+
+                push_client_program_to_org(db, client)
+                link_sp.commit()
+            except Exception as link_err:
+                link_sp.rollback()
+                print(f"[UPDATE_CLIENT] Program sync to linked org failed for {client.id}: {link_err}")
+
         schedule_dead_llm_refresh = False
         if entered_dead:
             nested = db.begin_nested()
@@ -493,8 +526,8 @@ def merge_clients(
         LifecycleState.ACTIVE: 7,
         LifecycleState.OFFBOARDING: 6,
         LifecycleState.BOOKED: 5,
-        LifecycleState.QUALIFIED: 4,
-        LifecycleState.NURTURING: 3,
+        LifecycleState.NO_SHOW: 4,
+        LifecycleState.ENGAGED: 3,
         LifecycleState.COLD_LEAD: 2,
         LifecycleState.DEAD: 1,
     }

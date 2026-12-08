@@ -2,7 +2,7 @@ import re
 import uuid
 from decimal import Decimal
 from datetime import datetime, timezone
-from typing import List, Optional, Union
+from typing import Literal, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -44,7 +44,7 @@ class ClientBase(BaseModel):
     emails: Optional[List[str]] = None  # Additional emails; client can have multiple
     phone: Optional[str] = None
     instagram: Optional[str] = None
-    lifecycle_state: LifecycleState = LifecycleState.QUALIFIED
+    lifecycle_state: LifecycleState = LifecycleState.ENGAGED
     source_channel: Optional[str] = None  # "organic" | "paid"
     source_funnel_id: Optional[uuid.UUID] = None
     stripe_customer_id: Optional[str] = None
@@ -170,6 +170,8 @@ class ClientUpdate(BaseModel):
     program_end_date: Optional[datetime] = None
     program_progress_percent: Optional[float] = None
     offer_enrollment: Optional[ClientOfferEnrollmentPatch] = None
+    # Operator priority pin: "high" | "low", or null to follow the lead score.
+    lead_priority_override: Optional[Literal["high", "low"]] = None
 
     @field_validator("program_start_date", "program_end_date", mode="before")
     @classmethod
@@ -195,6 +197,12 @@ class Client(ClientBase):
     # Program tracking fields (read-only, calculated)
     program_end_date: Optional[datetime] = None
     program_progress_percent: Optional[Union[float, Decimal]] = None
+    # Lead score (read-only; app/services/lead_score.py) + operator pin.
+    lead_score: Optional[int] = None
+    lead_score_band: Optional[str] = None
+    lead_score_factors: Optional[List[dict]] = None
+    lead_score_at: Optional[datetime] = None
+    lead_priority_override: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -361,7 +369,7 @@ class ClientImportRow(BaseModel):
 
 class ClientImportRequest(BaseModel):
     rows: List[ClientImportRow]
-    default_pipeline_column: LifecycleState = LifecycleState.QUALIFIED
+    default_pipeline_column: LifecycleState = LifecycleState.ENGAGED
     run_lifecycle_reconcile: bool = True
     source_filename: Optional[str] = None
 

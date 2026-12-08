@@ -12,7 +12,11 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+
+from app.models.call_library_report import CallLibraryReport
+from app.models.fathom_call_record import FathomCallRecord
 
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.sales_activity_event import SalesActivityEvent
@@ -43,6 +47,8 @@ def _empty_month_bucket() -> Dict[str, int]:
         "no_shows": 0,
         "closes": 0,
         "cash_collected_cents": 0,
+        "calls_reviewed": 0,
+        "call_score_sum": 0,
     }
 
 
@@ -66,6 +72,12 @@ def _metrics_from_bucket(bucket: Dict[str, int]) -> KpiRepPerformanceMetrics:
         cash_collected_cents=bucket.get("cash_collected_cents", 0),
         show_up_pct=safe_pct(calls_taken, calls_booked),
         closing_rate_pct=safe_pct(closes, calls_taken),
+        calls_reviewed=bucket.get("calls_reviewed", 0),
+        avg_call_score=(
+            round(bucket["call_score_sum"] / bucket["calls_reviewed"], 1)
+            if bucket.get("calls_reviewed")
+            else None
+        ),
     )
 
 
@@ -108,7 +120,27 @@ def build_rep_performance(
         .all()
     )
 
-    rep_ids = {r.rep_user_id for r in entry_rows} | {r.rep_user_id for r in activity_rows}
+    # Completed Call Library reviews of each closer's own connected-Fathom calls.
+    review_rows = (
+        db.query(FathomCallRecord.closer_user_id, FathomCallRecord.meeting_at, CallLibraryReport.call_score)
+        .join(CallLibraryReport, CallLibraryReport.fathom_call_record_id == FathomCallRecord.id)
+        .filter(
+            FathomCallRecord.org_id == org_id,
+            FathomCallRecord.closer_user_id.isnot(None),
+            FathomCallRecord.meeting_at.isnot(None),
+            CallLibraryReport.status == "complete",
+            CallLibraryReport.call_score.isnot(None),
+            func.date(FathomCallRecord.meeting_at) >= query_start,
+            func.date(FathomCallRecord.meeting_at) <= range_end,
+        )
+        .all()
+    )
+
+    rep_ids = (
+        {r.rep_user_id for r in entry_rows}
+        | {r.rep_user_id for r in activity_rows}
+        | {r[0] for r in review_rows}
+    )
     if not rep_ids:
         return KpiRepPerformanceResponse(
             org_id=org_id,
@@ -148,6 +180,12 @@ def build_rep_performance(
             if ev.is_closed:
                 b["closes"] += 1
             b["cash_collected_cents"] += int(ev.cash_collected_cents or 0)
+
+    for closer_id, meeting_at, score in review_rows:
+        for label in labels_for_date(meeting_at.date()):
+            b = bucket_for(closer_id, label)
+            b["calls_reviewed"] += 1
+            b["call_score_sum"] += float(score)
 
     rows: List[KpiRepPerformanceRow] = []
     for rep_id in rep_ids:

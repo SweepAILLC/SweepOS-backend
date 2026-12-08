@@ -25,6 +25,7 @@ from app.models.user_organization import UserOrganization
 from app.models.audit_log import AuditLog, AuditEventType
 from app.models.calendar_booking_sales import CalendarBookingSales, EventTypeSalesCall
 from app.models.fathom_call_record import FathomCallRecord
+from app.models.fathom_account_connection import FathomAccountConnection
 from app.models.client_health_score_cache import ClientHealthScoreCache
 from app.models.health_outcome_snapshot import HealthOutcomeSnapshot
 from app.models.client_ai_recommendation_state import ClientAIRecommendationState
@@ -51,6 +52,7 @@ from app.models.org_kpi_benchmark import OrgKpiBenchmark
 from app.models.instagram_media import InstagramMedia
 from app.models.instagram_account_snapshot import InstagramAccountSnapshot
 from app.models.funnel_lead_notification import FunnelLeadNotification
+from app.models.pipeline_notification import PipelineNotification
 from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
 from app.models.org_app_session import OrgAppSession
 from app.models.owner_org_notice import OwnerOrgNotice, OwnerOrgNoticeRead
@@ -64,9 +66,12 @@ from app.models.meta_ad_account import MetaAdAccount
 from app.models.meta_campaign import MetaCampaign
 from app.models.meta_ad_set import MetaAdSet
 from app.models.meta_ad import MetaAd
+from app.models.messaging_angle import MessagingAngle, MessagingAngleSource
 from app.models.meta_ad_insight_daily import MetaAdInsightDaily
 from app.models.meta_ad_alert import MetaAdAlert
 from app.models.onboarding_survey_response import OnboardingSurveyResponse
+from app.models.sweep_setter_account import SweepSetterAccount
+from app.models.client_roadmap import ClientRoadmap, ClientRoadmapMonth, ClientRoadmapTask, ClientRoadmapWeek
 
 __all__ = [
     "User", "UserRole", "Client", "Event", "OAuthToken", "Campaign", "Recommendation",
@@ -76,7 +81,7 @@ __all__ = [
     "OrganizationTabPermission", "UserTabPermission", "UserOrganization",
     "AuditLog", "AuditEventType",
     "CalendarBookingSales", "EventTypeSalesCall",
-    "FathomCallRecord", "ClientHealthScoreCache", "HealthOutcomeSnapshot",
+    "FathomCallRecord", "FathomAccountConnection", "ClientHealthScoreCache", "HealthOutcomeSnapshot",
     "ClientAIRecommendationState",
     "ClientCallInsight", "ClientInsightSummary",
     "OrgSalesContentTheme",
@@ -100,12 +105,15 @@ __all__ = [
     "InstagramMedia",
     "InstagramAccountSnapshot",
     "FunnelLeadNotification",
+    "PipelineNotification",
     "FunnelSimulatorScenario",
     "OrgAppSession",
     "OwnerOrgNotice",
     "OwnerOrgNoticeRead",
     "SalesActivityEvent",
     "ContentAngleMap",
+    "MessagingAngle",
+    "MessagingAngleSource",
     "DiscordChannelMapping",
     "GhlCalendarSyncSetting",
     "InboundWebhookEvent",
@@ -117,5 +125,10 @@ __all__ = [
     "MetaAdInsightDaily",
     "MetaAdAlert",
     "OnboardingSurveyResponse",
+    "SweepSetterAccount",
+    "ClientRoadmap",
+    "ClientRoadmapMonth",
+    "ClientRoadmapWeek",
+    "ClientRoadmapTask",
 ]
 

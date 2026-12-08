@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.models.client import Client
@@ -240,6 +241,22 @@ def conversion_dates_by_client(
     )
 
 
+def org_conversion_dates(db: Session, org_id: uuid.UUID) -> Dict[uuid.UUID, date]:
+    """conversion_dates_by_client for the whole org, reading only the check-ins that can
+    count (closed sales calls) instead of every check-in: the sale-closed date only ever
+    comes from those rows, so the result is identical."""
+    closed_calls = (
+        db.query(ClientCheckIn.client_id, ClientCheckIn.start_time, ClientCheckIn.is_sales_call, ClientCheckIn.sale_closed)
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.sale_closed.is_(True),
+        )
+        .all()
+    )
+    return conversion_dates_by_client(db, org_id, closed_calls)
+
+
 def compute_sales_call_rates_for_window(
     db: Session,
     org_id: uuid.UUID,
@@ -247,8 +264,12 @@ def compute_sales_call_rates_for_window(
     window_end: datetime,
     *,
     now_utc: Optional[datetime] = None,
+    conversion_dates: Optional[Dict[uuid.UUID, date]] = None,
 ) -> Dict[str, Any]:
     """
+    Pass ``conversion_dates`` (from org_conversion_dates) when computing several windows
+    for one org, so they're resolved once instead of per window.
+
     Shared close-rate / show-up-rate engine — the single source of truth for
     Sales KPIs, the Terminal general dashboard, and the Terminal calendar/
     booking widget. Replaces three previously-independent implementations
@@ -302,8 +323,8 @@ def compute_sales_call_rates_for_window(
     # refresh_kpi_live_fields_for_range's own precedent exactly), to correctly
     # resolve each client's sale_closed date — then the resulting dates are
     # filtered to this window.
-    all_checkins = db.query(ClientCheckIn).filter(ClientCheckIn.org_id == org_id).all()
-    conversion_dates = conversion_dates_by_client(db, org_id, all_checkins)
+    if conversion_dates is None:
+        conversion_dates = org_conversion_dates(db, org_id)
     closed_count = sum(
         1
         for d in conversion_dates.values()
@@ -368,21 +389,11 @@ def collect_funnel_facts(
     _, end = day_bounds_utc(window_end)
 
     # One narrow scan of the org's clients drives both the scope set and opt-ins.
-    client_rows = (
-        db.query(
-            Client.id,
-            Client.source_channel,
-            Client.source_funnel_id,
-            Client.created_at,
-            Client.opted_in_at,
-        )
-        .filter(Client.org_id == org_id)
-        .all()
-    )
+    client_rows = db.query(*_funnel_client_columns()).filter(Client.org_id == org_id).all()
     scope_ids: Optional[Set[uuid.UUID]] = None
     if channel in ("organic", "paid") or funnel_id is not None:
         scope_ids = set()
-        for cid, ch, fid, _created, _opted in client_rows:
+        for cid, ch, fid, _created, _opted, _pending in client_rows:
             if funnel_id is not None and fid != funnel_id:
                 continue
             if channel == "paid" and ch != "paid":
@@ -396,13 +407,9 @@ def collect_funnel_facts(
 
     opt_ins: Dict[uuid.UUID, datetime] = {}
     if channel != "organic":
-        for cid, ch, _fid, created, opted in client_rows:
-            # A lead tagged after its row existed (GHL sync, re-attribution) opted in at
-            # opted_in_at, not when the row was created.
-            opted_utc = _ensure_utc(opted or created)
-            if ch != "paid" or opted_utc is None or not (start <= opted_utc <= end):
-                continue
-            if _in_scope(cid):
+        for cid, ch, _fid, created, opted, pending in client_rows:
+            opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
+            if opted_utc is not None and _in_scope(cid):
                 opt_ins[cid] = opted_utc
 
     include_organic_outreach = funnel_id is None and channel != "paid"
@@ -512,13 +519,34 @@ def paid_leads_by_day(db: Session, org_id: uuid.UUID, window_start: date, window
     from app.services.date_window import org_tz
 
     tz = org_tz(db, org_id)
-    facts = collect_funnel_facts(db, org_id, window_start, window_end, "paid", None)
+    start, _ = day_bounds_utc(window_start)
+    _, end = day_bounds_utc(window_end)
+    # Only paid clients whose opt-in time, coalesce(opted_in_at, created_at), falls in
+    # the window: the KPI snapshot and roadmap call this on every load, so don't scan
+    # the org's whole client list (and its check-ins and payments) for one count.
+    # created_at is naive UTC; opted_in_at is timezone-aware.
+    rows = (
+        db.query(*_funnel_client_columns())
+        .filter(
+            Client.org_id == org_id,
+            Client.source_channel == "paid",
+            or_(
+                and_(
+                    Client.opted_in_at.is_(None),
+                    Client.created_at >= start.replace(tzinfo=None),
+                    Client.created_at <= end.replace(tzinfo=None),
+                ),
+                and_(Client.opted_in_at >= start, Client.opted_in_at <= end),
+            ),
+        )
+        .all()
+    )
     out: Dict[date, int] = {}
-    for created in facts.opt_ins.values():
-        created_utc = _ensure_utc(created)
-        if created_utc is None:
+    for _cid, ch, _fid, created, opted, pending in rows:
+        opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
+        if opted_utc is None:
             continue
-        day = created_utc.astimezone(tz).date()
+        day = opted_utc.astimezone(tz).date()
         if window_start <= day <= window_end:
             out[day] = out.get(day, 0) + 1
     return out
@@ -592,6 +620,39 @@ def _count_host_conversions(
         n += 1
     return n
 
+
+
+def _funnel_client_columns() -> Tuple[Any, ...]:
+    """(id, source_channel, source_funnel_id, created_at, opted_in_at, opt_in_pending)."""
+    return (
+        Client.id,
+        Client.source_channel,
+        Client.source_funnel_id,
+        Client.created_at,
+        Client.opted_in_at,
+        # Set while a client exists only from an abandoned-form partial capture.
+        Client.meta["prospect"]["opt_in_pending"].as_string(),
+    )
+
+
+def _paid_opt_in_at(
+    channel: Optional[str],
+    created: Optional[datetime],
+    opted: Optional[datetime],
+    pending: Optional[str],
+    start: datetime,
+    end: datetime,
+) -> Optional[datetime]:
+    """When a paid lead opted in (UTC), if inside [start, end]; else None."""
+    if pending == "true":
+        # Abandoned form, never submitted: captured, but not an opt-in yet.
+        return None
+    # A lead tagged after its row existed (GHL sync, re-attribution) opted in at
+    # opted_in_at, not when the row was created.
+    opted_utc = _ensure_utc(opted or created)
+    if channel != "paid" or opted_utc is None or not (start <= opted_utc <= end):
+        return None
+    return opted_utc
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -857,12 +918,51 @@ def _compute_host_breakdown_for_day(
     return out
 
 
+RowsByKey = Dict[Tuple[date, Optional[uuid.UUID]], OrgKpiDailyEntry]
+
+
+def _apply_live_values(row: OrgKpiDailyEntry, values: Dict[str, Any]) -> bool:
+    """Set only the fields whose value changed; bump updated_at only then. Re-reading the KPI
+    grid used to rewrite every row in the range on each load even when nothing moved."""
+    changed = row.id is None
+    for field, value in values.items():
+        if getattr(row, field) != value:
+            setattr(row, field, value)
+            changed = True
+    if changed:
+        row.updated_at = datetime.utcnow()
+    return changed
+
+
+def _kpi_row(
+    db: Session,
+    org_id: uuid.UUID,
+    entry_day: date,
+    rep_user_id: Optional[uuid.UUID],
+    rows_by_key: Optional[RowsByKey],
+) -> Optional[OrgKpiDailyEntry]:
+    """The (day, rep) row: from the range prefetch when given (absent there means no row), else one query."""
+    if rows_by_key is not None:
+        return rows_by_key.get((entry_day, rep_user_id))
+    rep_filter = (
+        OrgKpiDailyEntry.rep_user_id.is_(None)
+        if rep_user_id is None
+        else OrgKpiDailyEntry.rep_user_id == rep_user_id
+    )
+    return (
+        db.query(OrgKpiDailyEntry)
+        .filter(OrgKpiDailyEntry.org_id == org_id, OrgKpiDailyEntry.entry_date == entry_day, rep_filter)
+        .first()
+    )
+
+
 def _sync_host_kpi_rows_for_day(
     db: Session,
     org_id: uuid.UUID,
     entry_day: date,
     checkins: Iterable[ClientCheckIn],
     conversion_dates: Optional[Dict[uuid.UUID, date]] = None,
+    rows_by_key: Optional[RowsByKey] = None,
 ) -> None:
     """Upsert one org_kpi_daily_entries row per host_user_id with calendar-derived
     metrics for entry_day. Never touches cash_collected/revenue/manual fields —
@@ -871,21 +971,13 @@ def _sync_host_kpi_rows_for_day(
         entry_day, checkins, conversion_dates=conversion_dates
     )
     for host_id, values in breakdown.items():
-        row = (
-            db.query(OrgKpiDailyEntry)
-            .filter(
-                OrgKpiDailyEntry.org_id == org_id,
-                OrgKpiDailyEntry.entry_date == entry_day,
-                OrgKpiDailyEntry.rep_user_id == host_id,
-            )
-            .first()
-        )
+        row = _kpi_row(db, org_id, entry_day, host_id, rows_by_key)
         if row is None:
             row = OrgKpiDailyEntry(org_id=org_id, entry_date=entry_day, rep_user_id=host_id)
             db.add(row)
-        for field, value in values.items():
-            setattr(row, field, value)
-        row.updated_at = datetime.utcnow()
+            if rows_by_key is not None:
+                rows_by_key[(entry_day, host_id)] = row
+        _apply_live_values(row, values)
 
 
 def sync_kpi_day_from_integrations(
@@ -900,6 +992,7 @@ def sync_kpi_day_from_integrations(
     payments_available: Optional[bool] = None,
     cash_by_day: Optional[Dict[date, int]] = None,
     conversion_dates: Optional[Dict[uuid.UUID, date]] = None,
+    rows_by_key: Optional[RowsByKey] = None,
 ) -> Optional[OrgKpiDailyEntry]:
     """
     Force-refresh live auto KPI fields for a day from integrations.
@@ -930,7 +1023,7 @@ def sync_kpi_day_from_integrations(
 
     if cal and checkins is not None:
         _sync_host_kpi_rows_for_day(
-            db, org_id, entry_day, checkins, conversion_dates=conversion_dates
+            db, org_id, entry_day, checkins, conversion_dates=conversion_dates, rows_by_key=rows_by_key
         )
 
     if not values:
@@ -939,26 +1032,18 @@ def sync_kpi_day_from_integrations(
     has_activity = any(
         (isinstance(v, (int, float)) and v != 0) for v in values.values()
     )
-    row = (
-        db.query(OrgKpiDailyEntry)
-        .filter(
-            OrgKpiDailyEntry.org_id == org_id,
-            OrgKpiDailyEntry.entry_date == entry_day,
-            OrgKpiDailyEntry.rep_user_id.is_(None),
-        )
-        .first()
-    )
+    row = _kpi_row(db, org_id, entry_day, None, rows_by_key)
     if row is None:
         if not force_create and not has_activity:
             return None
         row = OrgKpiDailyEntry(org_id=org_id, entry_date=entry_day)
         db.add(row)
+        if rows_by_key is not None:
+            rows_by_key[(entry_day, None)] = row
         if entry_day <= date.today() and row.new_followers is None:
             row.new_followers = 0
 
-    for field, value in values.items():
-        setattr(row, field, value)
-    row.updated_at = datetime.utcnow()
+    _apply_live_values(row, values)
 
     if commit:
         db.commit()
@@ -1054,10 +1139,10 @@ def refresh_kpi_live_fields_for_range(
     if pay:
         cash_by_day = _payment_cash_by_day(db, org_id, start, end)
 
-    # Also refresh any existing rows in range even with zero activity
-    existing_dates: Set[date] = {
-        r.entry_date
-        for r in db.query(OrgKpiDailyEntry.entry_date)
+    # Every row in range (org + per-rep) in one query; also refresh existing rows with zero activity.
+    rows_by_key: RowsByKey = {
+        (r.entry_date, r.rep_user_id): r
+        for r in db.query(OrgKpiDailyEntry)
         .filter(
             OrgKpiDailyEntry.org_id == org_id,
             OrgKpiDailyEntry.entry_date >= start,
@@ -1065,6 +1150,7 @@ def refresh_kpi_live_fields_for_range(
         )
         .all()
     }
+    existing_dates: Set[date] = {d for d, _rep in rows_by_key}
 
     cur = start
     dirty = False
@@ -1081,6 +1167,7 @@ def refresh_kpi_live_fields_for_range(
             payments_available=pay,
             cash_by_day=cash_by_day,
             conversion_dates=conversion_dates,
+            rows_by_key=rows_by_key,
         )
         if row is not None:
             dirty = True

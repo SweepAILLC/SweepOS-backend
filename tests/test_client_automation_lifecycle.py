@@ -2,7 +2,7 @@
 
 Payment->active and upcoming-call->booked are new external signals, not
 automation re-litigating stale state, so neither should be blocked by an
-operator's earlier drag-and-drop (the 14-day manual-lock window).
+operator's earlier drag-and-drop (the 7-day manual-lock window).
 """
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -40,7 +40,7 @@ class TestPaymentBypassesManualLock:
 
 class TestBookedTransitionBypassesManualLock:
     def test_upcoming_call_moves_to_booked_even_when_manually_protected(self):
-        client = _client(lifecycle_state="nurturing")
+        client = _client(lifecycle_state="engaged")
         with patch(
             "app.services.client_automation.client_has_recorded_payment", return_value=False
         ), patch(
@@ -56,7 +56,7 @@ class TestBookedTransitionBypassesManualLock:
 
 
 class TestDowngradeRulesStillRespectManualLock:
-    def test_nurturing_revert_is_blocked_when_manually_protected(self):
+    def test_engaged_revert_is_blocked_when_manually_protected(self):
         client = _client(lifecycle_state="booked")
         with patch(
             "app.services.client_automation.client_has_recorded_payment", return_value=False
@@ -66,8 +66,10 @@ class TestDowngradeRulesStillRespectManualLock:
         ), patch(
             "app.services.client_automation.is_manual_lifecycle_protected", return_value=True
         ) as protected, patch(
-            "app.services.client_automation.update_booked_to_nurturing"
-        ) as to_nurturing, patch(
+            "app.services.client_automation.update_booked_to_no_show"
+        ) as to_no_show, patch(
+            "app.services.client_automation.update_booked_to_engaged"
+        ) as to_engaged, patch(
             "app.services.client_automation.revert_booked_without_sales_call"
         ) as revert, patch(
             "app.services.client_automation.update_expired_follow_ups"
@@ -75,7 +77,8 @@ class TestDowngradeRulesStillRespectManualLock:
             result = apply_automatic_lifecycle_for_client(None, client)
         assert result is False
         protected.assert_called_once()
-        to_nurturing.assert_not_called()
+        to_no_show.assert_not_called()
+        to_engaged.assert_not_called()
         revert.assert_not_called()
         to_cold.assert_not_called()
 
@@ -89,11 +92,13 @@ class TestDowngradeRulesStillRespectManualLock:
         ), patch(
             "app.services.client_automation.is_manual_lifecycle_protected", return_value=False
         ), patch(
-            "app.services.client_automation.update_booked_to_nurturing", return_value=True
-        ) as to_nurturing:
+            "app.services.client_automation.update_booked_to_no_show", return_value=False
+        ), patch(
+            "app.services.client_automation.update_booked_to_engaged", return_value=True
+        ) as to_engaged:
             result = apply_automatic_lifecycle_for_client(None, client)
         assert result is True
-        to_nurturing.assert_called_once()
+        to_engaged.assert_called_once()
 
 
 class TestForceBypassesManualLockExplicitly:
@@ -107,9 +112,11 @@ class TestForceBypassesManualLockExplicitly:
         ), patch(
             "app.services.client_automation.is_manual_lifecycle_protected", return_value=True
         ) as protected, patch(
-            "app.services.client_automation.update_booked_to_nurturing", return_value=True
-        ) as to_nurturing:
+            "app.services.client_automation.update_booked_to_no_show", return_value=False
+        ), patch(
+            "app.services.client_automation.update_booked_to_engaged", return_value=True
+        ) as to_engaged:
             result = apply_automatic_lifecycle_for_client(None, client, force=True)
         assert result is True
         protected.assert_not_called()
-        to_nurturing.assert_called_once()
+        to_engaged.assert_called_once()

@@ -600,10 +600,11 @@ def sync_calcom_bookings(
                     str(booking.get("status") or "").lower() in ("cancelled", "canceled", "rejected")
                     or booking.get("cancelled", False)
                 )
-                absent_host = booking.get("absentHost", False)
                 raw_attendees = booking.get("attendees") or []
                 attendee_absent = any(a.get("absent") for a in raw_attendees if isinstance(a, dict))
-                no_show = bool(absent_host or attendee_absent)
+                # Only the lead missing the call is a no-show. A host no-show is the
+                # coach's miss; it must not move the lead to the No Show column.
+                no_show = bool(attendee_absent)
                 et = booking.get("eventType") or {}
                 event_type_id = str(et.get("id") or booking.get("eventTypeId") or "")
                 event_type_label = str(et.get("title") or et.get("slug") or booking.get("title") or "") or None
@@ -641,7 +642,10 @@ def sync_calcom_bookings(
                         existing_checkin.is_sales_call = True
                     if getattr(existing_checkin, "sale_closed", None) is None and sale_closed is not None:
                         existing_checkin.sale_closed = sale_closed
-                    existing_checkin.updated_at = datetime.now(timezone.utc)
+                    # Bump only on a real change: updated_at feeds /calendar/last-updated, which
+                    # makes every open Terminal reload. A no-op re-sync must not move it.
+                    if db.is_modified(existing_checkin):
+                        existing_checkin.updated_at = datetime.now(timezone.utc)
                     synced_count += 1
                 else:
                     checkin = ClientCheckIn(
@@ -958,7 +962,10 @@ def sync_calendly_events(
                         existing_checkin.is_sales_call = True
                     if getattr(existing_checkin, "sale_closed", None) is None and sale_closed is not None:
                         existing_checkin.sale_closed = sale_closed
-                    existing_checkin.updated_at = datetime.now(timezone.utc)
+                    # Bump only on a real change: updated_at feeds /calendar/last-updated, which
+                    # makes every open Terminal reload. A no-op re-sync must not move it.
+                    if db.is_modified(existing_checkin):
+                        existing_checkin.updated_at = datetime.now(timezone.utc)
                     synced_count += 1
                 else:
                     checkin = ClientCheckIn(

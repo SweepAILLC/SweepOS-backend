@@ -28,6 +28,23 @@ ACTIVITY_FIELDS = (
     "offers_made",
 )
 
+# Org-row fields the Closeloop sync writes on a day it marks dm_source='closeloop'
+# (docs/integrations/CLOSELOOP.md). Only the org row's own value is Closeloop's:
+# setters' EODs still add on top through the normal fold, so manual numbers append
+# to the synced ones. Bookings are one number (inbound_bookings; outbound is folded
+# into it). outreach_sent, inboxes_checked and offers_made stay fully manual.
+DM_SOURCE_CLOSELOOP = "closeloop"
+CLOSELOOP_OWNED_FIELDS = (
+    "respondents",
+    "conversations_nurtured",
+    "calls_pitched",
+    "followups_sent",
+    "inbound_bookings",
+    "outbound_bookings",
+    "new_conversations",
+    "inbound_icp_leads",
+)
+
 _ORG_ONLY_FIELDS = (
     "total_followers",
     "new_followers",
@@ -60,6 +77,7 @@ class OrgDay:
         self.created_at: Optional[datetime] = None
         self.updated_at: Optional[datetime] = None
         self.has_org_row = False
+        self.dm_source: Optional[str] = None
         # Per-rep contribution to each activity field (drives "+N from team EODs").
         self.team_eod_totals: Dict[str, int] = {}
         for f in ACTIVITY_FIELDS + _ORG_ONLY_FIELDS:
@@ -77,6 +95,7 @@ def fold_org_daily_totals(rows: Iterable[Any]) -> List[OrgDay]:
         if getattr(r, "rep_user_id", None) is None:
             day.has_org_row = True
             day.id = r.id
+            day.dm_source = getattr(r, "dm_source", None)
             for f in _ORG_ONLY_FIELDS + ACTIVITY_FIELDS:
                 setattr(day, f, getattr(r, f, None))
             day.created_at, day.updated_at = getattr(r, "created_at", None), getattr(r, "updated_at", None)

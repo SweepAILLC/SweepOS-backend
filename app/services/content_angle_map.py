@@ -15,6 +15,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.consulting import is_consulting_tier
 from app.core.ai_persona import SWEEPBOT_SYSTEM
 from app.models.client_call_insight import ClientCallInsight
 from app.models.content_angle_map import ContentAngleMap
@@ -78,7 +79,6 @@ BRAND_PLACEHOLDERS = [
     "[The promise they actually stand behind]",
 ]
 
-CONSULTING_TIERS = frozenset({"pro_consulting", "core_consulting"})
 
 _regen_locks: Dict[str, threading.Lock] = {}
 _regen_meta_lock = threading.Lock()
@@ -201,7 +201,7 @@ def _as_uuid(value: Any) -> uuid.UUID:
 
 def org_is_consulting(db: Session, org_id: uuid.UUID) -> bool:
     org = db.query(Organization).filter(Organization.id == org_id).first()
-    return bool(org and getattr(org, "consulting_tier", None) in CONSULTING_TIERS)
+    return bool(org and is_consulting_tier(getattr(org, "consulting_tier", None)))
 
 
 def complete_insight_count(db: Session, org_id: uuid.UUID) -> int:

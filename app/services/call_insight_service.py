@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone, date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import desc, nullslast
+from sqlalchemy import desc, func, nullslast
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -26,8 +26,11 @@ from app.services.roi_signal_validation import (
     apply_roi_validation,
     client_has_expansion_win_basis,
     merge_client_roi_meta,
+    insight_win_texts,
     normalize_display_tags_for_client,
+    offer_outcome_terms,
     quote_in_transcript,
+    evaluate_testimonial_bar,
     upsell_referral_testimonial_gate_bypass,
     _insight_wins_are_substantial,
 )
@@ -84,10 +87,10 @@ def apply_lead_follow_up_from_insight(client: Client, insight_json: Dict[str, An
     """
     Persist follow-up due date from call-insight lead_follow_up (LLM structured field).
 
-    Only pre-payment pipeline stages (cold_lead, nurturing, qualified, booked): when confirmed_on_call
+    Only pre-payment pipeline stages (cold_lead, engaged, booked, no_show): when confirmed_on_call
     and due_date_iso parse, set meta.follow_up_due_at;
     """
-    if _lifecycle_str(client) not in ("cold_lead", "nurturing", "qualified", "booked"):
+    if _lifecycle_str(client) not in ("cold_lead", "engaged", "booked", "no_show"):
         return
     lf = insight_json.get("lead_follow_up")
     if not isinstance(lf, dict):
@@ -103,6 +106,61 @@ def apply_lead_follow_up_from_insight(client: Client, insight_json: Dict[str, An
         meta.pop("follow_up_due_at", None)
     client.meta = meta
     flag_modified(client, "meta")
+
+
+def _pipeline_snapshot_from(last_sales: Any, next_ci: Any) -> Dict[str, Any]:
+    has_past_sales_call = last_sales is not None
+    last_sales_dict: Optional[Dict[str, Any]] = None
+    open_sales_deal = False
+    if last_sales:
+        sc = getattr(last_sales, "sale_closed", None)
+        open_sales_deal = sc is not True
+        last_sales_dict = {
+            "start_time": last_sales.start_time.isoformat() if last_sales.start_time else None,
+            "sale_closed": sc,
+            "event_id": str(last_sales.event_id) if last_sales.event_id else None,
+        }
+    return {
+        "has_past_sales_call": has_past_sales_call,
+        "last_sales_call": last_sales_dict,
+        "open_sales_deal": bool(open_sales_deal),
+        "has_upcoming_check_in": next_ci is not None,
+        "next_start_time_iso": next_ci.start_time.isoformat() if next_ci and next_ci.start_time else None,
+        "next_is_sales_call": bool(getattr(next_ci, "is_sales_call", False)) if next_ci else False,
+    }
+
+
+def _batch_lead_pipeline_snapshots(
+    db: Session, org_id: uuid.UUID, client_ids: List[uuid.UUID]
+) -> Dict[uuid.UUID, Dict[str, Any]]:
+    """_lead_pipeline_snapshot for many clients from one narrow check-in query."""
+    now = datetime.now(timezone.utc)
+    rows = (
+        db.query(
+            ClientCheckIn.client_id,
+            ClientCheckIn.start_time,
+            ClientCheckIn.is_sales_call,
+            ClientCheckIn.sale_closed,
+            ClientCheckIn.event_id,
+        )
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id.in_(client_ids),
+            ClientCheckIn.cancelled.is_(False),
+        )
+        .all()
+    )
+    last: Dict[uuid.UUID, Any] = {}
+    nxt: Dict[uuid.UUID, Any] = {}
+    for r in rows:
+        if r.start_time is None:
+            continue
+        if r.start_time < now:
+            if r.is_sales_call is True and (r.client_id not in last or r.start_time > last[r.client_id].start_time):
+                last[r.client_id] = r
+        elif r.start_time > now and (r.client_id not in nxt or r.start_time < nxt[r.client_id].start_time):
+            nxt[r.client_id] = r
+    return {cid: _pipeline_snapshot_from(last.get(cid), nxt.get(cid)) for cid in client_ids}
 
 
 def _lead_pipeline_snapshot(db: Session, org_id: uuid.UUID, client_id: uuid.UUID) -> Dict[str, Any]:
@@ -189,14 +247,18 @@ def _fallback_opportunity_tags_from_insights(
     return []
 
 
-def _client_should_show_testimonial_chip(db: Session, org_id: uuid.UUID, client: Client) -> bool:
-    """Board chip when roi_state or latest insight documents a concrete win."""
+def _client_should_show_testimonial_chip(
+    db: Session, org_id: uuid.UUID, client: Client, recent_insights: Optional[List[ClientCallInsight]] = None
+) -> bool:
+    """Board chip when roi_state or latest insight documents a concrete win.
+
+    recent_insights: the client's 6 latest complete insights, when the caller batch-loaded them."""
     ls_lc = _lifecycle_str(client).lower().strip()
     if ls_lc not in TESTIMONIAL_ELIGIBLE_LIFECYCLES:
         return False
     if client_has_expansion_win_basis(client):
         return True
-    rows = (
+    rows = recent_insights if recent_insights is not None else (
         db.query(ClientCallInsight)
         .filter(
             ClientCallInsight.org_id == org_id,
@@ -224,25 +286,77 @@ def _resolve_client_board_tags(
     *,
     stored_tags: Optional[List[str]] = None,
     fallback_tags: Optional[List[str]] = None,
+    pipe: Optional[Dict[str, Any]] = None,
+    recent_insights: Optional[List[ClientCallInsight]] = None,
+    offer_terms: Optional[set] = None,
+    core_offer: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """
     Kanban/drawer tag chips: merge persisted summary, latest insight tags, and win-based testimonial.
+
+    The testimonial chip is decided last by the testimonial bar (repeated sizeable wins, at least
+    half tied to the core offer's promise; see roi_signal_validation.evaluate_testimonial_bar).
+    With JEV_TESTIMONIAL_MODE=on, a confident cached Jev read decides instead (testimonial_jev.py).
+    offer_terms / core_offer: the org's offer outcome words and core offer, when the caller
+    already resolved them.
     """
     stored = [str(t).lower().strip() for t in (stored_tags or []) if str(t).strip()]
     fb = [str(t).lower().strip() for t in (fallback_tags or []) if str(t).strip()]
     merged = list(dict.fromkeys(stored + fb))
-    if _client_should_show_testimonial_chip(db, org_id, client) and "testimonial" not in merged:
+    if _client_should_show_testimonial_chip(db, org_id, client, recent_insights) and "testimonial" not in merged:
         merged.insert(0, "testimonial")
-    pipe = _lead_pipeline_snapshot(db, org_id, client.id)
+    if pipe is None:
+        pipe = _lead_pipeline_snapshot(db, org_id, client.id)
     bypass = upsell_referral_testimonial_gate_bypass(client)
     win_basis = client_has_expansion_win_basis(client)
-    return normalize_display_tags_for_client(
+    tags = normalize_display_tags_for_client(
         _lifecycle_str(client),
         pipe,
         merged,
         testimonial_gate_bypass=bypass,
         has_expansion_win_basis=win_basis,
     )
+    if _lifecycle_str(client).lower().strip() in TESTIMONIAL_ELIGIBLE_LIFECYCLES:
+        if offer_terms is None:
+            ladder = resolve_org_offer_ladder(db, org_id)
+            offer_terms = offer_outcome_terms(ladder)
+            core_offer = ladder.get("core_offer") if isinstance(ladder, dict) else None
+        rows = recent_insights if recent_insights is not None else _recent_complete_insights(db, org_id, client.id)
+        wins = _client_win_texts(client, rows)
+        from app.services import testimonial_jev
+
+        worthy = testimonial_jev.cached_decision(client, core_offer, wins)
+        if worthy is None:
+            worthy = bool(evaluate_testimonial_bar(wins, offer_terms)["worthy"])
+        tags = [t for t in tags if t != "testimonial"]
+        if worthy:
+            tags.insert(0, "testimonial")
+    return tags
+
+
+def _recent_complete_insights(db: Session, org_id: uuid.UUID, client_id: uuid.UUID, limit: int = 6) -> List[ClientCallInsight]:
+    return (
+        db.query(ClientCallInsight)
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.client_id == client_id,
+            ClientCallInsight.status == "complete",
+        )
+        .order_by(desc(ClientCallInsight.computed_at))
+        .limit(limit)
+        .all()
+    )
+
+
+def _client_win_texts(client: Client, rows: List[ClientCallInsight]) -> List[str]:
+    """Win statements from the client's recent call insights plus the best testimonial quote on record."""
+    texts: List[str] = []
+    for r in rows or []:
+        texts.extend(insight_win_texts(r.insight_json))
+    roi = (client.meta or {}).get("roi_state") if isinstance(client.meta, dict) else None
+    if isinstance(roi, dict) and str(roi.get("testimonial_best_quote") or "").strip():
+        texts.append(str(roi["testimonial_best_quote"]).strip())
+    return texts
 
 
 def _batch_fallback_opportunity_tags(
@@ -397,12 +511,17 @@ def run_call_insight_for_fathom_record(
 
     org_offer_ladder = resolve_org_offer_ladder(db, org_id)
     org_sales_lens = resolve_org_sales_lens(db, org_id)
-    insight_json = compute_call_insight_json(
+    from app.services.call_insight_jev import run_call_insight
+
+    insight_json = run_call_insight(
         context_pack=pack,
         lifecycle=_lifecycle_str(client),
         org_id=org_id,
         offer_ladder=org_offer_ladder,
         sales_lens=org_sales_lens,
+        attendees=rec.attendees_json if isinstance(rec.attendees_json, list) else None,
+        db=db,
+        subject_id=fathom_call_record_id,
     )
     if not insight_json:
         row = existing or ClientCallInsight(
@@ -481,6 +600,24 @@ def run_call_insight_for_fathom_record(
         fathom_call_record_id,
         row.id,
     )
+
+    # Sweep's own consulting clients: the call's takeaways become draft tasks on the
+    # roadmap of the org they run (the coach approves before the client sees them).
+    try:
+        from app.services.roadmap_call_tasks import draft_tasks_from_call_insight
+
+        sp = db.begin_nested()
+        try:
+            if draft_tasks_from_call_insight(db, row):
+                sp.commit()
+                db.commit()
+            else:
+                sp.rollback()
+        except Exception:
+            sp.rollback()
+            raise
+    except Exception as e:
+        logger.warning("roadmap call takeaways skipped insight=%s: %s", row.id, e)
 
     try:
         from app.services.org_sales_theme_service import record_from_completed_insight
@@ -1017,6 +1154,34 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
     )
     client_by_id = {c.id: c for c in clients}
     fallback_map = _batch_fallback_opportunity_tags(db, org_id, client_ids)
+    pipes = _batch_lead_pipeline_snapshots(db, org_id, client_ids)
+    ladder = resolve_org_offer_ladder(db, org_id)
+    offer_terms = offer_outcome_terms(ladder)
+    core_offer = ladder.get("core_offer") if isinstance(ladder, dict) else None
+    # 6 latest complete insights per client, one query (testimonial chip check).
+    ranked = (
+        db.query(
+            ClientCallInsight.id.label("iid"),
+            func.row_number()
+            .over(partition_by=ClientCallInsight.client_id, order_by=desc(ClientCallInsight.computed_at))
+            .label("rn"),
+        )
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.client_id.in_(client_ids),
+            ClientCallInsight.status == "complete",
+        )
+        .subquery()
+    )
+    recent_rows = (
+        db.query(ClientCallInsight, ranked.c.rn)
+        .join(ranked, ranked.c.iid == ClientCallInsight.id)
+        .filter(ranked.c.rn <= 6)
+        .all()
+    )
+    recent_by_cid: Dict[uuid.UUID, List[ClientCallInsight]] = {cid: [] for cid in client_ids}
+    for row, rn in sorted(recent_rows, key=lambda t: t[1]):
+        recent_by_cid.setdefault(row.client_id, []).append(row)
     for cid in client_ids:
         c = client_by_id.get(cid)
         if not c:
@@ -1032,6 +1197,10 @@ def get_call_insight_tags_batch(db: Session, org_id: uuid.UUID, client_ids: List
             c,
             stored_tags=stored_tags,
             fallback_tags=fb_tags,
+            pipe=pipes.get(cid),
+            recent_insights=recent_by_cid.get(cid, []),
+            offer_terms=offer_terms,
+            core_offer=core_offer,
         )
         headline = (summ.headline or "")[:120] if summ else ""
         out[str(cid)] = {"tags": tags, "headline": headline}

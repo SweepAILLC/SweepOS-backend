@@ -10,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.consulting import normalize_consulting_tier
 from app.core.config import settings
 from app.models.organization import Organization
 from app.models.organization_invitation import OrganizationInvitation
@@ -100,8 +101,9 @@ def ensure_invite_organization(
     name = (org_name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Organization name is required")
-    tier = (consulting_tier or "").strip() or None
-    if tier not in ("pro_consulting", "core_consulting"):
+    try:
+        tier = normalize_consulting_tier(consulting_tier)
+    except ValueError:
         tier = None
     org = Organization(name=name[:255], consulting_tier=tier)
     db.add(org)

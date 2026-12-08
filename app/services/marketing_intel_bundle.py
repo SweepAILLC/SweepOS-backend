@@ -322,6 +322,67 @@ def list_org_sales_themes_for_mcp(
     }
 
 
+# Compact shapes for the MCP bootstrap. The full versions stay one call away
+# (get_org_sales_signals, get_marketing_ideas), so the "read this first" tool fits an AI
+# client's context without cutting the evidence it needs.
+_BUNDLE_INSIGHTS = 12
+_BUNDLE_ACTIVE_CLIENTS = 8
+_INSIGHT_DROP = {"client_state_synthesis"}
+_ACTIVE_CLIENT_DROP = {"client_state_synthesis", "next_steps"}
+_IDEA_KEEP = ("id", "format", "title", "hook", "priority_reference")
+
+
+def _rows_without(rows: Any, drop: set, limit: int) -> List[Any]:
+    if not isinstance(rows, list):
+        return []
+    return [
+        {k: v for k, v in r.items() if k not in drop} if isinstance(r, dict) else r
+        for r in rows[:limit]
+    ]
+
+
+def compact_sales_signals(signals: Dict[str, Any]) -> Dict[str, Any]:
+    """Sales signals for the bootstrap: newest insights without long narratives."""
+    out = {k: v for k, v in signals.items() if k not in ("insights", "active_client_insights", "meeting_summaries")}
+    insights = signals.get("insights") or []
+    active = signals.get("active_client_insights") or []
+    out["insights"] = _rows_without(insights, _INSIGHT_DROP, _BUNDLE_INSIGHTS)
+    out["active_client_insights"] = _rows_without(active, _ACTIVE_CLIENT_DROP, _BUNDLE_ACTIVE_CLIENTS)
+    out["counts"] = {
+        "insights": len(insights) if isinstance(insights, list) else 0,
+        "active_client_insights": len(active) if isinstance(active, list) else 0,
+        "meeting_summaries": len(signals.get("meeting_summaries") or []),
+    }
+    out["more"] = (
+        "Compact view: newest insights without client_state_synthesis; meeting summaries "
+        "left out. Call get_org_sales_signals (limit/offset) for every insight, the full "
+        "client narratives and meeting summaries."
+    )
+    return out
+
+
+def compact_content_bundle(bundle: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Drafted ideas as titles + hooks per stage; get_marketing_ideas has the full concepts."""
+    if not isinstance(bundle, dict):
+        return bundle
+    out = {k: v for k, v in bundle.items() if k != "stages"}
+    stages = []
+    for st in bundle.get("stages") or []:
+        if not isinstance(st, dict):
+            continue
+        stages.append({
+            "id": st.get("id"),
+            "title": st.get("title"),
+            "concepts": [
+                {k: c.get(k) for k in _IDEA_KEEP if k in c}
+                for c in (st.get("concepts") or []) if isinstance(c, dict)
+            ],
+        })
+    out["stages"] = stages
+    out["more"] = "Titles and hooks only. Call get_marketing_ideas for bullets, why_for_icp and funnel path."
+    return out
+
+
 def get_marketing_intel_bootstrap_for_mcp(
     db: Session,
     org_id: uuid.UUID,
@@ -347,6 +408,10 @@ def get_marketing_intel_bootstrap_for_mcp(
     sp_source, sp_paragraphs = build_sales_playbook_for_studio(db, org_id, use_llm_synthesis=False)
     signals = get_org_sales_signals_for_mcp(db, org_id)
     intel = get_org_intelligence_for_mcp(db, org_id, user_id=user_id, signals=signals)
+    # The same signals object is already top-level sales_signals; sending it twice doubled
+    # this payload (~80k chars on a busy org) for no new information.
+    intel = {k: v for k, v in intel.items() if k != "signals"}
+    intel["signals"] = "Same as sales_signals at the top level (read signals.* paths there)."
 
     content_bundle: Optional[Dict[str, Any]] = None
     batch_id: Optional[str] = None
@@ -361,9 +426,9 @@ def get_marketing_intel_bootstrap_for_mcp(
         "org_id": str(org_id),
         "knowledge": knowledge,
         "sales_playbook": {"source": sp_source, "paragraphs": sp_paragraphs},
-        "sales_signals": signals,
+        "sales_signals": compact_sales_signals(signals),
         "intelligence": intel,
-        "content_bundle": content_bundle,
+        "content_bundle": compact_content_bundle(content_bundle),
         "batch_id": batch_id,
         "usage": (
             "Use sales_signals (objections, struggles, wins, stories, themes) + knowledge "

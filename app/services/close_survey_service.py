@@ -35,6 +35,7 @@ from app.schemas.close_survey import (
 )
 from app.services.offer_ladder import resolve_org_offer_ladder
 from app.services.terminal_metrics_service import invalidate_terminal_monthly_trends_cache
+from app.services.client_automation import enter_lead_stage
 
 _ORGANIC_LEAD_KEY = "organic"
 _DEFAULT_LEAD_SOURCES = (
@@ -75,7 +76,7 @@ def _client_display_name(client: Client) -> str:
 
 def _lifecycle_str(state: Any) -> str:
     if state is None:
-        return "qualified"
+        return "engaged"
     if hasattr(state, "value"):
         return str(state.value)
     return str(state)
@@ -603,12 +604,10 @@ def submit_close_survey(
     if outcome == "yes":
         _force_active(client)
     elif outcome == "no_show":
-        client.lifecycle_state = LifecycleState.QUALIFIED
-        client.last_activity_at = datetime.utcnow()
+        enter_lead_stage(client, LifecycleState.NO_SHOW)
     else:
-        # No Close → nurturing; call flags left empty above.
-        client.lifecycle_state = LifecycleState.NURTURING
-        client.last_activity_at = datetime.utcnow()
+        # No Close → engaged; call flags left empty above.
+        enter_lead_stage(client, LifecycleState.ENGAGED)
 
     # 3) Offer enrollment — capture prior contract so KPI revenue uses a delta
     # (avoids double-counting when drawer already synced the same amount).

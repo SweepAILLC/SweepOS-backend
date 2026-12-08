@@ -10,7 +10,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import desc
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm import Session, joinedload, object_session
 
 from app.models.client import Client, LifecycleState
 from app.models.client_call_insight import ClientCallInsight
@@ -168,6 +168,8 @@ def _insight_source(r: "ClientCallInsight") -> Dict[str, Any]:
 def _recent_call_insights(db: Session, org_id: uuid.UUID, limit: int = 22) -> List[Dict[str, Any]]:
     rows = (
         db.query(ClientCallInsight)
+        # Each row's source line needs its client and call record: load them in the same query.
+        .options(joinedload(ClientCallInsight.client), joinedload(ClientCallInsight.fathom_call_record))
         .filter(ClientCallInsight.org_id == org_id, ClientCallInsight.status == "complete")
         .order_by(desc(ClientCallInsight.computed_at))
         .limit(limit)
@@ -212,6 +214,8 @@ def _active_client_insights(db: Session, org_id: uuid.UUID, limit: int = 14) -> 
     """Call insights for clients currently in ACTIVE lifecycle (delivery / retention friction)."""
     rows = (
         db.query(ClientCallInsight)
+        # Each row's source line needs its client and call record: load them in the same query.
+        .options(joinedload(ClientCallInsight.client), joinedload(ClientCallInsight.fathom_call_record))
         .join(Client, Client.id == ClientCallInsight.client_id)
         .filter(
             ClientCallInsight.org_id == org_id,
@@ -446,13 +450,16 @@ def build_sales_playbook_for_studio(
     org_id: uuid.UUID,
     *,
     use_llm_synthesis: bool = True,
+    signals: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[str]]:
     """
     Returns (source, paragraphs) for legacy UI context and helpers.
 
     Bootstrap uses use_llm_synthesis=False so the tab loads quickly (deterministic copy from signals).
+    Pass ``signals`` when the caller already collected them (saves a second pass).
     """
-    signals = collect_fathom_sales_signals(db, org_id)
+    if signals is None:
+        signals = collect_fathom_sales_signals(db, org_id)
     if not signals["has_any"]:
         return "default", list(DEFAULT_SALES_PLAYBOOK_PARAGRAPHS)
 

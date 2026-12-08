@@ -34,7 +34,7 @@ def test_require_funnel_write_access_denies_without_scope():
     # db is never touched when the scope check fails first.
     result = mcp_server._require_funnel_write_access(None, org_id, {"scope": "clients:read"})
     assert result is not None
-    assert '"error": "insufficient_scope"' in result["content"][0]["text"]
+    assert '"error":"insufficient_scope"' in result["content"][0]["text"]
 
 
 def test_require_funnel_write_access_denies_when_org_opted_out():
@@ -42,7 +42,7 @@ def test_require_funnel_write_access_denies_when_org_opted_out():
     db = _db_returning(_org(enabled=False))
     result = mcp_server._require_funnel_write_access(db, org_id, {"scope": "funnels:write"})
     assert result is not None
-    assert '"error": "scorecard_writes_disabled"' in result["content"][0]["text"]
+    assert '"error":"scorecard_writes_disabled"' in result["content"][0]["text"]
 
 
 def test_require_funnel_write_access_denies_when_org_missing():
@@ -50,7 +50,7 @@ def test_require_funnel_write_access_denies_when_org_missing():
     db = _db_returning(None)
     result = mcp_server._require_funnel_write_access(db, org_id, {"scope": "funnels:write"})
     assert result is not None
-    assert '"error": "scorecard_writes_disabled"' in result["content"][0]["text"]
+    assert '"error":"scorecard_writes_disabled"' in result["content"][0]["text"]
 
 
 def test_require_funnel_write_access_allows_scope_plus_opt_in():
@@ -68,7 +68,7 @@ def test_run_tool_gates_write_tools_before_dispatch():
             org_id, None, user_id=uuid.uuid4(), auth_ctx={"scope": ""},
         )
     dispatch.assert_not_called()
-    assert '"error": "insufficient_scope"' in result["content"][0]["text"]
+    assert '"error":"insufficient_scope"' in result["content"][0]["text"]
 
 
 def test_update_funnel_ad_spend_rejects_invalid_input_without_touching_db():
@@ -99,7 +99,7 @@ def test_update_funnel_ad_spend_calls_upsert_with_mcp_agent_source():
     require_funnel.assert_called_once()
     assert upsert.call_args.kwargs["source"] == "mcp_agent"
     assert upsert.call_args.kwargs["ads_deployed"] == 2
-    assert '"source": "mcp_agent"' in result["content"][0]["text"]
+    assert '"source":"mcp_agent"' in result["content"][0]["text"]
 
 
 def test_update_funnel_ad_spend_reports_cleared_week():
@@ -110,7 +110,7 @@ def test_update_funnel_ad_spend_reports_cleared_week():
         result = mcp_server._run_funnel_write_tool(
             "update_funnel_ad_spend", {"week_start": "2026-09-28", "amount_usd": 0}, org_id, None, user_id=uuid.uuid4()
         )
-    assert '"cleared": true' in result["content"][0]["text"]
+    assert '"cleared":true' in result["content"][0]["text"]
 
 
 def test_set_funnel_scorecard_metric_rejects_ad_spend_keys_as_wrong_tool():
@@ -123,7 +123,7 @@ def test_set_funnel_scorecard_metric_rejects_ad_spend_keys_as_wrong_tool():
             None,
             user_id=uuid.uuid4(),
         )
-        assert '"error": "wrong_tool"' in result["content"][0]["text"]
+        assert '"error":"wrong_tool"' in result["content"][0]["text"]
 
 
 def test_set_funnel_scorecard_metric_calls_set_override_with_mcp_agent_source():
@@ -141,7 +141,7 @@ def test_set_funnel_scorecard_metric_calls_set_override_with_mcp_agent_source():
         )
     called_kwargs = set_override.call_args.kwargs
     assert called_kwargs.get("source") == "mcp_agent"
-    assert '"metric_key": "leads"' in result["content"][0]["text"]
+    assert '"metric_key":"leads"' in result["content"][0]["text"]
 
 
 def test_set_funnel_scorecard_metric_surfaces_non_editable_rejection():

@@ -148,8 +148,8 @@ def action_supports_email_draft(client: Client, action: Dict[str, Any]) -> bool:
         pri = 0
 
     cold = LifecycleState.COLD_LEAD.value
-    nurturing = LifecycleState.NURTURING.value
-    qualified = LifecycleState.QUALIFIED.value
+    engaged = LifecycleState.ENGAGED.value
+    no_show = LifecycleState.NO_SHOW.value
     booked = LifecycleState.BOOKED.value
     active = LifecycleState.ACTIVE.value
     off = LifecycleState.OFFBOARDING.value
@@ -158,10 +158,10 @@ def action_supports_email_draft(client: Client, action: Dict[str, Any]) -> bool:
     eligible = {
         (cold, 1),
         (cold, 2),
-        (nurturing, 1),
-        (nurturing, 2),
-        (qualified, 1),
-        (qualified, 2),
+        (engaged, 1),
+        (engaged, 2),
+        (no_show, 1),
+        (no_show, 2),
         (booked, 1),
         (booked, 2),
         (active, 3),
@@ -248,9 +248,9 @@ def _personalized_detail_for_action(client: Client, action: Dict[str, Any]) -> s
         if pri == 2:
             return f"Offer {d} one low-friction next step (content, audit, or short call) before archiving.{nh}"
 
-    if ls == LifecycleState.QUALIFIED.value:
+    if ls == LifecycleState.ENGAGED.value:
         if pri == 1:
-            return f"Reach {d} while interest is fresh—reference what they opted in for.{nh}"
+            return f"Reach {d} while interest is fresh—reference what they opted in for or what came up on the last call.{nh}"
         if pri == 2:
             return f"Move {d} toward a booked sales call with one calendar link or concrete offer.{nh}"
 
@@ -260,11 +260,11 @@ def _personalized_detail_for_action(client: Client, action: Dict[str, Any]) -> s
         if pri == 2:
             return f"Send {d} a tight pre-call recap and what to prepare.{nh}"
 
-    if ls == LifecycleState.NURTURING.value:
+    if ls == LifecycleState.NO_SHOW.value:
         if pri == 1:
-            return f"The sales call did not close—ask {d} what blocked the decision and address it directly.{nh}"
+            return f"{d} missed the sales call—send a short, no-guilt note with two new times.{nh}"
         if pri == 2:
-            return f"Send {d} a nurture sequence with one new angle (case study, offer tweak, or deadline).{nh}"
+            return f"Give {d} one reason to show up next time (a result, a case study, or what they'll leave with).{nh}"
 
     if ls == LifecycleState.ACTIVE.value:
         if pri == 1:
@@ -336,9 +336,9 @@ def default_actions_for_client(client: Client) -> tuple[Optional[str], List[Dict
                 _new_action("Offer one simple way to restart (call, audit, or trial)", category="conversion", priority=2),
             ],
         )
-    if ls == LifecycleState.QUALIFIED.value:
+    if ls == LifecycleState.ENGAGED.value:
         return (
-            "Move this opt-in toward a booked conversation",
+            "Move this warm lead toward a booked conversation",
             [
                 _new_action("Send a personalized follow-up within 24–48 hours", category="conversion", priority=1),
                 _new_action("Offer a clear next step (short call, audit, or trial)", category="conversion", priority=2),
@@ -352,12 +352,12 @@ def default_actions_for_client(client: Client) -> tuple[Optional[str], List[Dict
                 _new_action("Send program/options summary and pre-call prep", category="conversion", priority=2),
             ],
         )
-    if ls == LifecycleState.NURTURING.value:
+    if ls == LifecycleState.NO_SHOW.value:
         return (
-            "Recover the deal after a no-close sales call",
+            "Rebook after a missed sales call",
             [
-                _new_action("Ask what blocked the decision and address objections directly", category="conversion", priority=1),
-                _new_action("Send a nurture follow-up with one new angle or offer tweak", category="conversion", priority=2),
+                _new_action("Send a short, no-guilt note with two new call times", category="conversion", priority=1),
+                _new_action("Share one reason the call is worth their time", category="conversion", priority=2),
             ],
         )
     if ls == LifecycleState.ACTIVE.value:

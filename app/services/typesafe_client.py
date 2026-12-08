@@ -186,7 +186,16 @@ def _semaphore() -> threading.BoundedSemaphore:
 
 
 def jev_available() -> bool:
-    return bool((settings.JEV_API_KEY or "").strip())
+    """Key configured and the vendor/legal checklist signed off (JEV_PROCESSING_APPROVED)."""
+    return bool((settings.JEV_API_KEY or "").strip()) and bool(settings.JEV_PROCESSING_APPROVED)
+
+
+def org_opted_out(org_id: Optional[uuid.UUID]) -> bool:
+    """Orgs listed in JEV_ORG_OPT_OUT never send data to Jev (their coaches declined the subprocessor)."""
+    if org_id is None:
+        return False
+    listed = {s.strip().lower() for s in str(settings.JEV_ORG_OPT_OUT or "").split(",") if s.strip()}
+    return str(org_id).lower() in listed
 
 
 def feature_mode(feature_setting: str) -> str:
@@ -243,8 +252,12 @@ def ask(
     """
     if not isinstance(identity, Identity):
         raise TypeError("ask() needs an Identity; pass Identity() if the state names no one")
-    if not jev_available():
+    if not (settings.JEV_API_KEY or "").strip():
         raise JevUnavailableError("JEV_API_KEY not configured")
+    if not settings.JEV_PROCESSING_APPROVED:
+        raise JevUnavailableError("Jev data processing not approved (JEV_PROCESSING_APPROVED)")
+    if org_opted_out(org_id):
+        raise JevUnavailableError("org opted out of Jev processing")
     if not questions:
         raise ValueError("ask() needs at least one question")
 

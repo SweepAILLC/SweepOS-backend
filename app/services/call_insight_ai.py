@@ -13,7 +13,7 @@ ALLOWED_TAGS = frozenset(
 )
 CLIP_KINDS = frozenset({"testimonial", "win", "objection", "question", "other"})
 
-LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "nurturing", "qualified", "booked"})
+LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
 
 
 def _is_lead_pipeline(lifecycle: str) -> bool:
@@ -106,6 +106,8 @@ def _client_state_synthesis_rules(lifecycle: str) -> str:
 
 
 PROMPT_VERSION = "v1.1"
+# Same prompt plus Stage A's FIXED_FACTS (call_insight_jev.py, JEV_CALL_INSIGHT_MODE=on).
+PROMPT_VERSION_STAGE_B = "v1.1-jevB"
 
 # Extracts structured coaching/ROI signals from a transcript into internal JSON —
 # never shown to the client — exempt from LLM.md's "generative calls" persona
@@ -142,7 +144,7 @@ SYSTEM_PROMPT = (
     '"evidence_quote": string or null (verbatim substring from transcript when confirmed_on_call is true, else null) '
     "}, "
     "LEAD_FOLLOW_UP_TOOL RULES: Only for pre-payment pipeline lifecycles "
-    "(cold_lead, nurturing, qualified, booked) in DATA.lifecycle. "
+    "(cold_lead, engaged, booked, no_show) in DATA.lifecycle. "
     "If the transcript explicitly confirms a specific calendar date or unambiguous day for the next follow-up "
     "(e.g. they agree to reconnect Tuesday, next Friday the 15th), set confirmed_on_call true and due_date_iso to that date. "
     "If the call only says vague timing ('soon', 'next week' without a date), or no follow-up date was agreed, "
@@ -248,7 +250,9 @@ def compute_call_insight_json(
     org_id: Optional[uuid.UUID] = None,
     offer_ladder: Optional[Dict[str, Any]] = None,
     sales_lens: Optional[Dict[str, Any]] = None,
+    jev_facts: str = "",
 ) -> Optional[Dict[str, Any]]:
+    """jev_facts: Stage A's decisions as fixed facts (call_insight_jev.facts_for_stage_b); empty = today's prompt."""
     if not llm_available():
         return None
 
@@ -259,6 +263,8 @@ def compute_call_insight_json(
         sys_full += " " + _OFFER_LADDER_RULES
     if sales_lens:
         sys_full += " " + _SALES_LENS_RULES
+    if jev_facts:
+        sys_full += " " + jev_facts
 
     user_obj: Dict[str, Any] = {
         "lifecycle": lifecycle,
@@ -275,7 +281,7 @@ def compute_call_insight_json(
     try:
         raw = chat_json(
             sys_full, user, temperature=0.2, timeout=120.0, org_id=org_id,
-            feature="call_insight", prompt_version=PROMPT_VERSION,
+            feature="call_insight", prompt_version=PROMPT_VERSION_STAGE_B if jev_facts else PROMPT_VERSION,
         )
     except Exception:
         return None
@@ -397,6 +403,9 @@ def validate_and_normalize_insight_json(raw: Dict[str, Any]) -> Dict[str, Any]:
         }
         out["lead_follow_up"] = {"confirmed_on_call": False, "due_date_iso": None, "evidence_quote": None}
         out["deal_context"] = normalize_deal_context(None)
+
+    if isinstance(raw.get("_jev"), dict):
+        out["_jev"] = raw["_jev"]  # Stage A answers (call_insight_jev); kept through re-validation
 
     return out
 

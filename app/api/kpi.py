@@ -45,7 +45,11 @@ from app.services.kpi_compute import (
     normalize_thresholds,
     thresholds_as_dict,
 )
-from app.services.kpi_org_totals import fold_org_daily_totals
+from app.services.kpi_org_totals import (
+    CLOSELOOP_OWNED_FIELDS,
+    DM_SOURCE_CLOSELOOP,
+    fold_org_daily_totals,
+)
 from app.services.kpi_integration_sync import (
     paid_leads_by_day,
     compute_funnel_summary,
@@ -523,6 +527,12 @@ def _upsert_kpi_entry_for_org(
         db.add(row)
 
     payload = dict(payload)
+    if rep_user_id is None and getattr(row, "dm_source", None) == DM_SOURCE_CLOSELOOP:
+        # The org row's DM fields are Closeloop's; a manual org-level edit would be
+        # reverted by the next sync, so it is ignored. Setters' own rows (EODs) are
+        # editable and add on top.
+        for field in CLOSELOOP_OWNED_FIELDS:
+            payload.pop(field, None)
     if additive:
         payload = _merge_additive_payload(row, payload)
     # Auto-fill new_followers from previous day's total if not explicitly provided.
@@ -963,9 +973,16 @@ def get_public_kpi_reps(token: str, db: Session = Depends(get_db)):
     bench = _resolve_bench_by_token(db, token)
     sales = _sales_rep_ids(db, bench.org_id)
     members = list_org_member_options(db, bench.org_id)
+    from app.services.closeloop_client import get_closeloop_token
+
+    closeloop = get_closeloop_token(db, bench.org_id) is not None
     if sales:
-        return KpiRepOptionsResponse(reps=[m for m in members if uuid.UUID(str(m.id)) in sales], require_rep=True)
-    return KpiRepOptionsResponse(reps=members)
+        return KpiRepOptionsResponse(
+            reps=[m for m in members if uuid.UUID(str(m.id)) in sales],
+            require_rep=True,
+            closeloop_connected=closeloop,
+        )
+    return KpiRepOptionsResponse(reps=members, closeloop_connected=closeloop)
 
 
 def _sales_rep_ids(db: Session, org_id: uuid.UUID) -> set:

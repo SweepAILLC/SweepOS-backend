@@ -74,6 +74,19 @@ class FunnelUpdate(BaseModel):
     domain: Optional[str] = None
     env: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _name_not_blank(self):
+        # Renaming is allowed any time (events and leads key on funnel_id, not the name),
+        # but the column is NOT NULL, so a sent name must be real text.
+        if "name" in self.model_fields_set:
+            name = (self.name or "").strip()
+            if not name:
+                raise ValueError("Funnel name can't be empty")
+            if len(name) > 200:
+                raise ValueError("Funnel name must be at most 200 characters")
+            self.name = name
+        return self
+
 
 class Funnel(FunnelBase):
     id: UUID
@@ -137,6 +150,14 @@ class FunnelLeadIn(BaseModel):
     )
     visitor_id: Optional[str] = Field(
         None, max_length=200, description="trackEvent visitor id; fallback UTM lookup key"
+    )
+    partial: bool = Field(
+        False,
+        description=(
+            "True for an abandoned-form capture sent before the visitor submits. Stored "
+            "and shown on the Leads tab, but not counted as an opt-in (and not in the "
+            "lead digest) until a non-partial submission for the same lead arrives."
+        ),
     )
 
     @model_validator(mode="after")

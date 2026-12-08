@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -133,8 +133,11 @@ app.include_router(auth_google.router, prefix="/auth", tags=["auth-google"])
 app.include_router(mcp_oauth.router, tags=["mcp-oauth"])
 app.include_router(mcp_server.router, tags=["mcp"])
 app.include_router(clients.router, prefix="/clients", tags=["clients"])
+app.include_router(pipeline_notifications.router, prefix="/pipeline-notifications", tags=["pipeline-notifications"])
 app.include_router(automations.router, prefix="/automations", tags=["automations"])
 app.include_router(outreach.router, prefix="/outreach", tags=["outreach"])
+# Before content_studio.router: more specific /content-studio prefix.
+app.include_router(messaging_matrix.router, prefix="/content-studio/messaging-matrix", tags=["content-studio"])
 app.include_router(content_studio.router, prefix="/content-studio", tags=["content-studio"])
 app.include_router(call_library.router, prefix="/call-library", tags=["call-library"])
 app.include_router(events.router, prefix="/events", tags=["events"])
@@ -144,24 +147,31 @@ app.include_router(funnels.router, prefix="/funnels", tags=["funnels"])
 app.include_router(users.router, prefix="/users", tags=["users"])
 app.include_router(organizations.router, prefix="/organizations", tags=["organizations"])
 app.include_router(oauth.router, prefix="/oauth", tags=["oauth"])
+# Specific /integrations/fathom/* routes before the general integrations router.
+app.include_router(fathom_connections.router, prefix="/integrations/fathom", tags=["fathom-connections"])
+app.include_router(closeloop.router, prefix="/integrations/closeloop", tags=["closeloop"])
 app.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 app.include_router(finances.router, prefix="/integrations/finances", tags=["finances"])
 app.include_router(whop.router, prefix="/integrations/whop", tags=["whop"])
 app.include_router(stripe.router, prefix="/integrations/stripe", tags=["stripe"])
 app.include_router(ghl.router, prefix="/integrations/ghl", tags=["ghl"])
+app.include_router(sweep_setter.webhook_router, prefix="/webhooks", tags=["sweep-setter"])
 app.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 app.include_router(fathom_webhooks.router, prefix="/webhooks", tags=["fathom"])
 app.include_router(calendar_webhooks.router, prefix="/webhooks", tags=["calendar-webhooks"])
 app.include_router(ghl_webhooks.router, prefix="/webhooks", tags=["ghl-webhooks"])
 app.include_router(funnel_webhooks.router, prefix="/webhooks", tags=["funnel-webhooks"])
+app.include_router(client_roadmap.admin_router, prefix="/admin", tags=["client-roadmap"])
 app.include_router(admin.router, prefix="/admin", tags=["admin"])
 app.include_router(encryption.router, prefix="/admin", tags=["encryption"])
 app.include_router(email_ingestion.router, prefix="/webhooks", tags=["brevo-webhooks"])
 app.include_router(resources.router, prefix="/resources", tags=["resources"])
 app.include_router(portal.router, prefix="/portal", tags=["portal"])
+app.include_router(client_roadmap.portal_router, prefix="/portal", tags=["portal"])
 app.include_router(portal_funnel_simulator.router, prefix="/portal", tags=["portal"])
 app.include_router(content_angle_map.router, prefix="/portal", tags=["portal"])
 app.include_router(kpi.router, prefix="/kpi", tags=["kpi"])
+app.include_router(sweep_setter.router, prefix="/sweep-setter", tags=["sweep-setter"])
 app.include_router(team.router, prefix="/team", tags=["team"])
 app.include_router(close_survey.router, prefix="/close-survey", tags=["close-survey"])
 app.include_router(onboarding_survey.router, prefix="/onboarding-survey", tags=["onboarding-survey"])
@@ -238,9 +248,9 @@ def _ensure_schema_columns_on_startup() -> None:
         # lifecyclestate: ensure lowercase labels exist (migration 047) for ORM + API writes
         for label in (
             "cold_lead",
-            "nurturing",
-            "qualified",
+            "engaged",
             "booked",
+            "no_show",
             "active",
             "offboarding",
             "dead",
