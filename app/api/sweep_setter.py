@@ -54,7 +54,7 @@ class SweepSetterStatusResponse(BaseModel):
     status: Optional[str] = None
     host: Optional[str] = None
     last_error: Optional[str] = None
-    # Passed to the Stripe buy button so the purchase maps back to this org.
+    # Signed reference for the Stripe buy button. A raw org id is not accepted.
     client_reference_id: str
     customer_email: Optional[str] = None
     # Admin/owner: may buy, and may open the setup link.
@@ -117,13 +117,17 @@ def get_status(db: Session = Depends(get_db), current_user: User = Depends(get_c
     org_id = _org_id(current_user)
     acct = svc.get_account(db, org_id)
     if acct is not None:
-        acct = svc.refresh_account(db, acct)
+        try:
+            acct = svc.refresh_account(db, acct)
+        except CloseloopApiError as e:
+            if e.status_code != 429:
+                raise
     return SweepSetterStatusResponse(
         configured=partner.is_configured(),
         status=acct.status if acct else None,
         host=svc.client_host(acct.slug) if acct and acct.status != SweepSetterStatus.CANCELLED else None,
         last_error=acct.last_error if acct and acct.status == SweepSetterStatus.FAILED else None,
-        client_reference_id=str(org_id),
+        client_reference_id=svc.client_reference_for_org(org_id),
         customer_email=getattr(current_user, "email", None),
         can_manage=user_can_manage_org_integrations(current_user, db),
         can_preview=_can_preview(current_user, db),

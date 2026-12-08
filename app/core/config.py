@@ -227,8 +227,8 @@ class Settings(BaseSettings):
     # Signing secret of the Stripe webhook endpoint (on Sweep's own Stripe account) that
     # points at /webhooks/sweep-setter/stripe. Required: unsigned events are rejected.
     SWEEP_SETTER_STRIPE_WEBHOOK_SECRET: Optional[str] = None
-    # Optional: only act on Checkout Sessions created from this Payment Link (plink_...),
-    # the one behind the SWEEP Setter buy button.
+    # Required before a checkout can provision. plink_... of the SWEEP Setter buy button.
+    # Unset, or any other payment link: the event is ignored.
     SWEEP_SETTER_PAYMENT_LINK_ID: Optional[str] = None
     # Worker: pipeline follow-up expiry sweep (no_show → engaged, engaged → cold_lead). Also runs on boot.
     FOLLOW_UP_SWEEP_INTERVAL_SEC: int = 900
