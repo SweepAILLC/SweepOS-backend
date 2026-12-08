@@ -172,6 +172,7 @@ def _dispatcher_loop() -> None:
         )
     # Check hourly for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (6 h).
     last_closeloop_sync = 0.0
+    last_matrix_refresh_check = 0.0
     last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
         getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 3600) or 3600
@@ -414,6 +415,17 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("meta_ads sync enqueue failed")
                     last_meta_ads_sync = now
+                # Hourly: queue a Messaging Matrix refresh for orgs due one (once a day each).
+                if now - last_matrix_refresh_check >= 3600:
+                    try:
+                        from app.services.messaging_matrix_service import queue_scheduled_refreshes
+
+                        n = queue_scheduled_refreshes(db)
+                        if n:
+                            LOG.info("messaging matrix scheduled refresh queued for %d org(s)", n)
+                    except Exception:
+                        LOG.exception("messaging matrix scheduled refresh check failed")
+                    last_matrix_refresh_check = now
                 if (
                     closeloop_sync_check_interval > 0
                     and now - last_closeloop_sync >= closeloop_sync_check_interval

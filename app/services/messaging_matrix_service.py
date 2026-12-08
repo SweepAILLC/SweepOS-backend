@@ -8,6 +8,9 @@ Pipeline (refresh_matrix):
 4. Score every item and every angle in code (messaging_matrix_scoring).
 5. Rewrite reasoning (LLM) only for angles whose score moved REASONING_REWRITE_DELTA+.
 
+The worker queues a refresh once a day per org with content (queue_scheduled_refreshes);
+coaches can also refresh by hand.
+
 Recreate (recreate_angle) drafts hooks and an outline from an angle's best transcripts.
 Drafts are stored with approved=False and are never posted.
 
@@ -171,6 +174,76 @@ def mark_queued(org_id: uuid.UUID) -> None:
 
 def is_refresh_active(org_id: uuid.UUID) -> bool:
     return get_refresh_status(org_id).get("state") in ("queued", "running")
+
+
+# ----- scheduled refresh ------------------------------------------------------------------
+
+_local_daily: Dict[str, datetime] = {}
+
+
+def _claim_scheduled(org_id: uuid.UUID, interval_sec: int, now: datetime) -> bool:
+    """True once per interval per org, across worker restarts and several workers (Redis
+    SET NX with a TTL). Falls back to process memory without Redis."""
+    r = _redis()
+    if r is not None:
+        try:
+            return bool(r.set(f"mm:scheduled:{org_id}", now.isoformat(), nx=True, ex=max(60, interval_sec - 3600)))
+        except Exception:  # noqa: BLE001
+            pass
+    last = _local_daily.get(str(org_id))
+    if last is not None and (now - last).total_seconds() < interval_sec - 3600:
+        return False
+    _local_daily[str(org_id)] = now
+    return True
+
+
+def orgs_with_matrix_content(db: Session) -> List[uuid.UUID]:
+    """Orgs with something to tag: a transcribed post in the organic window, or a Meta ad."""
+    since = datetime.utcnow() - timedelta(days=ORGANIC_WINDOW_DAYS)
+    organic = {
+        r[0]
+        for r in db.query(InstagramMedia.org_id)
+        .filter(InstagramMedia.transcript_status == "ok", InstagramMedia.posted_at >= since)
+        .distinct()
+    }
+    paid = {r[0] for r in db.query(MetaAd.org_id).distinct()}
+    return sorted(organic | paid, key=str)
+
+
+def queue_scheduled_refreshes(db: Session, *, now: Optional[datetime] = None) -> int:
+    """Worker, hourly: queue a refresh for every org with matrix access and content that
+    hasn't had one in MESSAGING_MATRIX_REFRESH_INTERVAL_SEC, at most
+    MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK per call. A refresh skips unchanged
+    content, so a quiet org costs no LLM calls. Returns how many were queued. Never raises."""
+    from app.core.config import settings
+    from app.long_jobs import schedule_background_work
+
+    interval = int(getattr(settings, "MESSAGING_MATRIX_REFRESH_INTERVAL_SEC", 86400) or 0)
+    cap = int(getattr(settings, "MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK", 10) or 0)
+    if interval <= 0 or cap <= 0:
+        return 0
+    now = now or datetime.utcnow()
+    queued = 0
+    try:
+        org_ids = orgs_with_matrix_content(db)
+    except Exception:  # noqa: BLE001
+        logger.exception("messaging matrix scheduled refresh: org scan failed")
+        db.rollback()
+        return 0
+    for org_id in org_ids:
+        if queued >= cap:
+            break  # the rest are still due and go in a later hour
+        try:
+            if not org_has_matrix_access(db, org_id) or is_refresh_active(org_id):
+                continue
+            if not _claim_scheduled(org_id, interval, now):
+                continue
+            mark_queued(org_id)
+            schedule_background_work(refresh_matrix_job, None, str(org_id), job_timeout=1800)
+            queued += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("messaging matrix scheduled refresh failed org=%s", org_id)
+    return queued
 
 
 # ----- text helpers -----------------------------------------------------------------------

@@ -227,7 +227,9 @@ def _openai_chat_json(
         ],
     }
     if max_tokens and max_tokens > 0:
-        body["max_tokens"] = int(max_tokens)
+        # max_completion_tokens: the GPT-5 family rejects max_tokens with a 400
+        # ("Unsupported parameter"), and every current chat model accepts this one.
+        body["max_completion_tokens"] = int(max_tokens)
     data = _post_with_retries(
         lambda c: c.post(url, headers=headers, json=body),
         timeout=timeout,
