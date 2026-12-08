@@ -344,6 +344,10 @@ def _survey_evidence(db: Session, org_id: uuid.UUID, start: date, end: date) -> 
     }
 
 
+MIN_WINDOW_DAYS = 28
+MAX_WINDOW_DAYS = 730
+
+
 def build_content_attribution(
     db: Session,
     org_id: uuid.UUID,
@@ -351,13 +355,30 @@ def build_content_attribution(
     days: int = 180,
     today: Optional[date] = None,
     coach_posts_per_week: Optional[float] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
 ) -> Dict[str, Any]:
+    """Trailing `days` to today, or the shared date-range filter's inclusive org-local
+    `start_date`..`end_date` (start None = all history, capped at MAX_WINDOW_DAYS).
+    Windows shorter than MIN_WINDOW_DAYS reach back so the weekly analysis has weeks."""
     from app.services.date_window import org_tz
 
     tz = org_tz(db, org_id)
-    today = today or datetime.now(timezone.utc).astimezone(tz).date()
+    real_today = today or datetime.now(timezone.utc).astimezone(tz).date()
+    if end_date is not None:
+        today = min(end_date, real_today)
+        first = start_date
+        if first is None:  # all time: from the first post, at most MAX_WINDOW_DAYS back
+            from app.services.instagram_performance import first_post_date
+
+            fp = first_post_date(db, org_id)
+            first = max(date.fromisoformat(fp), today - timedelta(days=MAX_WINDOW_DAYS - 1)) if fp else today
+        days = max(MIN_WINDOW_DAYS, min(MAX_WINDOW_DAYS, (today - first).days + 1))
+    else:
+        today = real_today
     start_week = monday_of(today - timedelta(days=days - 1))
     current_week = monday_of(today)
+    live_week = monday_of(real_today)
     history_from = min(start_week, current_week - timedelta(weeks=TARGET_LOOKBACK_WEEKS))
 
     post_weeks, first_post = _weekly_posts(db, org_id, tz, history_from, today)
@@ -378,9 +399,9 @@ def build_content_attribution(
                 "engagement_rate_pct": round(median(p["eng_rates"]), 2) if p.get("eng_rates") else None,
                 "organic_clients": clients.get(wk, 0),
                 "new_client_cash_cents": cash.get(wk, 0),
-                "in_progress": wk == current_week,
+                "in_progress": wk == live_week,
                 # Views still climbing on recent posts.
-                "provisional": wk == current_week or p.get("unsettled", 0) > 0,
+                "provisional": wk == live_week or p.get("unsettled", 0) > 0,
             }
         )
         wk += timedelta(weeks=1)
