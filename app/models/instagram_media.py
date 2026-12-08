@@ -92,3 +92,7 @@ class InstagramMedia(Base):
     transcript_status = Column(String(16), nullable=False, default="unavailable")  # unavailable|pending|ok|failed
     transcript_error = Column(Text, nullable=True)
     transcribed_at = Column(DateTime, nullable=True)
+
+    # Cached model reads about this post (content_growth_jev answers live under
+    # "content_growth_jev"). Never shown raw.
+    meta = Column(JSONB, nullable=True)

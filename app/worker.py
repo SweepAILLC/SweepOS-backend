@@ -278,6 +278,18 @@ def _dispatcher_loop() -> None:
                         except Exception:
                             pass
                     try:
+                        from app.services.content_growth_jev import refresh_content_growth_all_orgs
+
+                        n = refresh_content_growth_all_orgs(db)
+                        if n:
+                            LOG.info("jev content growth pass read %d post(s)", n)
+                    except Exception:
+                        LOG.exception("jev content growth pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
                         from app.services.account_signal_jev import refresh_account_signals_all_orgs
 
                         n = refresh_account_signals_all_orgs(db)
