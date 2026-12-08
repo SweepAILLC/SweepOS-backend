@@ -166,6 +166,19 @@ def auto_transcribe_new_posts(
     return count
 
 
+def new_transcripts_since(db: Session, org_id: uuid.UUID, since: datetime) -> int:
+    """Posts that got a transcript at or after `since` (naive UTC)."""
+    return (
+        db.query(InstagramMedia)
+        .filter(
+            InstagramMedia.org_id == org_id,
+            InstagramMedia.transcript_status == "ok",
+            InstagramMedia.transcribed_at >= since,
+        )
+        .count()
+    )
+
+
 def queue_matrix_refresh(db: Session, org_id: uuid.UUID) -> bool:
     """Queue a Messaging Matrix refresh so newly transcribed posts get tagged with an angle.
     Only for orgs with matrix access, and not while one is running. Never raises."""

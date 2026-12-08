@@ -868,6 +868,7 @@ def sync_instagram_for_org(
 
     transcribed = 0
     new_transcribed = 0
+    transcribe_started = datetime.now(timezone.utc).replace(tzinfo=None)
     try:
         from app.services.instagram_transcript_service import auto_transcribe_new_posts
 
@@ -894,9 +895,11 @@ def sync_instagram_for_org(
         logger.exception("instagram reel auto-transcribe (priority reference) failed org=%s", org_id)
 
     if transcribed:
-        from app.services.instagram_transcript_service import queue_matrix_refresh
+        from app.services.instagram_transcript_service import new_transcripts_since, queue_matrix_refresh
 
-        queue_matrix_refresh(db, org_id)
+        # Only real new transcripts: retries of posts that can't be transcribed count as tries.
+        if new_transcripts_since(db, org_id, transcribe_started):
+            queue_matrix_refresh(db, org_id)
 
     caps = resolve_capabilities(
         followers_count=followers,

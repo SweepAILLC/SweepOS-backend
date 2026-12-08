@@ -47,7 +47,9 @@ SETTLE_DAYS = 7  # metrics settle in about a week; asking earlier reads half the
 LOOKBACK_DAYS = 180  # same organic window as the Messaging Matrix
 TRANSCRIPT_CHARS = 6000
 CAPTION_CHARS = 1500
-WORKER_BATCH = 200
+WORKER_BATCH = 200  # Jev asks per pass
+MAX_CHECKS_PER_PASS = 2000  # posts whose state is rebuilt per pass, across all orgs
+RECHECK_DAYS = 7  # a post whose state didn't change is looked at again after this
 
 ROLES = {
     "audience": "It grew the audience: clearly more followers or reach than the account's usual post",
@@ -150,6 +152,7 @@ def refresh_post(db: Optional[Session], post: Any, ev: Dict[str, Any], *, rule_d
         return False
     state_hash = KIT.state_hash(state)
     if KIT.cached(post, state_hash) is not None:
+        mark_checked(post)
         return False
     if current == "shadow" and not KIT.shadow_sampled():
         return False
@@ -168,11 +171,46 @@ def refresh_post(db: Optional[Session], post: Any, ev: Dict[str, Any], *, rule_d
     return True
 
 
+def mark_checked(post: Any, now: Optional[datetime] = None) -> None:
+    """Record that the worker looked at the post and its state hadn't changed."""
+    meta = dict(post.meta) if isinstance(getattr(post, "meta", None), dict) else {}
+    hit = meta.get(META_CACHE_KEY)
+    if not isinstance(hit, dict):
+        return
+    meta[META_CACHE_KEY] = {**hit, "checked": (now or datetime.utcnow()).isoformat()}
+    post.meta = meta
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(post, "meta")
+    except Exception:
+        pass  # plain objects in unit tests
+
+
+def due(post: Any, now: datetime) -> bool:
+    """Never asked, or last asked / checked RECHECK_DAYS+ ago. Keeps a pass from rebuilding
+    every post's state (and reading every transcript) each time it runs."""
+    meta = post.meta if isinstance(getattr(post, "meta", None), dict) else {}
+    hit = meta.get(META_CACHE_KEY)
+    if not isinstance(hit, dict):
+        return True
+    stamp = hit.get("checked") or hit.get("at")
+    try:
+        seen = datetime.fromisoformat(str(stamp)).replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return True
+    return now - seen >= timedelta(days=RECHECK_DAYS)
+
+
 def refresh_content_growth_all_orgs(db: Session, *, batch: int = WORKER_BATCH) -> int:
     """Worker pass: Jev read for transcribed posts from the last LOOKBACK_DAYS, at least
-    SETTLE_DAYS old, whose state changed. Commits per org; stops after `batch` asks."""
+    SETTLE_DAYS old, that are due (see `due`) and whose state changed. Commits per org; stops
+    after `batch` asks or MAX_CHECKS_PER_PASS posts looked at. Transcripts are loaded only for
+    due posts."""
     if mode() == "off":
         return 0
+    from sqlalchemy.orm import defer
+
     from app.models.instagram_media import InstagramMedia
     from app.services.content_growth import growth_evidence, rule_read
 
@@ -184,19 +222,21 @@ def refresh_content_growth_all_orgs(db: Session, *, batch: int = WORKER_BATCH) -
         InstagramMedia.posted_at <= now - timedelta(days=SETTLE_DAYS),
     )
     org_ids: List[uuid.UUID] = [r[0] for r in base.with_entities(InstagramMedia.org_id).distinct().all()]
-    asked = 0
+    asked = checked = 0
     for org_id in org_ids:
-        posts = base.filter(InstagramMedia.org_id == org_id).all()
-        evidence = growth_evidence(db, org_id, posts)
+        posts = base.filter(InstagramMedia.org_id == org_id).options(defer(InstagramMedia.transcript)).all()
+        posts = [p for p in posts if due(p, now)][: MAX_CHECKS_PER_PASS - checked]
+        if not posts:
+            continue
+        evidence = growth_evidence(db, org_id, posts, baseline=True)
         for p in posts:
+            checked += 1
             ev = evidence.get(p.id)
-            if ev is None:
-                continue
-            if refresh_post(db, p, ev, rule_decision=rule_read(ev)["drove_growth"]):
+            if ev is not None and refresh_post(db, p, ev, rule_decision=rule_read(ev)["drove_growth"]):
                 asked += 1
             if asked >= batch:
                 break
         db.commit()
-        if asked >= batch:
+        if asked >= batch or checked >= MAX_CHECKS_PER_PASS:
             break
     return asked

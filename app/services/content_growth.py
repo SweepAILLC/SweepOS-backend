@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import math
 import uuid
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta
 from statistics import median
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import or_, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, load_only
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.models.instagram_media import InstagramMedia
 
@@ -105,9 +107,9 @@ def _organic_conversion_dates(db: Session, org_id: uuid.UUID, start: date, end: 
     return sorted(d for cid, d in conv.items() if cid not in paid)
 
 
-def _within(days: Sequence[date], lo: date, hi: date) -> int:
-    """Count of days d with lo <= d <= hi."""
-    return sum(1 for d in days if lo <= d <= hi)
+def _within(sorted_values: Sequence[Any], lo: Any, hi: Any) -> int:
+    """Count of values v with lo <= v <= hi in an ascending list (binary search)."""
+    return bisect_right(sorted_values, hi) - bisect_left(sorted_values, lo)
 
 
 def _not_story():
@@ -117,9 +119,19 @@ def _not_story():
     )
 
 
-def _posts_in(db: Session, org_id: uuid.UUID, start: datetime, end: datetime) -> List[InstagramMedia]:
+def _posts_in(
+    db: Session, org_id: uuid.UUID, start: datetime, end: datetime, *, light: bool = False
+) -> List[InstagramMedia]:
+    """Posts in [start, end), stories left out. Transcripts (up to 50k chars each) are never
+    loaded here; `light` loads only what the evidence needs."""
+    opts = (
+        [load_only(InstagramMedia.id, InstagramMedia.posted_at, InstagramMedia.views, InstagramMedia.reach)]
+        if light
+        else [defer(InstagramMedia.transcript)]
+    )
     return (
         db.query(InstagramMedia)
+        .options(*opts)
         .filter(
             InstagramMedia.org_id == org_id,
             InstagramMedia.posted_at >= start,
@@ -130,9 +142,13 @@ def _posts_in(db: Session, org_id: uuid.UUID, start: datetime, end: datetime) ->
     )
 
 
-def growth_evidence(db: Session, org_id: uuid.UUID, posts: Sequence[InstagramMedia]) -> Dict[uuid.UUID, Dict[str, Any]]:
+def growth_evidence(
+    db: Session, org_id: uuid.UUID, posts: Sequence[InstagramMedia], *, baseline: bool = False
+) -> Dict[uuid.UUID, Dict[str, Any]]:
     """Evidence for each post, keyed by InstagramMedia.id. A fixed number of queries whatever
-    the number of posts. Every number depends only on the post and what happened around it,
+    the number of posts. `baseline` adds the account's typical views and reach before each
+    post (median over the BASELINE_DAYS before it): the Jev state needs them, the gallery
+    doesn't, and they are the costly part on big accounts. Every number depends only on the post and what happened around it,
     never on the date range being viewed, so the Jev state stays the same across views."""
     dated = [p for p in posts if p.posted_at is not None]
     if not dated:
@@ -145,22 +161,31 @@ def growth_evidence(db: Session, org_id: uuid.UUID, posts: Sequence[InstagramMed
     )
     usual_gain = typical_gain(followers)
     conv_days = _organic_conversion_dates(db, org_id, first.date(), last.date() + timedelta(days=CLIENT_WINDOW_DAYS))
-    nearby = _posts_in(db, org_id, first - timedelta(days=BASELINE_DAYS), last + timedelta(days=CLIENT_WINDOW_DAYS + 1))
+    nearby = sorted(
+        (q for q in _posts_in(db, org_id, first - timedelta(days=BASELINE_DAYS if baseline else 0), last + timedelta(days=CLIENT_WINDOW_DAYS + 1), light=True) if q.posted_at),
+        key=lambda q: q.posted_at,
+    )
+    times = [q.posted_at for q in nearby]
     now = datetime.utcnow()
 
     out: Dict[uuid.UUID, Dict[str, Any]] = {}
     for p in dated:
         day = p.posted_at.date()
         span_end = p.posted_at + timedelta(days=CLIENT_WINDOW_DAYS)
-        prior = [q for q in nearby if q.posted_at and p.posted_at - timedelta(days=BASELINE_DAYS) <= q.posted_at < p.posted_at]
-        views = [q.views for q in prior if q.views is not None]
-        reach = [q.reach for q in prior if q.reach is not None]
+        views: List[int] = []
+        reach: List[int] = []
+        if baseline:
+            # Posts in the BASELINE_DAYS before this one: a slice of the sorted list.
+            prior = nearby[bisect_left(times, p.posted_at - timedelta(days=BASELINE_DAYS)) : bisect_left(times, p.posted_at)]
+            views = [q.views for q in prior if q.views is not None]
+            reach = [q.reach for q in prior if q.reach is not None]
         out[p.id] = {
             "survey_picks": picks.get(p.id, 0),
             "follower_gain": follower_gain(followers, day),
             "typical_follower_gain": round(usual_gain, 1) if usual_gain is not None else None,
-            "organic_clients_after": _within(conv_days, day, (p.posted_at + timedelta(days=CLIENT_WINDOW_DAYS)).date()),
-            "other_posts_in_window": sum(1 for q in nearby if q.id != p.id and q.posted_at and p.posted_at <= q.posted_at <= span_end),
+            "organic_clients_after": _within(conv_days, day, span_end.date()),
+            # Posts published from this one to the end of its client window, not counting itself.
+            "other_posts_in_window": max(0, _within(times, p.posted_at, span_end) - 1),
             "client_window_complete": now >= span_end,
             "typical_views": int(median(views)) if views else None,
             "typical_reach": int(median(reach)) if reach else None,
@@ -217,6 +242,20 @@ def tier_size(ranked: int) -> int:
     return min(max(TIER_MIN, math.ceil(TOP_SHARE * ranked)), ranked // 2)
 
 
+def _load_transcripts(db: Session, org_id: uuid.UUID, posts: List[InstagramMedia]) -> None:
+    """One query for the page's transcripts (the copy button needs them), set without a lazy
+    load per post."""
+    if not posts:
+        return
+    texts = dict(
+        db.query(InstagramMedia.id, InstagramMedia.transcript)
+        .filter(InstagramMedia.org_id == org_id, InstagramMedia.id.in_([p.id for p in posts]))
+        .all()
+    )
+    for p in posts:
+        set_committed_value(p, "transcript", texts.get(p.id))
+
+
 def build_gallery(
     db: Session,
     org_id: uuid.UUID,
@@ -247,7 +286,8 @@ def build_gallery(
     reads = growth_reads(db, org_id, posts)
 
     def transcribed(p: InstagramMedia) -> bool:
-        return p.transcript_status == "ok" and bool(p.transcript)
+        # transcribe_media sets "ok" only with text; reading the status avoids loading transcripts.
+        return p.transcript_status == "ok"
 
     counts = {
         "all": len(posts),
@@ -273,8 +313,10 @@ def build_gallery(
     else:
         posts.sort(key=lambda p: p.posted_at or floor, reverse=sort == "newest")
 
+    page = posts[offset : offset + limit]
+    _load_transcripts(db, org_id, [p for p in page if transcribed(p)])
     items = []
-    for p in posts[offset : offset + limit]:
+    for p in page:
         pos = rank.get(p.id)
         card = _post_card(p, rank_score=pos[1] if pos else None)
         card["tier"] = "top" if p.id in top_ids else "under" if p.id in under_ids else None

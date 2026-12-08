@@ -110,6 +110,19 @@ def test_worker_asks_once_per_state_and_read_uses_the_answer():
     assert cgj.stored_read(p) == {"drove_growth": True, "probability": 0.9, "role": "sales"}
 
 
+def test_unchanged_post_is_rechecked_weekly_not_every_pass():
+    p = _post()
+    now = datetime(2026, 12, 1)
+    assert cgj.due(p, now) is True  # never asked
+    with patch.object(cgj, "mode", return_value="on"), patch("app.services.typesafe_client.ask", return_value=_result()):
+        cgj.refresh_post(None, p, EV, rule_decision=False)
+        p.meta[cgj.META_CACHE_KEY]["at"] = (now - timedelta(days=2)).isoformat()
+        assert cgj.due(p, now) is False
+        assert cgj.due(p, now + timedelta(days=6)) is True
+        assert cgj.refresh_post(None, p, EV, rule_decision=False) is False  # same state: no ask
+    assert cgj.due(p, datetime.utcnow() + timedelta(days=1)) is False  # the check was recorded
+
+
 def test_low_confidence_means_no_jev_decision():
     p = _post()
     with patch.object(cgj, "mode", return_value="on"), patch("app.services.typesafe_client.ask", return_value=_result(p=0.6, conf=0.2)):
@@ -211,6 +224,8 @@ def test_gallery_lists_every_post_with_tiers_and_growth(db):
     assert by_id[str(posts[0].id)]["tier"] == "under"
     assert by_id[str(posts[0].id)]["growth"]["drove_growth"] is True  # named in the survey
     assert out["counts"]["growth"] == 1 and out["counts"]["transcribed"] == 4
+    assert by_id[str(posts[0].id)]["transcript"] == "hi"  # page transcripts load for the copy button
+    assert by_id[str(posts[1].id)]["transcript"] is None
 
     best = cg.build_gallery(db, org.id, days=30, sort="best", tier="top", limit=3)
     assert [i["rank"] for i in best["items"]] == [1, 2, 3] and best["total"] == 5
@@ -240,10 +255,14 @@ def test_new_videos_are_transcribed_once_and_old_ones_wait(db):
         db_.flush()
         return row
 
+    started = datetime.utcnow()
     with patch.object(its, "transcribe_media", side_effect=fake):
         assert its.auto_transcribe_new_posts(db, org.id) == 1
         assert its.auto_transcribe_new_posts(db, org.id) == 0  # tried once
     assert tried == [fresh.id]
+    # The sync queues a Messaging Matrix refresh only for real new transcripts.
+    assert its.new_transcripts_since(db, org.id, started) == 1
+    assert its.new_transcripts_since(db, org.id, datetime.utcnow() + timedelta(minutes=1)) == 0
 
 
 @pg
@@ -268,3 +287,23 @@ def test_matrix_angle_detail_shows_which_posts_drove_growth(db):
     flags = {s["source_id"]: s["drove_growth"] for s in out["sources"]}
     assert flags == {str(named.id): True, str(plain.id): False}
     assert out["growth_posts"] == 1
+
+
+@pg
+def test_worker_pass_asks_due_posts_once(db):
+    org = _org(db)
+    now = datetime.utcnow()
+    settled = _media(db, org, now - timedelta(days=10), eng=3.0, transcript="Here is how I got 40 clients")
+    _media(db, org, now - timedelta(days=2), eng=3.0, transcript="too new to judge")
+    _media(db, org, now - timedelta(days=12), eng=3.0)  # no transcript
+    db.flush()
+    with patch.object(cgj, "mode", return_value="on"), patch("app.services.typesafe_client.ask", return_value=_result()) as ask, \
+            patch.object(db, "commit", db.flush):
+        assert cgj.refresh_content_growth_all_orgs(db) >= 1
+        mine = [c for c in ask.call_args_list if c.kwargs["org_id"] == org.id]
+        assert len(mine) == 1 and "40 clients" in mine[0].args[0]
+        assert "typical post in the 90 days before" in mine[0].args[0]
+        before = ask.call_count
+        cgj.refresh_content_growth_all_orgs(db)
+        assert ask.call_count == before  # not due again for a week
+    assert cgj.stored_read(settled)["drove_growth"] is True
