@@ -973,14 +973,16 @@ TOOLS = [
         "name": "get_messaging_matrix",
         "description": (
             "The org's Messaging Matrix: angles found in its transcribed Instagram posts and Meta "
-            "ads, each scored 0-100 vs the org's own content (organic_score, paid_score, "
-            "overall_score; 50 = average) with sample counts and reasoning. Use to answer 'what "
+            "ads, each scored 0-100 vs the org's own content, 50 = average: growth_score (did its "
+            "posts grow the business: clients naming the post, follower jump, organic buyers after), "
+            "organic_score (engagement), paid_score (cash per dollar, else cost per booked call or "
+            "result) and overall_score (the three blended equally), with sample counts and reasoning. Use to answer 'what "
             "messaging works' and to pick angles to recreate. Consulting tier."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "channel": {"type": "string", "enum": ["organic", "paid"], "description": "Rank by one channel's score"},
+                "channel": {"type": "string", "enum": ["growth", "organic", "paid"], "description": "Rank by one pillar's score"},
                 "awareness_stage": {
                     "type": "string",
                     "enum": ["unaware", "problem_aware", "solution_aware", "product_aware", "most_aware"],
@@ -1980,7 +1982,7 @@ def _run_messaging_matrix_tool(
             {"error": "consulting_tier_required", "message": "The Messaging Matrix is available on consulting tiers."}
         )
     if name == "get_messaging_matrix":
-        channel = args.get("channel") if args.get("channel") in ("organic", "paid") else None
+        channel = args.get("channel") if args.get("channel") in ("growth", "organic", "paid") else None
         return _text_result(
             mm.list_matrix(
                 db,

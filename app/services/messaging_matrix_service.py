@@ -49,7 +49,7 @@ from app.services import meta_ad_transcript_service as ad_tx
 logger = logging.getLogger(__name__)
 
 TAG_PROMPT_VERSION = "v0.1"
-REASONING_PROMPT_VERSION = "v0.1"
+REASONING_PROMPT_VERSION = "v0.2"
 RECREATE_PROMPT_VERSION = "v0.1"
 FEATURE_TAG = "messaging_angle_tag"
 FEATURE_REASONING = "messaging_angle_reasoning"
@@ -285,14 +285,40 @@ class Item:
         self.metrics = metrics
 
 
-def _organic_items(db: Session, org_id: uuid.UUID) -> Tuple[List[Item], Dict[uuid.UUID, float]]:
-    """Transcribed posts in the window, plus percentile item scores. Percentiles are taken
-    over every rankable post in the window, so untranscribed posts still set the bar."""
+def _growth_scores(db: Session, org_id: uuid.UUID, posts: List[InstagramMedia]) -> Tuple[Dict[uuid.UUID, float], Dict[uuid.UUID, float]]:
+    """Growth value per post (scoring.growth_value) and its percentile among the posts.
+    Jev's read is used only in JEV_CONTENT_GROWTH_MODE=on. Never raises: without evidence
+    the growth pillar is simply left out."""
+    try:
+        from app.services import content_growth_jev as cgj
+        from app.services.content_growth import growth_evidence
+
+        evidence = growth_evidence(db, org_id, posts)
+        use_jev = cgj.mode() == "on"
+        values: Dict[uuid.UUID, float] = {}
+        for p in posts:
+            if p.id not in evidence:
+                continue
+            jev = cgj.stored_read(p) if use_jev else None
+            values[p.id] = scoring.growth_value(evidence[p.id], jev["probability"] if jev else None)
+        return values, scoring.percentiles(values)
+    except Exception:  # noqa: BLE001
+        logger.warning("messaging matrix growth scores failed org=%s", org_id, exc_info=True)
+        return {}, {}
+
+
+def _organic_items(
+    db: Session, org_id: uuid.UUID
+) -> Tuple[List[Item], Dict[uuid.UUID, float], Dict[uuid.UUID, float]]:
+    """Transcribed posts in the window, their engagement percentiles and growth percentiles.
+    Percentiles are taken over every post in the window, so untranscribed posts still set
+    the bar."""
     from app.services.instagram_performance import rank_scored_posts
 
     since = datetime.utcnow() - timedelta(days=ORGANIC_WINDOW_DAYS)
     posts = db.query(InstagramMedia).filter(InstagramMedia.org_id == org_id, InstagramMedia.posted_at >= since).all()
     pct = scoring.percentiles({p.id: score for score, p in rank_scored_posts(posts)})
+    growth_values, growth_pct = _growth_scores(db, org_id, posts)
     items: List[Item] = []
     for p in posts:
         if p.transcript_status != "ok" or not p.transcript or p.id not in pct:
@@ -311,10 +337,12 @@ def _organic_items(db: Session, org_id: uuid.UUID) -> Tuple[List[Item], Dict[uui
                     "comments": p.comments,
                     "engagement_rate_pct": p.engagement_rate_pct,
                     "posted_at": p.posted_at.isoformat() if p.posted_at else None,
+                    "growth_value": growth_values.get(p.id),
+                    "growth_score": growth_pct.get(p.id),
                 },
             )
         )
-    return items, pct
+    return items, pct, growth_pct
 
 
 def _ad_totals(db: Session, org_id: uuid.UUID, meta_ad_ids: List[str]) -> Dict[str, Dict[str, int]]:
@@ -343,14 +371,21 @@ def _ad_totals(db: Session, org_id: uuid.UUID, meta_ad_ids: List[str]) -> Dict[s
     return {str(r[0]): {k: int(v) for k, v in zip(keys, r[1:])} for r in rows}
 
 
-def _booked_calls_by_ad(db: Session, org_id: uuid.UUID, ads: List[MetaAd]) -> Dict[str, int]:
+_ATTRIBUTION_KEYS = ("leads", "booked_calls", "deals_closed", "cash_cents")
+
+
+def _attribution_by_ad(db: Session, org_id: uuid.UUID, ads: List[MetaAd]) -> Dict[str, Dict[str, int]]:
+    """Leads, booked calls, closes and cash attributed to each ad (ad_attribution)."""
     if not ads:
         return {}
     try:
         from app.services.ad_attribution import attribute_ads
 
         result = attribute_ads(db, org_id, ads, None, date.today())
-        return {mid: int(c.get("booked_calls") or 0) for mid, c in (result.get("by_ad") or {}).items()}
+        return {
+            mid: {k: int(c.get(k) or 0) for k in _ATTRIBUTION_KEYS}
+            for mid, c in (result.get("by_ad") or {}).items()
+        }
     except Exception:  # noqa: BLE001 - attribution is a bonus signal; scoring falls back to results
         logger.warning("messaging matrix: ad attribution failed org=%s", org_id, exc_info=True)
         return {}
@@ -366,8 +401,9 @@ def _ad_text(ad: MetaAd) -> str:
 def _paid_items(db: Session, org_id: uuid.UUID) -> Tuple[List[Item], Dict[uuid.UUID, float], str]:
     ads = ad_tx.eligible_ads(db, org_id, ad_tx.ad_spend_cents_by_meta_id(db, org_id))
     totals = _ad_totals(db, org_id, [a.meta_ad_id for a in ads])
-    booked = _booked_calls_by_ad(db, org_id, ads)
-    metrics = {a.id: {**totals.get(a.meta_ad_id, {}), "booked_calls": booked.get(a.meta_ad_id, 0)} for a in ads}
+    attributed = _attribution_by_ad(db, org_id, ads)
+    empty = {k: 0 for k in _ATTRIBUTION_KEYS}
+    metrics = {a.id: {**totals.get(a.meta_ad_id, {}), **attributed.get(a.meta_ad_id, empty)} for a in ads}
     pct, mode = scoring.paid_item_scores(metrics)
     items = [
         Item(
@@ -508,19 +544,26 @@ def build_reasoning_prompt(angle: MessagingAngle, sources: List[MessagingAngleSo
     lines = []
     for s in picked:
         m = s.metrics_snapshot or {}
-        keep = {k: m.get(k) for k in ("views", "engagement_rate_pct", "spend_cents", "booked_calls", "results") if m.get(k) is not None}
+        keep = {
+            k: m.get(k)
+            for k in ("views", "engagement_rate_pct", "growth_score", "spend_cents", "cash_cents", "booked_calls", "results")
+            if m.get(k) is not None
+        }
         lines.append(f'- [{s.source_type}, item score {s.item_score}] "{s.quote}" metrics={keep}')
-    paid_basis = "cost per booked call" if mode == "booked_call" else "cost per result"
+    paid_basis = {"cash": "cash collected per dollar spent", "booked_call": "cost per booked call"}.get(mode, "cost per result")
     return (
         f"# version: {REASONING_PROMPT_VERSION}\n"
         "Explain in 2-3 plain sentences why this messaging angle performs the way it does "
-        "for this coach. Scores are 0-100 percentiles against the coach's own content "
-        f"(organic: engagement vs their other posts; paid: {paid_basis} vs their other ads; 50 = average).\n"
+        "for this coach. Scores are 0-100 percentiles against the coach's own content, 50 = average. "
+        "Growth: whether its posts grew the business (clients naming the post, follower jump after, "
+        "organic buyers soon after). Organic: engagement vs their other posts. "
+        f"Paid: {paid_basis} vs their other ads. Overall blends the three equally.\n"
         "Use ONLY numbers that appear below. Do not invent metrics. Refer to the quotes.\n"
         'Return ONLY JSON: {"reasoning": "...", "confidence": <0.0-1.0>}\n\n'
         f"ANGLE: {angle.name}\n"
         f"DESCRIPTION: {angle.description or ''}\n"
         f"AWARENESS: {angle.awareness_stage or ''} | HOOK: {angle.hook_mechanic or ''}\n"
+        f"GROWTH SCORE: {angle.growth_score} from {angle.growth_samples or 0} posts\n"
         f"ORGANIC SCORE: {angle.organic_score} from {angle.organic_samples} posts\n"
         f"PAID SCORE: {angle.paid_score} from {angle.paid_samples} ads\n"
         f"OVERALL: {angle.overall_score}\n"
@@ -559,14 +602,24 @@ def needs_reasoning(angle: MessagingAngle) -> bool:
         return False
     if not angle.reasoning or angle.reasoning_score is None:
         return True
+    if angle.reasoning_prompt_version != REASONING_PROMPT_VERSION:
+        return True  # the explanation predates how the score is now made
     return abs(angle.overall_score - angle.reasoning_score) >= REASONING_REWRITE_DELTA
 
 
 # ----- refresh ------------------------------------------------------------------------------
 
 
-def _rescore(db: Session, org_id: uuid.UUID, items: List[Item], item_scores: Dict[uuid.UUID, float]) -> None:
-    """Write item scores/metrics onto source rows, then aggregate every angle."""
+def _rescore(
+    db: Session,
+    org_id: uuid.UUID,
+    items: List[Item],
+    item_scores: Dict[uuid.UUID, float],
+    growth_scores: Optional[Dict[uuid.UUID, float]] = None,
+) -> None:
+    """Write item scores/metrics onto source rows, then aggregate every angle's three
+    pillars (growth, organic, paid)."""
+    growth_scores = growth_scores or {}
     by_key = {(i.source_type, i.source_id): i for i in items}
     per_angle: Dict[uuid.UUID, Dict[str, List[float]]] = {}
     for s in db.query(MessagingAngleSource).filter(MessagingAngleSource.org_id == org_id).all():
@@ -576,12 +629,14 @@ def _rescore(db: Session, org_id: uuid.UUID, items: List[Item], item_scores: Dic
             s.metrics_snapshot = item.metrics
         if s.angle_id is None or s.item_score is None:
             continue
-        bucket = per_angle.setdefault(s.angle_id, {"organic": [], "paid": []})
+        bucket = per_angle.setdefault(s.angle_id, {"organic": [], "paid": [], "growth": []})
         bucket["organic" if s.source_type == SOURCE_INSTAGRAM else "paid"].append(s.item_score)
+        if s.source_type == SOURCE_INSTAGRAM and growth_scores.get(s.source_id) is not None:
+            bucket["growth"].append(growth_scores[s.source_id])
     now = datetime.utcnow()
     for angle in db.query(MessagingAngle).filter(MessagingAngle.org_id == org_id).all():
-        b = per_angle.get(angle.id, {"organic": [], "paid": []})
-        for k, v in scoring.angle_scores(b["organic"], b["paid"]).items():
+        b = per_angle.get(angle.id, {"organic": [], "paid": [], "growth": []})
+        for k, v in scoring.angle_scores(b["organic"], b["paid"], b["growth"]).items():
             setattr(angle, k, v)
         angle.scored_at = now
 
@@ -598,7 +653,7 @@ def refresh_matrix(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
         from app.services.llm_client import llm_available
 
         stats["ads"] = ad_tx.transcribe_eligible_ads(db, org_id)
-        organic, organic_pct = _organic_items(db, org_id)
+        organic, organic_pct, growth_pct = _organic_items(db, org_id)
         paid, paid_pct, mode = _paid_items(db, org_id)
         items = organic + paid
         stats["paid_score_basis"] = mode
@@ -637,7 +692,7 @@ def refresh_matrix(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
             db.flush()
         stats["new_angles"] = len(angles) - before
 
-        _rescore(db, org_id, items, {**organic_pct, **paid_pct})
+        _rescore(db, org_id, items, {**organic_pct, **paid_pct}, growth_pct)
         db.commit()
 
         if can_llm:
@@ -700,9 +755,11 @@ def angle_out(a: MessagingAngle) -> Dict[str, Any]:
         "persona": a.persona,
         "promise": a.promise,
         "hook_mechanic": a.hook_mechanic,
+        "growth_score": a.growth_score,
         "organic_score": a.organic_score,
         "paid_score": a.paid_score,
         "overall_score": a.overall_score,
+        "growth_samples": a.growth_samples or 0,
         "organic_samples": a.organic_samples or 0,
         "paid_samples": a.paid_samples or 0,
         "reasoning": a.reasoning,
@@ -714,9 +771,13 @@ def angle_out(a: MessagingAngle) -> Dict[str, Any]:
 def rank_angles(
     angles: List[MessagingAngle], *, channel: Optional[str] = None, min_samples: int = 1
 ) -> List[MessagingAngle]:
-    score_attr = {"organic": "organic_score", "paid": "paid_score"}.get(channel or "", "overall_score")
+    score_attr = {"growth": "growth_score", "organic": "organic_score", "paid": "paid_score"}.get(
+        channel or "", "overall_score"
+    )
 
     def samples(a: MessagingAngle) -> int:
+        if channel == "growth":
+            return a.growth_samples or 0
         if channel == "organic":
             return a.organic_samples or 0
         if channel == "paid":
@@ -761,7 +822,10 @@ def list_matrix(
         "refresh": get_refresh_status(org_id),
         "score_note": (
             "Scores are 0-100 percentiles against this org's own content, shrunk toward 50 "
-            "when an angle has few samples. 50 = average."
+            "when an angle has few samples. 50 = average. Overall blends three pillars equally: "
+            "growth (clients naming the post, follower jump, organic buyers after), organic "
+            "engagement, and paid results (cash per dollar, else cost per booked call or result). "
+            "An angle is not marked down for a channel it was never used in."
         ),
     }
 

@@ -52,12 +52,59 @@ def test_paid_item_scores_falls_back_to_results_and_hold_breaks_ties():
     assert scores["a"] > scores["b"]
 
 
-def test_angle_scores_blend_by_sample_count():
-    out = s.angle_scores([90.0, 90.0, 90.0], [10.0])
-    assert out["organic_samples"] == 3 and out["paid_samples"] == 1
+def test_angle_scores_blend_three_pillars_equally():
+    out = s.angle_scores([90.0, 90.0, 90.0], [10.0], [80.0, 80.0, 80.0])
+    assert out["organic_samples"] == 3 and out["paid_samples"] == 1 and out["growth_samples"] == 3
     assert out["organic_score"] == 74.0
     assert out["paid_score"] == 36.67
-    assert out["overall_score"] == round((74.0 * 3 + 36.67) / 4, 2)
+    assert out["growth_score"] == 68.0
+    # Equal weight per pillar, not per sample: three posts don't drown out one ad.
+    assert out["overall_score"] == round((74.0 + 36.67 + 68.0) / 3, 2)
+
+
+def test_angle_scores_skip_pillars_without_evidence():
+    # Organic only, no growth evidence: not marked down for paid or growth.
+    only = s.angle_scores([90.0, 90.0, 90.0], [])
+    assert only["overall_score"] == only["organic_score"] == 74.0
+    assert only["growth_score"] is None and only["growth_samples"] == 0
+    # Growth pulls a well-liked angle down when its posts don't grow the business.
+    liked_no_growth = s.angle_scores([90.0, 90.0, 90.0], [], [10.0, 10.0, 10.0])
+    assert liked_no_growth["overall_score"] < only["overall_score"]
+
+
+def test_growth_value_ranks_survey_picks_first():
+    named = s.growth_value({"survey_picks": 1, "follower_gain": 5, "typical_follower_gain": 5})
+    spike = s.growth_value({"survey_picks": 0, "follower_gain": 30, "typical_follower_gain": 10})
+    quiet = s.growth_value({"survey_picks": 0, "follower_gain": 5, "typical_follower_gain": 10})
+    assert named > spike > quiet == 0.0
+    # Follower lift is capped so one viral spike can't outweigh clients naming posts.
+    viral = s.growth_value({"survey_picks": 0, "follower_gain": 10000, "typical_follower_gain": 10})
+    assert viral == s.MAX_FOLLOWER_LIFT < s.growth_value({"survey_picks": 2})
+    # Organic buyers after a post are shared with the other posts in that window.
+    alone = s.growth_value({"organic_clients_after": 2, "other_posts_in_window": 0})
+    crowded = s.growth_value({"organic_clients_after": 2, "other_posts_in_window": 3})
+    assert alone == 2.0 and crowded == 0.5
+    assert s.growth_value(None) == 0.0
+
+
+def test_growth_value_uses_jev_when_given():
+    ev = {"survey_picks": 1, "follower_gain": 10000, "typical_follower_gain": 10}
+    assert s.growth_value(ev, jev_probability=0.8) == s.SURVEY_PICK_POINTS + s.JEV_POINTS * 0.8
+
+
+def test_paid_scores_use_cash_per_dollar_when_attributed():
+    ads = {
+        "earner": {"spend_cents": 10000, "cash_cents": 500000, "results": 1},
+        "cheap_leads": {"spend_cents": 10000, "cash_cents": 50000, "results": 50},
+        "flop": {"spend_cents": 10000, "cash_cents": 10000, "results": 5},
+    }
+    scores, mode = s.paid_item_scores(ads)
+    assert mode == "cash"
+    assert scores["earner"] > scores["cheap_leads"] > scores["flop"]
+    # Without enough cash data it falls back to cost per result.
+    ads["flop"]["cash_cents"] = 0
+    _, mode = s.paid_item_scores(ads)
+    assert mode == "result"
 
 
 def test_angle_scores_single_channel_and_empty():
