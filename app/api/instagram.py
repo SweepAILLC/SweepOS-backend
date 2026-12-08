@@ -571,6 +571,37 @@ def get_content_attribution(
     return build_content_attribution(db, _org_id(current_user), days=days, start_date=start_d, end_date=end_d)
 
 
+@router.get("/posts")
+def get_posts(
+    days: int = Query(90, ge=7, le=365),
+    start: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD; with `end`, overrides `days`."),
+    end: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
+    sort: str = Query("newest", pattern="^(newest|oldest|best|worst)$"),
+    tier: str = Query("all", pattern="^(all|top|under|growth|transcribed)$"),
+    offset: int = Query(0, ge=0, le=100000),
+    limit: int = Query(24, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Gallery: every post in the range, paged, with tier (top / under), rank and whether
+    it drove growth (content_growth)."""
+    from app.services.content_growth import build_gallery
+    from app.services.date_window import explicit_window
+
+    _require_content_studio(db, current_user)
+    org_id = _org_id(current_user)
+    return build_gallery(
+        db,
+        org_id,
+        window=explicit_window(db, org_id, start, end),
+        days=days,
+        sort=sort,
+        tier=tier,
+        offset=offset,
+        limit=limit,
+    )
+
+
 class TranscriptResponse(BaseModel):
     media_id: str
     status: str  # ok | failed | unavailable
@@ -586,7 +617,7 @@ def transcribe_instagram_media(
 ):
     """On-demand Whisper transcript for one reel (UI 'Transcribe' button).
 
-    Top performers are auto-transcribed after each sync; this covers everything else.
+    New videos and top performers are auto-transcribed after each sync; this covers older posts.
     """
     from app.services.instagram_transcript_service import transcribe_media
 

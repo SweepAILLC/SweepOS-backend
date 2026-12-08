@@ -708,6 +708,7 @@ def angle_detail(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> Dict[st
         else {}
     )
     ads = {a.id: a for a in db.query(MetaAd).filter(MetaAd.org_id == org_id, MetaAd.id.in_(ad_ids))} if ad_ids else {}
+    growth = _growth_reads(db, org_id, list(posts.values()))
     out = []
     for s in sorted(sources, key=lambda s: s.item_score if s.item_score is not None else -1, reverse=True):
         if s.source_type == SOURCE_INSTAGRAM:
@@ -728,9 +729,30 @@ def angle_detail(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> Dict[st
                 "quote": s.quote,
                 "item_score": s.item_score,
                 "metrics": s.metrics_snapshot or {},
+                "drove_growth": (growth.get(s.source_id) or {}).get("drove_growth"),
             }
         )
-    return {**angle_out(angle), "sources": out, "last_draft": angle.last_draft}
+    return {
+        **angle_out(angle),
+        "sources": out,
+        "growth_posts": sum(1 for g in growth.values() if g.get("drove_growth")),
+        "last_draft": angle.last_draft,
+    }
+
+
+def _growth_reads(db: Session, org_id: uuid.UUID, posts: List[InstagramMedia]) -> Dict[uuid.UUID, Dict[str, Any]]:
+    """Whether each of the angle's posts drove growth (content_growth). Never raises: the
+    angle detail still loads without it."""
+    if not posts:
+        return {}
+    try:
+        from app.services.content_growth import growth_reads
+
+        with db.begin_nested():
+            return growth_reads(db, org_id, posts)
+    except Exception:  # noqa: BLE001
+        logger.warning("messaging matrix growth reads failed org=%s", org_id, exc_info=True)
+        return {}
 
 
 def set_angle_status(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, status: str) -> Dict[str, Any]:

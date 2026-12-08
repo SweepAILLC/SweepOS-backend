@@ -1,6 +1,8 @@
 """Transcribe synced Instagram reels via OpenAI Whisper.
 
-Callers: auto_transcribe_top_performers (after sync, for posts in
+Callers: auto_transcribe_new_posts (after sync, every video posted in the last
+NEW_POST_DAYS, then queues a Messaging Matrix refresh so they get an angle),
+auto_transcribe_top_performers (after sync, for posts in
 build_instagram_performance's rank_score top_posts), auto_transcribe_priority_reference_posts
 (after sync, for posts clients picked most in the onboarding survey — see
 content_conversion_service.get_top_selected_content), and transcribe_media (on-demand,
@@ -11,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -125,6 +127,60 @@ def transcribe_media(db: Session, org_id: uuid.UUID, media_id: uuid.UUID) -> Ins
     db.commit()
     db.refresh(media)
     return media
+
+
+NEW_POST_DAYS = 7
+NEW_POST_LIMIT = 25
+
+
+def auto_transcribe_new_posts(
+    db: Session, org_id: uuid.UUID, *, days: int = NEW_POST_DAYS, limit: int = NEW_POST_LIMIT
+) -> int:
+    """Transcribe every video posted in the last `days` that was never tried.
+
+    Older posts stay on demand (the gallery's Transcribe button). A post is tried once:
+    transcribed_at is set whatever the outcome, so a reel Whisper can't handle is not
+    retried on every sync. Returns count of posts tried.
+    """
+    since = datetime.utcnow() - timedelta(days=days)
+    rows = (
+        db.query(InstagramMedia)
+        .filter(
+            InstagramMedia.org_id == org_id,
+            InstagramMedia.posted_at >= since,
+            InstagramMedia.media_type == "VIDEO",
+            InstagramMedia.transcribed_at.is_(None),
+            InstagramMedia.transcript.is_(None),
+        )
+        .order_by(InstagramMedia.posted_at.desc())
+        .limit(limit)
+        .all()
+    )
+    count = 0
+    for row in rows:
+        try:
+            transcribe_media(db, org_id, row.id)
+            count += 1
+        except Exception:
+            logger.exception("auto transcribe (new post) failed media=%s", row.id)
+    return count
+
+
+def queue_matrix_refresh(db: Session, org_id: uuid.UUID) -> bool:
+    """Queue a Messaging Matrix refresh so newly transcribed posts get tagged with an angle.
+    Only for orgs with matrix access, and not while one is running. Never raises."""
+    try:
+        from app.long_jobs import schedule_background_work
+        from app.services import messaging_matrix_service as mm
+
+        if not mm.org_has_matrix_access(db, org_id) or mm.is_refresh_active(org_id):
+            return False
+        mm.mark_queued(org_id)
+        schedule_background_work(mm.refresh_matrix_job, None, str(org_id), job_timeout=1800)
+        return True
+    except Exception:
+        logger.exception("messaging matrix refresh queue failed org=%s", org_id)
+        return False
 
 
 def auto_transcribe_top_performers(db: Session, org_id: uuid.UUID, *, days: int = 90) -> int:

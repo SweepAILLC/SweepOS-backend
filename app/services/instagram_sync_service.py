@@ -867,10 +867,20 @@ def sync_instagram_for_org(
         logger.exception("instagram concept linking failed org=%s", org_id)
 
     transcribed = 0
+    new_transcribed = 0
+    try:
+        from app.services.instagram_transcript_service import auto_transcribe_new_posts
+
+        new_transcribed = auto_transcribe_new_posts(db, org_id)
+        transcribed += new_transcribed
+    except Exception:
+        db.rollback()
+        logger.exception("instagram reel auto-transcribe (new posts) failed org=%s", org_id)
+
     try:
         from app.services.instagram_transcript_service import auto_transcribe_top_performers
 
-        transcribed = auto_transcribe_top_performers(db, org_id)
+        transcribed += auto_transcribe_top_performers(db, org_id)
     except Exception:
         logger.exception("instagram reel auto-transcribe failed org=%s", org_id)
 
@@ -882,6 +892,11 @@ def sync_instagram_for_org(
         transcribed += auto_transcribe_priority_reference_posts(db, org_id)
     except Exception:
         logger.exception("instagram reel auto-transcribe (priority reference) failed org=%s", org_id)
+
+    if transcribed:
+        from app.services.instagram_transcript_service import queue_matrix_refresh
+
+        queue_matrix_refresh(db, org_id)
 
     caps = resolve_capabilities(
         followers_count=followers,
