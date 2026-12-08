@@ -107,3 +107,30 @@ def test_org_scan_finds_transcribed_posts_and_ads():
         outer.rollback()
         conn.close()
         engine.dispose()
+
+
+# ----- LLM client token limit ----------------------------------------------------------------
+
+
+def test_openai_requests_use_max_completion_tokens():
+    """GPT-5 models reject max_tokens with a 400; that broke matrix tagging, the content
+    angle map and call library scoring in prod."""
+    from app.services import llm_client
+
+    sent = {}
+
+    def fake_post(fn, timeout):
+        # _post_with_retries returns the decoded JSON body.
+        client = MagicMock()
+        fn(client)
+        sent.update(client.post.call_args.kwargs["json"])
+        return {"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}], "usage": {}}
+
+    with patch.object(llm_client, "_post_with_retries", side_effect=fake_post):
+        parsed, _ = llm_client._openai_chat_json("k", "sys", "user", 0.2, 30.0, model="gpt-5.4-mini", max_tokens=500)
+    assert parsed == {"ok": True}
+    assert sent["max_completion_tokens"] == 500 and "max_tokens" not in sent
+    sent.clear()
+    with patch.object(llm_client, "_post_with_retries", side_effect=fake_post):
+        llm_client._openai_chat_json("k", "sys", "user", 0.2, 30.0, model="gpt-5.4-mini")
+    assert "max_completion_tokens" not in sent and "max_tokens" not in sent
