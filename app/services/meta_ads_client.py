@@ -301,22 +301,39 @@ def get_ad_creative(*, meta_ad_id: str, token: str) -> Dict[str, Any]:
     return creative if isinstance(creative, dict) else {}
 
 
+# Hosts Meta serves ad and Instagram video files from. A video URL from the Graph API is
+# downloaded server-side, so anything else is refused rather than fetched.
+_MEDIA_HOST_SUFFIXES = (".fbcdn.net", ".cdninstagram.com")
+
+
+def _meta_media_url(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    from urllib.parse import urlparse
+
+    parts = urlparse(str(url))
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host.endswith(_MEDIA_HOST_SUFFIXES):
+        logger.warning("meta media url refused host=%s", host)
+        return None
+    return str(url)
+
+
 def get_instagram_video_url(*, ig_media_id: str, token: str) -> Optional[str]:
     """Signed, short-lived video URL of the Instagram media an ad runs as. Readable with the
     ads token even when the post never ran organically (so it isn't in instagram_media).
     None for images and carousels. Never store the URL."""
     body = _get(ig_media_id, params={"fields": "media_type,media_url"}, token=token)
-    if body.get("media_type") != "VIDEO" or not body.get("media_url"):
+    if body.get("media_type") != "VIDEO":
         return None
-    return str(body["media_url"])
+    return _meta_media_url(body.get("media_url"))
 
 
 def get_video_source_url(*, video_id: str, token: str) -> Optional[str]:
     """Signed, short-lived mp4 URL for an ad video. Meta only returns it for videos the
     token's ad account or page can read; None otherwise. Never store the URL."""
     body = _get(video_id, params={"fields": "source"}, token=token)
-    src = body.get("source")
-    return str(src) if src else None
+    return _meta_media_url(body.get("source"))
 
 
 _INSIGHT_FIELDS = (

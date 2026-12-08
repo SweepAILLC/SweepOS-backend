@@ -191,3 +191,13 @@ def test_instagram_read_error_falls_through_to_video_source(monkeypatch):
     ad = _ad(instagram_media_id="1789", video_id="v1", ad_copy="headline")
     svc.transcribe_ad(_FakeDB(), ORG, ad, "tok")
     assert ad.transcript == "from source"
+
+
+def test_only_meta_cdn_video_urls_are_downloaded():
+    from app.services import meta_ads_client as real
+
+    ok = "https://instagram.ffcm1-2.fna.fbcdn.net/o1/v/video.mp4?sig=x"
+    assert real._meta_media_url(ok) == ok
+    assert real._meta_media_url("https://scontent.cdninstagram.com/v.mp4") is not None
+    for bad in ("http://video.xx.fbcdn.net/v.mp4", "https://169.254.169.254/latest", "https://fbcdn.net.evil.com/v.mp4", None):
+        assert real._meta_media_url(bad) is None
