@@ -39,7 +39,7 @@ LOG = logging.getLogger(__name__)
 
 _VALID_NAMES = ("referral", "upsell", "testimonial")
 _MAX_CHOICES = 3
-PROMPT_VERSION = "v1.0"
+PROMPT_VERSION = "v1.1"  # v1.1: DATA.signals.jev_account_signals (account_signal_jev.py)
 
 
 # Picks WHICH opportunity type to pursue (a constrained JSON decision), not the
@@ -72,6 +72,8 @@ _PICKER_SYSTEM = (
     "  and contraindications (no fit = drop upsell).\n"
     "- DATA.insight.wins / opportunity_tags: a fresh win unlocks all three asks; explicit "
     "  ROI tags (referral/upsell/testimonial) are very strong evidence.\n"
+    "- DATA.signals.jev_account_signals: an independent read across the client's recent calls. "
+    "true = very strong evidence for that ask; false = drop it unless other evidence is strong; null = no read.\n"
     "- DATA.deterministic_scores: a system baseline -- use as a hint, override when the "
     "  contextual story warrants it.\n\n"
     "Calibration:\n"
@@ -310,6 +312,15 @@ def _call_llm_picker(
     return {"chosen": chosen, "rationale": rationale, "per_choice": per_choice}
 
 
+def _jev_account_signals(client: Client) -> Dict[str, Any]:
+    try:
+        from app.services.account_signal_jev import latest_signals
+
+        return latest_signals(client)
+    except Exception:
+        return {}
+
+
 def _build_llm_payload(
     *,
     client: Client,
@@ -380,6 +391,8 @@ def _build_llm_payload(
             "lifetime_revenue_cents": int(client.lifetime_revenue_cents or 0),
             "lifecycle_state": lifecycle,
             "in_offboarding_window": bool(in_offboarding),
+            # JEV_ACCOUNT_SIGNALS_MODE=on: cached Jev read across recent calls (None = no confident read).
+            "jev_account_signals": _jev_account_signals(client),
         },
         "intelligence": {
             "ai_profile": profile_excerpt,

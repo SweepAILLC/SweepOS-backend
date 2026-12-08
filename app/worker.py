@@ -278,6 +278,18 @@ def _dispatcher_loop() -> None:
                         except Exception:
                             pass
                     try:
+                        from app.services.account_signal_jev import refresh_account_signals_all_orgs
+
+                        n = refresh_account_signals_all_orgs(db)
+                        if n:
+                            LOG.info("jev account signals pass read %d client(s)", n)
+                    except Exception:
+                        LOG.exception("jev account signals pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    try:
                         from app.services.jev_feature import purge_shadow_rows
 
                         n = purge_shadow_rows(db)
