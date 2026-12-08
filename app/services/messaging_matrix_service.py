@@ -356,6 +356,13 @@ def _booked_calls_by_ad(db: Session, org_id: uuid.UUID, ads: List[MetaAd]) -> Di
         return {}
 
 
+def _ad_text(ad: MetaAd) -> str:
+    """What is said in the ad, with its copy as context (like a post's caption)."""
+    if ad.ad_copy and ad.transcript_source != ad_tx.SOURCE_AD_COPY:
+        return f"{ad.transcript}\n\nAD COPY: {ad.ad_copy}"
+    return ad.transcript
+
+
 def _paid_items(db: Session, org_id: uuid.UUID) -> Tuple[List[Item], Dict[uuid.UUID, float], str]:
     ads = ad_tx.eligible_ads(db, org_id, ad_tx.ad_spend_cents_by_meta_id(db, org_id))
     totals = _ad_totals(db, org_id, [a.meta_ad_id for a in ads])
@@ -366,7 +373,7 @@ def _paid_items(db: Session, org_id: uuid.UUID) -> Tuple[List[Item], Dict[uuid.U
         Item(
             SOURCE_META_AD,
             a.id,
-            a.transcript,
+            _ad_text(a),
             {**metrics[a.id], "transcript_source": a.transcript_source, "meta_ad_id": a.meta_ad_id},
         )
         for a in ads

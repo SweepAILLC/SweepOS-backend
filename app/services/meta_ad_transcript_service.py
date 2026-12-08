@@ -3,8 +3,13 @@
 Order of preference per ad (cheapest first):
 1. The ad is a boosted Instagram post that is already synced: reuse (or create) that
    post's transcript via instagram_transcript_service.transcribe_media.
-2. The ad has a video: fetch Meta's short-lived `source` URL, download, Whisper.
-3. Image ad, or the video can't be read: use the ad copy (headline + primary text).
+2. The ad runs as an Instagram video that isn't synced (most ads: the media never ran
+   organically): fetch its media_url with the ads token, download, Whisper.
+3. The ad has a video: fetch Meta's short-lived `source` URL, download, Whisper. Meta
+   often withholds `source` without Page permissions, hence step 2 first.
+4. Image ad, or no speech could be read: use the ad copy (headline + primary text).
+   A video ad that fell back to copy is retried after SPEECH_RETRY_HOURS, so the matrix
+   reads what is said in the ad, not only what is written on it.
 
 Only ads with at least AD_SPEND_FLOOR_CENTS of synced spend are transcribed, and at most
 MAX_NEW_TRANSCRIPTS_PER_RUN per call, so Whisper cost stays bounded.
@@ -13,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func
@@ -29,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 AD_SPEND_FLOOR_CENTS = 5000  # $50 lifetime synced spend
 MAX_NEW_TRANSCRIPTS_PER_RUN = 40
+SPEECH_RETRY_HOURS = 24  # a video ad stuck on its copy is retried for speech this often
+# transcript_error prefix for a video that was read and has no usable speech (music only,
+# too long for Whisper): not retried, so it isn't paid for again every day.
+NO_SPEECH = "no speech:"
 WHISPER_FEATURE = "meta_ad_transcript"
 
 SOURCE_INSTAGRAM = "instagram"
@@ -68,12 +77,33 @@ def _from_instagram(db: Session, org_id: uuid.UUID, ad: MetaAd) -> Optional[str]
         return None
     media = _find_instagram_media(db, org_id, ad.instagram_media_id)
     if media is None:
-        return None
+        return None  # not synced: _from_instagram_graph reads it
     if not (media.transcript_status == "ok" and media.transcript):
         if media.transcript_status != "unavailable" or not media.media_url:
             return None
         media = its.transcribe_media(db, org_id, media.id)
     return media.transcript if media.transcript_status == "ok" and media.transcript else None
+
+
+def _from_instagram_graph(org_id: uuid.UUID, ad: MetaAd, token: str) -> Optional[str]:
+    if not ad.instagram_media_id:
+        return None
+    url = mac.get_instagram_video_url(ig_media_id=ad.instagram_media_id, token=token)
+    if not url:
+        return None
+    audio = its._download_media(url)  # signed and short-lived: used once, never stored
+    text = its._whisper_transcribe(audio, f"ad_{ad.meta_ad_id}.mp4", org_id, feature=WHISPER_FEATURE)
+    return text or ""  # "": Whisper ran and heard no speech
+
+
+def needs_speech_retry(ad: MetaAd, now: Optional[datetime] = None) -> bool:
+    """A video ad whose transcript is only its copy, last tried over SPEECH_RETRY_HOURS ago."""
+    if ad.transcript_source != SOURCE_AD_COPY or not (ad.video_id or ad.instagram_media_id):
+        return False
+    if (ad.transcript_error or "").startswith(NO_SPEECH):
+        return False
+    now = now or datetime.utcnow()
+    return ad.transcribed_at is None or ad.transcribed_at <= now - timedelta(hours=SPEECH_RETRY_HOURS)
 
 
 def _from_video(org_id: uuid.UUID, ad: MetaAd, token: str) -> Optional[str]:
@@ -84,14 +114,14 @@ def _from_video(org_id: uuid.UUID, ad: MetaAd, token: str) -> Optional[str]:
         return None
     audio = its._download_media(url)  # the URL is signed and short-lived: used once, never stored
     text = its._whisper_transcribe(audio, f"ad_{ad.meta_ad_id}.mp4", org_id, feature=WHISPER_FEATURE)
-    return text or None
+    return text or ""  # "": Whisper ran and heard no speech
 
 
 def transcribe_ad(db: Session, org_id: uuid.UUID, ad: MetaAd, token: str) -> MetaAd:
     """Fill one ad's transcript. Idempotent: an ad already `ok` is returned as is."""
     if ad.org_id != org_id:
         raise ValueError("Ad does not belong to this org")
-    if ad.transcript_status == "ok" and ad.transcript:
+    if ad.transcript_status == "ok" and ad.transcript and ad.transcript_source != SOURCE_AD_COPY:
         return ad
 
     if not (ad.video_id or ad.instagram_media_id or ad.ad_copy):
@@ -104,22 +134,30 @@ def transcribe_ad(db: Session, org_id: uuid.UUID, ad: MetaAd, token: str) -> Met
             logger.warning("meta ad creative fetch failed ad=%s: %s", ad.id, exc)
 
     video_error: Optional[str] = None
-    try:
-        text = _from_instagram(db, org_id, ad)
+    heard_nothing: Optional[str] = None
+    steps = (
+        (lambda: _from_instagram(db, org_id, ad), SOURCE_INSTAGRAM),
+        (lambda: _from_instagram_graph(org_id, ad, token), SOURCE_WHISPER),
+        (lambda: _from_video(org_id, ad, token), SOURCE_WHISPER),
+    )
+    for read, source in steps:
+        try:
+            text = read()
+        except its.TranscriptUnavailableError as exc:
+            heard_nothing = str(exc)
+            continue
+        except Exception as exc:  # noqa: BLE001 - try the next way in
+            logger.warning("meta ad speech read failed ad=%s: %s", ad.id, exc)
+            video_error = str(exc)
+            continue
         if text:
-            _set(ad, text=text, source=SOURCE_INSTAGRAM, status="ok")
+            _set(ad, text=text, source=source, status="ok")
             db.commit()
             return ad
-        text = _from_video(org_id, ad, token)
-        if text:
-            _set(ad, text=text, source=SOURCE_WHISPER, status="ok")
-            db.commit()
-            return ad
-    except its.TranscriptUnavailableError as exc:
-        video_error = str(exc)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("meta ad transcription failed ad=%s", ad.id)
-        video_error = str(exc)
+        if text == "":
+            heard_nothing = "the video has no speech Whisper could read"
+    if heard_nothing:
+        video_error = f"{NO_SPEECH} {heard_nothing}"
 
     if ad.ad_copy:
         _set(ad, text=ad.ad_copy, source=SOURCE_AD_COPY, status="ok", error=video_error)
@@ -141,14 +179,16 @@ def eligible_ads(db: Session, org_id: uuid.UUID, spend_by_id: Dict[str, int]) ->
 
 
 def transcribe_eligible_ads(db: Session, org_id: uuid.UUID, *, limit: int = MAX_NEW_TRANSCRIPTS_PER_RUN) -> Dict[str, Any]:
-    """Transcribe up to `limit` untranscribed ads over the spend floor. Skips ads that
-    already failed or were unavailable, so a sync-triggered run never retries forever."""
+    """Transcribe up to `limit` ads over the spend floor: untranscribed ones first, then
+    video ads still on their copy (needs_speech_retry). Ads that failed or had nothing to
+    read are not retried, so a sync-triggered run never retries forever."""
     spend = ad_spend_cents_by_meta_id(db, org_id)
-    todo = [
-        a
-        for a in eligible_ads(db, org_id, spend)
-        if a.transcript_status == "unavailable" and a.transcribed_at is None
-    ][: max(0, limit)]
+    eligible = eligible_ads(db, org_id, spend)
+    now = datetime.utcnow()
+    todo = (
+        [a for a in eligible if a.transcript_status == "unavailable" and a.transcribed_at is None]
+        + [a for a in eligible if needs_speech_retry(a, now)]
+    )[: max(0, limit)]
     if not todo:
         return {"attempted": 0, "ok": 0}
     try:

@@ -49,6 +49,7 @@ def _no_network(monkeypatch):
 
     monkeypatch.setattr(svc.mac, "get_ad_creative", boom)
     monkeypatch.setattr(svc.mac, "get_video_source_url", boom)
+    monkeypatch.setattr(svc.mac, "get_instagram_video_url", lambda **kw: None)
     monkeypatch.setattr(svc.its, "_download_media", no_download)
     monkeypatch.setattr(svc, "_find_instagram_media", lambda db, org, ig: None)
 
@@ -136,3 +137,57 @@ def test_rejects_other_orgs_ad():
 
 def test_spend_floor_is_fifty_dollars():
     assert svc.AD_SPEND_FLOOR_CENTS == 5000
+
+
+# ----- speech, not copy ----------------------------------------------------------------------
+from datetime import datetime, timedelta  # noqa: E402
+
+
+def test_unsynced_instagram_ad_video_is_transcribed(monkeypatch):
+    """Most ads run as Instagram media that never posted organically: read its video with
+    the ads token instead of falling back to the copy (Meta withholds the video `source`)."""
+    monkeypatch.setattr(svc.mac, "get_instagram_video_url", lambda **kw: "https://ig/video.mp4")
+    monkeypatch.setattr(svc.its, "_download_media", lambda url: b"mp4")
+    monkeypatch.setattr(svc.its, "_whisper_transcribe", lambda a, f, o, *, feature: "what the coach says")
+    ad = _ad(instagram_media_id="1789", video_id="v1", ad_copy="headline")
+    svc.transcribe_ad(_FakeDB(), ORG, ad, "tok")
+    assert (ad.transcript, ad.transcript_source, ad.transcript_status) == ("what the coach says", "whisper", "ok")
+
+
+def test_ad_on_copy_is_retried_for_speech(monkeypatch):
+    monkeypatch.setattr(svc.mac, "get_instagram_video_url", lambda **kw: "https://ig/video.mp4")
+    monkeypatch.setattr(svc.its, "_download_media", lambda url: b"mp4")
+    monkeypatch.setattr(svc.its, "_whisper_transcribe", lambda a, f, o, *, feature: "spoken")
+    old = datetime.utcnow() - timedelta(hours=svc.SPEECH_RETRY_HOURS + 1)
+    ad = _ad(instagram_media_id="1789", ad_copy="headline", transcript="headline",
+             transcript_source="ad_copy", transcript_status="ok", transcribed_at=old)
+    assert svc.needs_speech_retry(ad)
+    assert not svc.needs_speech_retry(_ad(**{**vars(ad), "transcribed_at": datetime.utcnow()}))
+    assert not svc.needs_speech_retry(_ad(ad_copy="x", transcript_source="ad_copy", transcribed_at=old))  # image ad
+    svc.transcribe_ad(_FakeDB(), ORG, ad, "tok")
+    assert ad.transcript == "spoken" and ad.transcript_source == "whisper"
+
+
+def test_video_without_speech_is_not_retried(monkeypatch):
+    """A music-only ad keeps its copy and is not sent to Whisper again every day."""
+    monkeypatch.setattr(svc.mac, "get_instagram_video_url", lambda **kw: "https://ig/video.mp4")
+    monkeypatch.setattr(svc.its, "_download_media", lambda url: b"mp4")
+    monkeypatch.setattr(svc.its, "_whisper_transcribe", lambda a, f, o, *, feature: "")
+    ad = _ad(instagram_media_id="1789", ad_copy="headline")
+    svc.transcribe_ad(_FakeDB(), ORG, ad, "tok")
+    assert ad.transcript_source == "ad_copy" and ad.transcript_error.startswith(svc.NO_SPEECH)
+    ad.transcribed_at = datetime.utcnow() - timedelta(days=30)
+    assert not svc.needs_speech_retry(ad)
+
+
+def test_instagram_read_error_falls_through_to_video_source(monkeypatch):
+    def denied(**kw):
+        raise RuntimeError("permission")
+
+    monkeypatch.setattr(svc.mac, "get_instagram_video_url", denied)
+    monkeypatch.setattr(svc.mac, "get_video_source_url", lambda **kw: "https://signed/video.mp4")
+    monkeypatch.setattr(svc.its, "_download_media", lambda url: b"mp4")
+    monkeypatch.setattr(svc.its, "_whisper_transcribe", lambda a, f, o, *, feature: "from source")
+    ad = _ad(instagram_media_id="1789", video_id="v1", ad_copy="headline")
+    svc.transcribe_ad(_FakeDB(), ORG, ad, "tok")
+    assert ad.transcript == "from source"
