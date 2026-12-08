@@ -119,6 +119,9 @@ class Settings(BaseSettings):
     # Messaging Matrix: the worker refreshes each org with matrix access and content once per
     # this many seconds (0 = off; refresh is then manual only). Unchanged content costs no LLM calls.
     MESSAGING_MATRIX_REFRESH_INTERVAL_SEC: int = 86400
+    # At most this many orgs queued per hourly check, so a deploy (every org due at once)
+    # doesn't flood the sweep_long queue Fathom jobs share. The rest go in later hours.
+    MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK: int = 10
     INSTAGRAM_MAX_POSTS_PER_SYNC: int = 100
     # Soft wall-clock budget per org so Composio round-trips cannot hang forever.
     INSTAGRAM_SYNC_BUDGET_SEC: int = 90

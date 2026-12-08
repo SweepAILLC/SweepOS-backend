@@ -49,6 +49,19 @@ def test_skips_an_org_already_refreshing_without_using_its_slot():
     assert _run(t0 + timedelta(hours=1), access=(A,))[0] == 1  # picked up next hour
 
 
+def test_cap_spreads_orgs_over_later_hours():
+    t0 = datetime(2026, 12, 8, 4)
+    orgs = [uuid.uuid4() for _ in range(5)]
+    with patch("app.core.config.settings.MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK", 2):
+        first = _run(t0, orgs=orgs, access=orgs)[1]
+        mm._local_status.clear()
+        second = _run(t0 + timedelta(hours=1), orgs=orgs, access=orgs)[1]
+        mm._local_status.clear()
+        third = _run(t0 + timedelta(hours=2), orgs=orgs, access=orgs)[1]
+    assert len(first) == 2 and len(second) == 2 and len(third) == 1
+    assert len(set(first + second + third)) == 5  # each org once
+
+
 def test_interval_zero_turns_it_off():
     assert _run(datetime(2026, 12, 8), interval=0) == (0, [])
 

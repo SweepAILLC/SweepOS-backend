@@ -212,13 +212,15 @@ def orgs_with_matrix_content(db: Session) -> List[uuid.UUID]:
 
 def queue_scheduled_refreshes(db: Session, *, now: Optional[datetime] = None) -> int:
     """Worker, hourly: queue a refresh for every org with matrix access and content that
-    hasn't had one in MESSAGING_MATRIX_REFRESH_INTERVAL_SEC. A refresh skips unchanged
+    hasn't had one in MESSAGING_MATRIX_REFRESH_INTERVAL_SEC, at most
+    MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK per call. A refresh skips unchanged
     content, so a quiet org costs no LLM calls. Returns how many were queued. Never raises."""
     from app.core.config import settings
     from app.long_jobs import schedule_background_work
 
     interval = int(getattr(settings, "MESSAGING_MATRIX_REFRESH_INTERVAL_SEC", 86400) or 0)
-    if interval <= 0:
+    cap = int(getattr(settings, "MESSAGING_MATRIX_REFRESH_MAX_PER_CHECK", 10) or 0)
+    if interval <= 0 or cap <= 0:
         return 0
     now = now or datetime.utcnow()
     queued = 0
@@ -229,6 +231,8 @@ def queue_scheduled_refreshes(db: Session, *, now: Optional[datetime] = None) ->
         db.rollback()
         return 0
     for org_id in org_ids:
+        if queued >= cap:
+            break  # the rest are still due and go in a later hour
         try:
             if not org_has_matrix_access(db, org_id) or is_refresh_active(org_id):
                 continue
