@@ -521,12 +521,24 @@ def sync_instagram(
 @router.get("/performance")
 def get_performance(
     days: int = Query(90, ge=7, le=365),
+    start: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD; with `end`, overrides `days`."),
+    end: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
+    compare_start: Optional[str] = Query(None, description="Prior-period start (default: same length before `start`)."),
+    compare_end: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from app.services.date_window import explicit_window
+
     _require_content_studio(db, current_user)
     org_id = _org_id(current_user)
-    payload = build_instagram_performance(db, org_id, days=days)
+    payload = build_instagram_performance(
+        db,
+        org_id,
+        days=days,
+        window=explicit_window(db, org_id, start, end),
+        compare_window=explicit_window(db, org_id, compare_start, compare_end, name="compare_"),
+    )
     # Attach username from token scope when available
     token = cc.get_instagram_token(db, org_id)
     if token:
@@ -537,15 +549,21 @@ def get_performance(
 @router.get("/content-attribution")
 def get_content_attribution(
     days: int = Query(180, ge=28, le=365),
+    start: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD; with `end`, overrides `days`."),
+    end: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Weekly posts and views next to organic new clients and their cash, posting
     consistency, and whether consistent weeks are followed by more clients."""
     from app.services.content_attribution import build_content_attribution
+    from app.services.date_window import parse_ymd
 
     _require_content_studio(db, current_user)
-    return build_content_attribution(db, _org_id(current_user), days=days)
+    start_d, end_d = parse_ymd(start, "start"), parse_ymd(end, "end")
+    if start_d and end_d and start_d > end_d:
+        raise HTTPException(status_code=400, detail="start must be on or before end")
+    return build_content_attribution(db, _org_id(current_user), days=days, start_date=start_d, end_date=end_d)
 
 
 class TranscriptResponse(BaseModel):
