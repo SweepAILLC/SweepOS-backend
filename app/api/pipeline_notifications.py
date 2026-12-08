@@ -44,8 +44,10 @@ def _visible(now: datetime):
 
 class PipelineNotificationOut(BaseModel):
     id: UUID
-    client_id: UUID
+    client_id: Optional[UUID] = None
     kind: str
+    category: str = "pipeline"
+    link_url: Optional[str] = None
     priority: str
     lead_score: Optional[int] = None
     title: str
@@ -88,6 +90,7 @@ def _stage(client_state) -> Optional[str]:
 @router.get("", response_model=List[PipelineNotificationOut])
 def list_notifications(
     include_read: bool = Query(False),
+    category: Optional[str] = Query(None, description="pipeline | ads | funnel | payment | onboarding"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -96,9 +99,13 @@ def list_notifications(
     now = datetime.utcnow()
     q = (
         db.query(PipelineNotification, Client.lifecycle_state)
-        .join(Client, Client.id == PipelineNotification.client_id)
-        .filter(PipelineNotification.org_id == org_id, Client.org_id == org_id)
+        # Ads and onboarding rows have no client; a client row must be this org's.
+        .outerjoin(Client, (Client.id == PipelineNotification.client_id) & (Client.org_id == org_id))
+        .filter(PipelineNotification.org_id == org_id)
+        .filter(or_(PipelineNotification.client_id.is_(None), Client.id.isnot(None)))
     )
+    if category:
+        q = q.filter(PipelineNotification.category == category)
     if not include_read:
         q = q.filter(*_visible(now))
     rows = (

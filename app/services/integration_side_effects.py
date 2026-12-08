@@ -143,6 +143,23 @@ def emit_new_payment_discord(
     ):
         return False
     try:
+        from app.services.inbox_events import record_event
+
+        who = _client_display_name(client)
+        record_event(
+            org_id,
+            "payment",
+            "new_payment",
+            f"New payment: ${int(amount_cents or 0) / 100:,.2f} {(currency or 'usd').upper()}"
+            + (f" from {who}" if who else ""),
+            body=f"{source.title()} payment {payment_id}",
+            client_id=getattr(client, "id", None),
+            link_url="/?tab=terminal",
+            dedupe_key=f"payment:{source}:{payment_id}",
+        )
+    except Exception:
+        LOG.warning("inbox payment event failed org=%s payment=%s", org_id, payment_id, exc_info=True)
+    try:
         from app.services import discord_notify
 
         fields = [("Payment ID", payment_id)]

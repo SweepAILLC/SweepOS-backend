@@ -166,3 +166,63 @@ def test_rescore_pass_includes_legacy_lowercase_rows(db):
         rescore_stale_leads_all_orgs(db, batch=100000)
     scored = {c.id: c.lead_score for c in db.query(Client).filter(Client.id.in_([upper.id, lower.id]))}
     assert scored[upper.id] is not None and scored[lower.id] is not None
+
+
+def test_inbox_events_dedupe_skip_digest_and_show_in_bell(db):
+    from app.models.client import LifecycleState
+    from app.models.pipeline_notification import PipelineNotification
+    from app.services.inbox_events import record_event
+
+    org, user = _org(db)
+    other_org, other_user = _org(db)
+    c = _client(db, org, LifecycleState.ACTIVE)
+
+    assert record_event(org.id, "ads", "fatigue", "Fatigue: Cold Broad", link_url="/?tab=content_studio&sub=ads",
+                        dedupe_key="ads:1", priority="high", session=db)
+    assert record_event(org.id, "ads", "fatigue", "Fatigue: Cold Broad", dedupe_key="ads:1", session=db) is False
+    assert record_event(org.id, "payment", "new_payment", "New payment: $100.00 USD", client_id=c.id,
+                        dedupe_key="payment:stripe:ch_1", session=db)
+    assert record_event(org.id, "pipeline", "went_cold", "x", session=db) is False  # pipeline rows come from moves
+    assert record_event(org.id, "bogus", "x", "x", session=db) is False
+    # The same dedupe key in another org is a different event.
+    assert record_event(other_org.id, "ads", "fatigue", "Theirs", dedupe_key="ads:1", session=db)
+    db.flush()
+
+    rows = db.query(PipelineNotification).filter_by(org_id=org.id).all()
+    assert len(rows) == 2 and all(r.emailed_at is not None for r in rows)  # never in the digest
+
+    a = _api(db, user)
+    items = a.get("/pipeline-notifications").json()
+    assert [i["category"] for i in items] == ["ads", "payment"]  # high priority first
+    assert items[0]["client_id"] is None and items[0]["link_url"] == "/?tab=content_studio&sub=ads"
+    assert items[1]["client_id"] == str(c.id) and items[1]["client_stage"] == "active"
+    assert [i["category"] for i in a.get("/pipeline-notifications?category=payment").json()] == ["payment"]
+    assert a.get("/pipeline-notifications/unread-count").json() == {"unread": 2, "high_priority": 1}
+    assert [i["title"] for i in _api(db, other_user).get("/pipeline-notifications").json()] == ["Theirs"]
+
+
+def test_emitters_write_inbox_rows():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.services import funnel_lead_notifications as fl
+    from app.services import inbox_events
+    from app.services import integration_side_effects as ise
+
+    calls = []
+    with patch.object(inbox_events, "record_event", side_effect=lambda *a, **k: calls.append((a, k)) or True):
+        org_id = uuid.uuid4()
+        client = SimpleNamespace(id=uuid.uuid4(), first_name="Ana", last_name="Rivera", email="a@x.test")
+        with patch.object(ise, "claim_dispatch", return_value=True), patch(
+            "app.services.discord_notify.send_discord_event_background"
+        ):
+            ise.emit_new_payment_discord(
+                None, org_id=org_id, source="stripe", payment_id="ch_9", amount_cents=150000, client=client
+            )
+        fl._record_inbox_lead(org_id, client, SimpleNamespace(name="VSL"), SimpleNamespace(), stage="complete", is_new_client=True)
+
+    (pay_args, pay_kw), (lead_args, lead_kw) = calls
+    assert pay_args[1] == "payment" and pay_kw["dedupe_key"] == "payment:stripe:ch_9"
+    assert pay_args[3].startswith("New payment: $1,500.00 USD") and pay_kw["client_id"] == client.id
+    assert lead_args[1] == "funnel" and lead_args[3].startswith("Lead completed form:")
+    assert lead_kw["body"] == "Funnel: VSL" and lead_kw["dedupe_key"].startswith(f"funnel:{client.id}:complete:")

@@ -199,6 +199,30 @@ def _lead_display_name(client: Client, lead: Any) -> Optional[str]:
     return None
 
 
+def _record_inbox_lead(org_id, client: Client, funnel: Any, lead: Any, *, stage: str, is_new_client: bool) -> None:
+    """Every funnel capture also lands in the in-app inbox (one row per lead, stage and day)."""
+    try:
+        from app.services.inbox_events import record_event
+
+        name = _lead_display_name(client, lead) or "Unnamed lead"
+        funnel_name = getattr(funnel, "name", None)
+        record_event(
+            org_id,
+            "funnel",
+            f"lead_{stage}",
+            f"Lead completed form: {name}" if stage == "complete" else f"New lead: {name}",
+            body=" · ".join(
+                x for x in (f"Funnel: {funnel_name}" if funnel_name else None, None if is_new_client else "Returning lead") if x
+            )
+            or None,
+            client_id=client.id,
+            link_url="/?tab=pipeline",
+            dedupe_key=f"funnel:{client.id}:{stage}:{datetime.utcnow().date().isoformat()}",
+        )
+    except Exception:
+        LOG.warning("inbox funnel lead event skipped", exc_info=True)
+
+
 def enqueue_funnel_lead_notification(
     db: Session,
     *,
@@ -211,6 +235,7 @@ def enqueue_funnel_lead_notification(
     discord_only: bool = False,
 ) -> Optional[uuid.UUID]:
     """Insert a notification queue row. Returns id or None if skipped."""
+    _record_inbox_lead(org_id, client, funnel, lead, stage=stage, is_new_client=is_new_client)
     if not table_exists(db, "funnel_lead_notifications"):
         if not ensure_funnel_lead_notifications_schema(db):
             LOG.warning("skip enqueue: funnel_lead_notifications schema unavailable")
