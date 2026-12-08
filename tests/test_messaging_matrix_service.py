@@ -111,8 +111,13 @@ def test_tag_prompt_is_versioned_and_carries_transcript():
 def test_needs_reasoning_only_on_big_moves():
     assert mm.needs_reasoning(_angle("a", overall_score=60.0))
     assert not mm.needs_reasoning(_angle("a", overall_score=None))
-    assert not mm.needs_reasoning(_angle("a", overall_score=65.0, reasoning="x", reasoning_score=60.0))
-    assert mm.needs_reasoning(_angle("a", overall_score=72.0, reasoning="x", reasoning_score=60.0))
+    v = mm.REASONING_PROMPT_VERSION
+    assert not mm.needs_reasoning(
+        _angle("a", overall_score=65.0, reasoning="x", reasoning_score=60.0, reasoning_prompt_version=v)
+    )
+    assert mm.needs_reasoning(_angle("a", overall_score=72.0, reasoning="x", reasoning_score=60.0, reasoning_prompt_version=v))
+    # An explanation written before scoring changed is rewritten once.
+    assert mm.needs_reasoning(_angle("a", overall_score=65.0, reasoning="x", reasoning_score=65.0, reasoning_prompt_version="v0.1"))
 
 
 def test_rank_angles_by_channel_and_min_samples():

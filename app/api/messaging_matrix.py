@@ -50,7 +50,7 @@ class RecreateBody(BaseModel):
 
 @router.get("")
 def get_messaging_matrix(
-    channel: Optional[Literal["organic", "paid"]] = None,
+    channel: Optional[Literal["growth", "organic", "paid"]] = None,
     awareness_stage: Optional[str] = None,
     min_samples: int = Query(1, ge=0, le=50),
     include_archived: bool = False,

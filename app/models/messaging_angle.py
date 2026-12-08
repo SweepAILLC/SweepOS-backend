@@ -30,11 +30,13 @@ class MessagingAngle(Base):
     persona = Column(String(120), nullable=True)
     promise = Column(Text, nullable=True)
     hook_mechanic = Column(String(32), nullable=True)
+    growth_score = Column(Float, nullable=True)  # did its organic posts grow the business
     organic_score = Column(Float, nullable=True)
     paid_score = Column(Float, nullable=True)
     overall_score = Column(Float, nullable=True)
     organic_samples = Column(Integer, nullable=False, default=0)
     paid_samples = Column(Integer, nullable=False, default=0)
+    growth_samples = Column(Integer, nullable=False, default=0, server_default="0")
     reasoning = Column(Text, nullable=True)
     # overall_score when the reasoning was last written; reasoning is only rewritten
     # when the score has moved far enough from this to change the story.
