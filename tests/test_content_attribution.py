@@ -368,7 +368,10 @@ def test_endpoints_accept_start_and_end(db, monkeypatch):
 
     from app.api import instagram as api
 
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
     org = _org(db)
+    db.add(OAuthToken(org_id=org.id, provider=OAuthProvider.INSTAGRAM, access_token="x", scope=""))
     _post(db, org, datetime.utcnow() - timedelta(days=3), 321)
     db.flush()
     user = SimpleNamespace(id=uuid.uuid4(), org_id=org.id, selected_org_id=org.id)
@@ -381,4 +384,5 @@ def test_endpoints_accept_start_and_end(db, monkeypatch):
     assert r.json()["totals"]["views"] == 321
     assert c.get(f"/instagram/content-attribution?start={today}&end={week_ago}").status_code == 400
     assert c.get("/instagram/content-attribution?end=nope").status_code == 400
-    assert c.get(f"/instagram/performance?start={week_ago}&end={today}").status_code == 200
+    perf = c.get(f"/instagram/performance?start={week_ago}&end={today}").json()
+    assert (perf["range_start"], perf["range_end"]) == (week_ago, today)

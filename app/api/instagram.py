@@ -539,6 +539,11 @@ def get_performance(
         window=explicit_window(db, org_id, start, end),
         compare_window=explicit_window(db, org_id, compare_start, compare_end, name="compare_"),
     )
+    if payload.get("connected") and isinstance(end, str) and end:
+        # Echo the org-local dates asked for; the service only sees UTC bounds.
+        payload["range_end"] = end
+        if start:
+            payload["range_start"] = start
     # Attach username from token scope when available
     token = cc.get_instagram_token(db, org_id)
     if token:
