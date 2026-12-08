@@ -97,12 +97,15 @@ def _factor_failed_payments(db: Session, client_id: uuid.UUID, org_id: uuid.UUID
                     count += 1
 
             # Include Treasury void transactions (failed payments) by customer_email
+            # Savepoint: if this query fails (e.g. a schema without the native enum), only it
+            # rolls back, not the caller's transaction.
             try:
-                treasury_voids = db.query(StripeTreasuryTransaction).filter(
-                    StripeTreasuryTransaction.org_id == org_id,
-                    text("stripe_treasury_transactions.status = 'void'::treasurytransactionstatus"),
-                    StripeTreasuryTransaction.customer_email.isnot(None),
-                ).all()
+                with db.begin_nested():
+                    treasury_voids = db.query(StripeTreasuryTransaction).filter(
+                        StripeTreasuryTransaction.org_id == org_id,
+                        text("stripe_treasury_transactions.status = 'void'::treasurytransactionstatus"),
+                        StripeTreasuryTransaction.customer_email.isnot(None),
+                    ).all()
                 for t in treasury_voids:
                     if t.customer_email and re.sub(r'\s+', '', t.customer_email.lower().strip()) in all_emails:
                         count += 1
@@ -220,6 +223,81 @@ def _factor_days_since_last_contact(
     }
 
 
+# A client in the program with no 1:1 call booked for this long is slipping. Past the
+# "poor" and "failing" marks the score is capped, so other good signals can't hide it.
+NO_CALL_WARN_DAYS = 30
+NO_CALL_POOR_DAYS = 45
+NO_CALL_FAILING_DAYS = 60
+NO_CALL_POOR_CAP = 49.0  # grade D
+NO_CALL_FAILING_CAP = 34.0  # grade F
+_IN_PROGRAM_STATES = {"active", "offboarding"}
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if getattr(dt, "tzinfo", None) is None else dt
+
+
+def _factor_days_since_coaching_call(db: Session, client: Client, org_id: uuid.UUID) -> Dict[str, Any]:
+    """
+    Days since the client last had a 1:1 (non-sales) call on the calendar. A future booking
+    counts as 0. Only scored for clients in the program, and only when the org's calendar
+    has any 1:1 bookings at all, so orgs without a calendar connection aren't penalised.
+    """
+    base = {"key": "days_since_coaching_call", "label": "Days since 1:1 call booked", "unit": "days"}
+    state = str(getattr(client.lifecycle_state, "value", client.lifecycle_state) or "").lower()
+    if state not in _IN_PROGRAM_STATES:
+        return {**base, "value": None, "raw": {"applies": False}, "description": "Not in the program"}
+
+    one_on_one = (
+        db.query(ClientCheckIn.start_time)
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.cancelled == False,  # noqa: E712
+            ClientCheckIn.is_sales_call == False,  # noqa: E712
+        )
+    )
+    if one_on_one.first() is None:
+        return {**base, "value": None, "raw": {"applies": False}, "description": "No 1:1 calls tracked for this org"}
+
+    now = datetime.now(timezone.utc)
+    mine = one_on_one.filter(ClientCheckIn.client_id == client.id)
+    upcoming = mine.filter(ClientCheckIn.start_time > now).order_by(ClientCheckIn.start_time.asc()).first()
+    if upcoming is not None:
+        nxt = _aware(upcoming[0])
+        return {
+            **base,
+            "value": 0,
+            "raw": {"applies": True, "next_call_at": nxt.isoformat(), "days": 0},
+            "description": f"Next 1:1 call booked for {nxt.date().isoformat()}",
+        }
+    last = mine.filter(ClientCheckIn.start_time <= now).order_by(ClientCheckIn.start_time.desc()).first()
+    if last is not None:
+        anchor, what = _aware(last[0]), "last 1:1 call"
+    else:
+        # Never booked: count from when they started (program start, else when they were added).
+        start = client.program_start_date or client.created_at or now
+        anchor = _aware(start if isinstance(start, datetime) else datetime.combine(start, datetime.min.time()))
+        what = "start, no 1:1 call booked yet"
+    days = max(0, (now - anchor).days)
+    return {
+        **base,
+        "value": days,
+        "raw": {"applies": True, "last_call_at": anchor.isoformat() if last is not None else None, "days": days},
+        "description": f"{days} days since {what}; nothing booked",
+    }
+
+
+def no_call_cap(factors: List[Dict[str, Any]]) -> Optional[float]:
+    """Highest score allowed given how long no 1:1 call has been booked (None = no cap)."""
+    for f in factors:
+        if f.get("key") == "days_since_coaching_call" and isinstance(f.get("value"), (int, float)):
+            if f["value"] >= NO_CALL_FAILING_DAYS:
+                return NO_CALL_FAILING_CAP
+            if f["value"] >= NO_CALL_POOR_DAYS:
+                return NO_CALL_POOR_CAP
+    return None
+
+
 def _score_from_factors(
     factors: List[Dict[str, Any]],
     campaign_open_rate: Optional[float],
@@ -248,6 +326,15 @@ def _score_from_factors(
                 score -= 25
             elif count == 1:
                 score -= 12
+        if key == "days_since_coaching_call" and value is not None:
+            if value <= 21:
+                score += 5
+            elif value >= NO_CALL_FAILING_DAYS:
+                score -= 30
+            elif value >= NO_CALL_POOR_DAYS:
+                score -= 20
+            elif value >= NO_CALL_WARN_DAYS:
+                score -= 10
         if key == "days_since_last_contact" and value is not None:
             if value <= 7:
                 score += 15
@@ -261,6 +348,10 @@ def _score_from_factors(
     if campaign_open_rate is not None and (emails_sent is None or emails_sent > 0):
         score += (campaign_open_rate / 100.0 - 0.25) * 40
 
+    cap = no_call_cap(factors)
+    if cap is not None:
+        score = min(score, cap)
+
     return max(0.0, min(100.0, round(score, 1)))
 
 
@@ -273,6 +364,7 @@ def compute_health_factors(
         _factor_failed_payments(db, client.id, org_id),
         _factor_program_timeline(client),
         _factor_days_since_last_contact(db, client.id, org_id),
+        _factor_days_since_coaching_call(db, client, org_id),
     ]
     return factors
 

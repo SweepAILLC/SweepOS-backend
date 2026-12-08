@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.instagram_account_snapshot import InstagramAccountSnapshot
@@ -617,12 +618,23 @@ def _verdicts(what_works: Sequence[Dict[str, Any]]) -> List[str]:
     return lines
 
 
+def first_post_date(db: Session, org_id: uuid.UUID) -> Optional[str]:
+    first = db.query(func.min(InstagramMedia.posted_at)).filter(InstagramMedia.org_id == org_id).scalar()
+    return first.date().isoformat() if first else None
+
+
 def build_instagram_performance(
     db: Session,
     org_id: uuid.UUID,
     *,
     days: int = 90,
+    window: Optional[Tuple[datetime, datetime]] = None,
+    compare_window: Optional[Tuple[datetime, datetime]] = None,
 ) -> Dict[str, Any]:
+    """`window` / `compare_window` are naive-UTC [start, end) from the shared date-range
+    filter; without `window` the period is the trailing `days`. With a window and no
+    compare window, the prior period is the same length just before it; an all-time
+    window (start = EPOCH) has no prior period."""
     days = max(7, min(int(days or 90), 365))
     token = (
         db.query(OAuthToken)
@@ -652,17 +664,40 @@ def build_instagram_performance(
             "usage": "Connect Instagram in Integrations to pull content performance.",
         }
 
-    now = datetime.utcnow()
-    range_end = now
-    range_start = now - timedelta(days=days)
-    prev_start = range_start - timedelta(days=days)
+    from app.services.date_window import EPOCH
+
+    if window is not None:
+        range_start, range_end = window
+        now = datetime.utcnow()
+        span_end = min(range_end, now)
+        if range_start == EPOCH:
+            first = (
+                db.query(func.min(InstagramMedia.posted_at)).filter(InstagramMedia.org_id == org_id).scalar()
+            )
+            days = max(1, ((span_end - first).days + 1) if first else 1)
+        else:
+            days = max(1, (range_end - range_start).days)
+    else:
+        range_end = datetime.utcnow()
+        range_start = range_end - timedelta(days=days)
+    all_time = window is not None and range_start == EPOCH
+    if compare_window is not None:
+        prev_start, prev_end = compare_window
+        comparison_label = f"vs {prev_start.date().isoformat()} to {(prev_end - timedelta(days=1)).date().isoformat()}"
+    elif all_time:
+        prev_start = prev_end = range_start
+        comparison_label = None
+    else:
+        prev_end = range_start
+        prev_start = range_start - (range_end - range_start)
+        comparison_label = f"vs prior {days} days"
 
     posts = (
         db.query(InstagramMedia)
         .filter(
             InstagramMedia.org_id == org_id,
             InstagramMedia.posted_at >= range_start,
-            InstagramMedia.posted_at <= range_end,
+            InstagramMedia.posted_at < range_end,
         )
         .order_by(InstagramMedia.posted_at.desc())
         .all()
@@ -672,10 +707,10 @@ def build_instagram_performance(
         .filter(
             InstagramMedia.org_id == org_id,
             InstagramMedia.posted_at >= prev_start,
-            InstagramMedia.posted_at < range_start,
+            InstagramMedia.posted_at < prev_end,
         )
         .all()
-    )
+    ) if prev_end > prev_start else []
 
     def _sum_field(rows: Sequence[InstagramMedia], field: str) -> int:
         total = 0
@@ -705,6 +740,7 @@ def build_instagram_performance(
         .filter(
             InstagramAccountSnapshot.org_id == org_id,
             InstagramAccountSnapshot.snapshot_date >= range_start.date(),
+            InstagramAccountSnapshot.snapshot_date < range_end.date() + timedelta(days=1),
         )
         .order_by(InstagramAccountSnapshot.snapshot_date.asc())
         .all()
@@ -743,9 +779,9 @@ def build_instagram_performance(
         "prev_views": prev_views,
         "prev_saved": prev_saved,
         "prev_engagement_rate_pct": prev_eng,
-        "comparison_label": f"vs prior {days} days",
-        "prev_range_start": prev_start.date().isoformat(),
-        "prev_range_end": range_start.date().isoformat(),
+        "comparison_label": comparison_label,
+        "prev_range_start": None if all_time and compare_window is None else prev_start.date().isoformat(),
+        "prev_range_end": None if all_time and compare_window is None else prev_end.date().isoformat(),
     }
 
     # Rank posts by exposure-weighted (Bayesian-shrunk), comment-biased engagement rate, not
@@ -786,8 +822,10 @@ def build_instagram_performance(
         "connected": True,
         "org_id": str(org_id),
         "days": days,
-        "range_start": range_start.date().isoformat(),
-        "range_end": range_end.date().isoformat(),
+        "range_start": (first_post_date(db, org_id) if all_time else range_start.date().isoformat()),
+        "range_end": (min(range_end, datetime.utcnow()) - timedelta(seconds=1)).date().isoformat()
+        if window is not None
+        else range_end.date().isoformat(),
         "summary": summary,
         "trend": trend,
         "top_posts": top,

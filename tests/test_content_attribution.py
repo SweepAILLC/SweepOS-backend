@@ -310,3 +310,79 @@ def test_rate_cache_drops_expired_entries(monkeypatch):
     assert ("old-org", date(2026, 1, 1)) not in ca._rate_cache
     assert len(ca._rate_cache) == 1
     ca._rate_cache.clear()
+
+
+@pg
+def test_explicit_date_range_sets_the_weeks_and_live_week(db):
+    org = _org(db)
+    old_week = MON - timedelta(weeks=8)
+    _post(db, org, _at(old_week), 400)
+    _post(db, org, _at(MON - timedelta(weeks=1)), 900)  # after the range ends
+    db.flush()
+
+    # A past 7-day range reaches back to 28 days so the weekly analysis has weeks; the
+    # window ends on the range's end, and no week is "in progress" because today is later.
+    end = old_week + timedelta(days=6)
+    v = ca.build_content_attribution(db, org.id, today=TODAY, start_date=old_week, end_date=end)
+    assert v["window"]["end"] == end and v["window"]["days"] == 28
+    assert v["totals"]["posts"] == 1 and v["totals"]["views"] == 400
+    assert not any(w["in_progress"] for w in v["weeks"])
+
+    # All time (no start) runs from the first post to the end date.
+    v = ca.build_content_attribution(db, org.id, today=TODAY, start_date=None, end_date=TODAY)
+    assert v["window"]["start"] == old_week and v["totals"]["posts"] == 2
+    assert v["weeks"][-1]["in_progress"]
+
+
+@pg
+def test_performance_explicit_window_and_previous_period(db):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services.date_window import EPOCH
+    from app.services.instagram_performance import build_instagram_performance
+
+    org = _org(db)
+    db.add(OAuthToken(org_id=org.id, provider=OAuthProvider.INSTAGRAM, access_token="x", scope=""))
+    _post(db, org, _at(date(2026, 3, 5)), 100)   # in range
+    _post(db, org, _at(date(2026, 2, 26)), 40)   # previous 10 days
+    _post(db, org, _at(date(2026, 3, 11)), 999)  # after range
+    db.flush()
+
+    win = (datetime(2026, 3, 1), datetime(2026, 3, 11))  # 1–10 March inclusive
+    p = build_instagram_performance(db, org.id, window=win)
+    s = p["summary"]
+    assert (s["posts"], s["views"], s["prev_views"]) == (1, 100, 40)
+    assert p["days"] == 10 and p["range_start"] == "2026-03-01" and p["range_end"] == "2026-03-10"
+    assert s["prev_range_start"] == "2026-02-19" and s["comparison_label"] == "vs prior 10 days"
+
+    cmp = build_instagram_performance(db, org.id, window=win, compare_window=(datetime(2026, 3, 11), datetime(2026, 3, 12)))
+    assert cmp["summary"]["prev_views"] == 999
+
+    allp = build_instagram_performance(db, org.id, window=(EPOCH, datetime(2026, 3, 12)))
+    assert allp["summary"]["posts"] == 3 and allp["summary"]["prev_range_start"] is None
+    assert allp["summary"]["comparison_label"] is None and allp["range_start"] == "2026-02-26"
+
+
+@pg
+def test_endpoints_accept_start_and_end(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import instagram as api
+
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    db.add(OAuthToken(org_id=org.id, provider=OAuthProvider.INSTAGRAM, access_token="x", scope=""))
+    _post(db, org, datetime.utcnow() - timedelta(days=3), 321)
+    db.flush()
+    user = SimpleNamespace(id=uuid.uuid4(), org_id=org.id, selected_org_id=org.id)
+    monkeypatch.setattr(api, "check_tab_access", lambda *a_, **k: True)
+    c = _ig_app(db, user)
+    today = date.today().isoformat()
+    week_ago = (date.today() - timedelta(days=6)).isoformat()
+    r = c.get(f"/instagram/content-attribution?start={week_ago}&end={today}")
+    assert r.status_code == 200, r.text
+    assert r.json()["totals"]["views"] == 321
+    assert c.get(f"/instagram/content-attribution?start={today}&end={week_ago}").status_code == 400
+    assert c.get("/instagram/content-attribution?end=nope").status_code == 400
+    perf = c.get(f"/instagram/performance?start={week_ago}&end={today}").json()
+    assert (perf["range_start"], perf["range_end"]) == (week_ago, today)
