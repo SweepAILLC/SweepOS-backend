@@ -97,12 +97,15 @@ def _factor_failed_payments(db: Session, client_id: uuid.UUID, org_id: uuid.UUID
                     count += 1
 
             # Include Treasury void transactions (failed payments) by customer_email
+            # Savepoint: if this query fails (e.g. a schema without the native enum), only it
+            # rolls back, not the caller's transaction.
             try:
-                treasury_voids = db.query(StripeTreasuryTransaction).filter(
-                    StripeTreasuryTransaction.org_id == org_id,
-                    text("stripe_treasury_transactions.status = 'void'::treasurytransactionstatus"),
-                    StripeTreasuryTransaction.customer_email.isnot(None),
-                ).all()
+                with db.begin_nested():
+                    treasury_voids = db.query(StripeTreasuryTransaction).filter(
+                        StripeTreasuryTransaction.org_id == org_id,
+                        text("stripe_treasury_transactions.status = 'void'::treasurytransactionstatus"),
+                        StripeTreasuryTransaction.customer_email.isnot(None),
+                    ).all()
                 for t in treasury_voids:
                     if t.customer_email and re.sub(r'\s+', '', t.customer_email.lower().strip()) in all_emails:
                         count += 1
