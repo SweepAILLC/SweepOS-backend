@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import Column, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.session import Base
@@ -16,22 +16,45 @@ class PipelineNotificationKind:
     ALL = (WENT_COLD, NO_SHOW_REENGAGED, ENTERED_OFFBOARDING)
 
 
+class NotificationCategory:
+    """What raised the row. Only pipeline rows go in the daily digest email."""
+
+    PIPELINE = "pipeline"
+    ADS = "ads"
+    FUNNEL = "funnel"
+    PAYMENT = "payment"
+    ONBOARDING = "onboarding"
+
+    ALL = (PIPELINE, ADS, FUNNEL, PAYMENT, ONBOARDING)
+
+
 class PipelineNotification(Base):
     """
-    One row per automated stage move that needs a human. The bell reads
-    unread rows; the daily digest emails rows with emailed_at IS NULL.
-    Read state is org-wide (a shared team inbox).
+    The internal notification inbox. Pipeline rows: one per automated stage
+    move that needs a human (also emailed in the daily digest). Other
+    categories (ads, funnel, payment, onboarding) are written with
+    emailed_at set, so they show in the bell only. Read state is org-wide.
     """
 
     __tablename__ = "pipeline_notifications"
     __table_args__ = (
         UniqueConstraint("client_id", "kind", "transition_date", name="uq_pipeline_notifications_client_kind_day"),
+        Index(
+            "uq_pipeline_notifications_org_dedupe",
+            "org_id",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+        ),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
-    client_id = Column(UUID(as_uuid=True), ForeignKey("clients.id", ondelete="CASCADE"), nullable=False)
+    client_id = Column(UUID(as_uuid=True), ForeignKey("clients.id", ondelete="CASCADE"), nullable=True)
     kind = Column(String(32), nullable=False)
+    category = Column(String(16), nullable=False, default="pipeline", server_default="pipeline")
+    link_url = Column(String(512), nullable=True)
+    dedupe_key = Column(String(255), nullable=True)
     priority = Column(String(8), nullable=False, default="normal")  # "high" | "normal"
     lead_score = Column(SmallInteger, nullable=True)
     title = Column(String(255), nullable=False)

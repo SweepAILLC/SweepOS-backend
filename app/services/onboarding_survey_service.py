@@ -166,6 +166,19 @@ def submit_onboarding_survey(
     db.commit()
     db.refresh(entry)
 
+    from app.services.inbox_events import record_event
+
+    business = entry.respondent_business_name
+    record_event(
+        org.id,
+        "onboarding",
+        "onboarding_survey",
+        f"Onboarding survey from {entry.respondent_name}" + (f" ({business})" if business else ""),
+        body=f"Commitment {entry.commitment_score}/10" if entry.commitment_score is not None else None,
+        link_url="/?tab=content_studio&sub=content_engine",
+        dedupe_key=f"onboarding:{entry.id}",
+    )
+
     return OnboardingSurveySubmitResponse(
         ok=True,
         submitted_at=entry.submitted_at,

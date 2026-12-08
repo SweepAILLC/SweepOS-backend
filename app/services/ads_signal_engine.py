@@ -1223,6 +1223,21 @@ def _notify(db: Session, org_id: uuid.UUID, rows: Sequence[MetaAdAlert]) -> None
     ]
     if not actionable:
         return
+    from app.services.inbox_events import record_event
+
+    for row in actionable:  # the in-app inbox gets every alert, Discord or not
+        snap = row.metrics_snapshot or {}
+        evidence = snap.get("evidence")
+        record_event(
+            org_id,
+            "ads",
+            row.alert_type,
+            f"{row.alert_type.replace('_', ' ').capitalize()}: {snap.get('entity_name') or row.entity_id}",
+            body=" ".join(x for x in (row.recommended_action, f"({evidence})" if evidence else None) if x),
+            priority="high" if row.severity == "critical" else "normal",
+            link_url="/?tab=content_studio&sub=ads",
+            dedupe_key=f"ads:{row.id}",
+        )
     front = (getattr(settings, "FRONTEND_URL", None) or "http://localhost:3003").rstrip("/")
     url = f"{front}/?tab=content_studio&sub=ads"
     if len(actionable) == 1:
