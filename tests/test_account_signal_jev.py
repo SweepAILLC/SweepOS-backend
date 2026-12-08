@@ -91,3 +91,31 @@ def test_worker_off_and_unavailable():
         c = client()
         assert asj.refresh_client(None, c, "active", INSIGHTS, rule_tags=[]) is False
         assert asj.KIT.meta_cache_key not in c.meta
+
+
+def test_picker_off_is_a_no_op_and_on_adds_rule_and_version():
+    from app.services import automation_opportunity_picker as pk
+
+    c = _cached_client({"open_to_more": noul(0.95), "referral": noul(0.9)})
+    with patch.object(asj, "mode", return_value="off"):
+        assert pk._jev_account_signals(c) is None
+    with patch.object(asj, "mode", return_value="on"):
+        assert pk._jev_account_signals(c) == {"upsell": True, "referral": True}
+    assert "jev_account_signals" not in pk._PICKER_SYSTEM and pk.PROMPT_VERSION == "v1.0"
+    with patch.object(asj, "mode", side_effect=RuntimeError):
+        assert pk._jev_account_signals(c) is None
+
+
+def test_malformed_cache_falls_back_to_rules():
+    c = _cached_client({"open_to_more": {"value": "high", "confidence": "x"}, "referral": noul(0.9)})
+    with patch.object(asj, "mode", return_value="on"):
+        assert asj.cached_signals(c, "active", INSIGHTS) == {"upsell": None, "referral": None}
+        assert asj.latest_signals(c) == {"upsell": None, "referral": None}
+
+
+def test_needs_ask():
+    c = client()
+    assert asj.needs_ask(c, "active", INSIGHTS) is True
+    asj.KIT.store(c, asj.KIT.state_hash(asj.build_state("active", INSIGHTS)), {"open_to_more": noul(0.9)})
+    assert asj.needs_ask(c, "active", INSIGHTS) is False
+    assert asj.needs_ask(c, "active", [{"low_signal": True}]) is False
