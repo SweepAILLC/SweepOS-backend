@@ -367,7 +367,12 @@ def build_content_attribution(
     real_today = today or datetime.now(timezone.utc).astimezone(tz).date()
     if end_date is not None:
         today = min(end_date, real_today)
-        first = start_date or (today - timedelta(days=MAX_WINDOW_DAYS - 1))
+        first = start_date
+        if first is None:  # all time: from the first post, at most MAX_WINDOW_DAYS back
+            from app.services.instagram_performance import first_post_date
+
+            fp = first_post_date(db, org_id)
+            first = max(date.fromisoformat(fp), today - timedelta(days=MAX_WINDOW_DAYS - 1)) if fp else today
         days = max(MIN_WINDOW_DAYS, min(MAX_WINDOW_DAYS, (today - first).days + 1))
     else:
         today = real_today

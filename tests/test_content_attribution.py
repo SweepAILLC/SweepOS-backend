@@ -328,9 +328,9 @@ def test_explicit_date_range_sets_the_weeks_and_live_week(db):
     assert v["totals"]["posts"] == 1 and v["totals"]["views"] == 400
     assert not any(w["in_progress"] for w in v["weeks"])
 
-    # All time (no start) runs to the end date, capped at two years.
+    # All time (no start) runs from the first post to the end date.
     v = ca.build_content_attribution(db, org.id, today=TODAY, start_date=None, end_date=TODAY)
-    assert v["window"]["days"] == ca.MAX_WINDOW_DAYS and v["totals"]["posts"] == 2
+    assert v["window"]["start"] == old_week and v["totals"]["posts"] == 2
     assert v["weeks"][-1]["in_progress"]
 
 
