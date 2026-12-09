@@ -13,6 +13,7 @@ from app.models.content_studio_knowledge_item import ContentStudioKnowledgeItem
 from app.models.content_studio_transcript_analysis import ContentStudioTranscriptAnalysis
 from app.models.user import User
 from app.services.llm_client import chat_json
+from app.services.intelligence_context import attach_document_context
 from app.services.user_ai_profile_context import extract_ai_profile_for_llm
 
 STAGE_SET = frozenset({"TOF", "MOF", "BOF"})
@@ -181,7 +182,9 @@ def analyze_transcript_llm(
     mixed_note: Optional[str],
     user_row: User,
 ) -> Dict[str, Any]:
-    profile = extract_ai_profile_for_llm(user_row)
+    profile = attach_document_context(
+        db, extract_ai_profile_for_llm(user_row), org_id=org_id, user_id=getattr(user_row, "id", None), task="content"
+    )
     profile_block = json.dumps(profile, ensure_ascii=False) if profile else "{}"
     meta = f"Stated funnel purpose: {purpose}."
     if purpose == "mixed" and (mixed_note or "").strip():

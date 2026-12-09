@@ -78,3 +78,15 @@ def test_recommendation_email_context_includes_documents_and_excerpts(db):
     profile = next(v for v in ctx.values() if isinstance(v, dict) and "documents" in v)
     assert profile["documents"][0]["text"] == "Inner Circle, 12 weeks."
     assert profile["document_excerpts"][0]["text"] == "Inner Circle includes a quarterly strategy day."
+
+
+def test_content_transcript_analysis_prompt_includes_documents(db):
+    from unittest.mock import patch
+
+    from app.services import content_studio_service as css
+
+    org, user = _owner_with_doc(db, section="brand", brief="Mission: free coaches from admin.")
+    with patch.object(css, "chat_json", return_value={"components": []}) as m:
+        css.analyze_transcript_llm(db, org.id, "transcript text", "sales", None, user)
+    prompts = " ".join(str(a) for a in m.call_args.args)
+    assert "Mission: free coaches from admin." in prompts and "Warm" in prompts

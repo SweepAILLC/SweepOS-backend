@@ -18,6 +18,7 @@ from app.services.content_sop import SOP_VERSION, marketing_intel_knowledge_bloc
 from app.services.resource_documents import sop_content_fingerprint
 from app.services.content_studio_fathom_context import collect_fathom_sales_signals
 from app.services.llm_client import chat_json, llm_available
+from app.services.intelligence_context import attach_document_context
 from app.services.user_ai_profile_context import extract_ai_profile_for_llm
 
 logger = logging.getLogger(__name__)
@@ -828,7 +829,12 @@ def draft_content_studio_bundle_llm(
     """LLM-only TOF / MOF / BOF concept generator grounded in Fathom + ICP."""
     if not llm_available():
         return None
-    profile = extract_ai_profile_for_llm(user_row) or {}
+    profile = (
+        attach_document_context(
+            db, extract_ai_profile_for_llm(user_row), org_id=org_id, user_id=getattr(user_row, "id", None), task="content"
+        )
+        or {}
+    )
     profile_block = json.dumps(profile, ensure_ascii=False)
     data_block = json.dumps(signals, ensure_ascii=False, default=str)
     if len(data_block) > 48000:
