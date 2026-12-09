@@ -1,7 +1,9 @@
 """Budgeted Intelligence context for LLM prompts.
 
 Order of fill, per task budget (4 characters ≈ 1 token):
-  1. typed Intelligence fields (extract_ai_profile_for_llm; its own caps stay as a backstop),
+  1. typed Intelligence fields (extract_ai_profile_for_llm; its own caps stay as a backstop).
+     Documents always keep at least DOC_MIN_SHARE of the budget, so a full Intelligence tab
+     (long HTML templates) cannot crowd them out entirely,
   2. for each relevant section, its rollup if one exists, else its document briefs,
   3. if a query is given and room is left, the best-matching document chunks (full-text search).
 Sections and documents are always emitted in the same order so prompt prefixes stay cacheable.
@@ -36,6 +38,9 @@ TASK_SECTIONS = {
     "call_analysis": ("sales", "offers"),
     "content": ("brand", "business", "voice", "offers"),
 }
+
+# Share of each task budget documents always get, however much the typed fields use.
+DOC_MIN_SHARE = 0.4
 
 EXCERPT_LIMIT = 3
 EXCERPT_MAX_CHARS = 800
@@ -130,6 +135,30 @@ def search_document_chunks(
     return [{"section": r.section, "source": r.filename, "text": _trim(r.content, max_chars)} for r in rows]
 
 
+def document_owner_for_org(db: Session, org_id: uuid.UUID) -> Optional[uuid.UUID]:
+    """The user whose documents speak for the org when no typed Intelligence profile exists:
+    an owner first, then an admin, then anyone, earliest account first."""
+    try:
+        with db.begin_nested():
+            row = db.execute(
+                text(
+                    """
+                    select d.user_id
+                    from intelligence_documents d
+                    join users u on u.id = d.user_id
+                    where d.org_id = :org and d.status = 'ready'
+                    order by case u.role::text when 'OWNER' then 0 when 'ADMIN' then 1 else 2 end,
+                             u.created_at, d.created_at
+                    limit 1
+                    """
+                ),
+                {"org": org_id},
+            ).first()
+    except Exception:
+        return None
+    return row.user_id if row else None
+
+
 def attach_document_context(
     db: Session,
     profile: Optional[Dict[str, Any]],
@@ -150,7 +179,7 @@ def attach_document_context(
     try:
         budget = TASK_BUDGET_TOKENS[task] * CHARS_PER_TOKEN
         base = dict(profile or {})
-        left = budget - _size(base)
+        left = max(budget - _size(base), int(budget * DOC_MIN_SHARE))
         sections = TASK_SECTIONS[task]
         documents = section_document_context(db, org_id=org_id, user_id=user_id, sections=sections, budget_chars=left)
         if documents:

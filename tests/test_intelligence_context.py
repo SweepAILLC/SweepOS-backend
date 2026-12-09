@@ -129,3 +129,20 @@ def test_failure_returns_profile_and_keeps_caller_transaction(db):
 def test_unknown_task_or_missing_ids_is_a_no_op(db):
     assert ic.attach_document_context(db, {"a": 1}, org_id=None, user_id=None, task="content") == {"a": 1}
     assert ic.attach_document_context(db, {"a": 1}, org_id=uuid.uuid4(), user_id=uuid.uuid4(), task="nope") == {"a": 1}
+
+
+def test_documents_keep_a_floor_when_typed_fields_fill_the_budget(db):
+    org, user = _owner(db)
+    _doc(db, org, user, section="voice", brief="Short punchy lines, no jargon.")
+    huge_profile = {"writing_samples": [{"body": "x" * 20000}]}
+    out = ic.attach_document_context(db, huge_profile, org_id=org.id, user_id=user.id, task="automation_email")
+    assert out["documents"] and out["documents"][0]["text"].startswith("Short punchy")
+
+
+def test_document_owner_found_when_no_typed_profile(db):
+    org, user = _owner(db)
+    assert ic.document_owner_for_org(db, org.id) is None
+    _doc(db, org, user, section="sales", brief="Open with the gap question.")
+    assert ic.document_owner_for_org(db, org.id) == user.id
+    out = ic.attach_document_context(db, None, org_id=org.id, user_id=user.id, task="call_analysis")
+    assert out == {"documents": [{"section": "sales", "source": "sales.txt", "text": "Open with the gap question."}]}

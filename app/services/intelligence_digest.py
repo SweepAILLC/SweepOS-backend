@@ -18,9 +18,11 @@ import uuid
 from typing import List, Optional
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from app.core.ai_persona import SWEEPBOT_SYSTEM
 from app.models.intelligence_document import IntelligenceDocument, IntelligenceSectionRollup
+from app.services.intelligence_documents import section_lock
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,8 @@ ROLLUP_TRIGGER_CHARS = 2400
 ROLLUP_MAX_CHARS = 2400
 DIGEST_INPUT_CHARS = 24000
 MIN_CONFIDENCE = 0.6
+BRIEF_MAX_TOKENS = 900
+ROLLUP_MAX_TOKENS = 1200
 
 SECTION_FOCUS = {
     "voice": "how this coach writes and talks: tone, phrases, structure, what they avoid",
@@ -62,7 +66,7 @@ def _extractive(text: str, limit: int) -> str:
     return text[: cut if cut > limit // 2 else limit - 1].rstrip() + "…"
 
 
-def _llm_json(system: str, user: str, *, org_id: uuid.UUID, feature: str) -> Optional[dict]:
+def _llm_json(system: str, user: str, *, org_id: uuid.UUID, feature: str, max_tokens: int) -> Optional[dict]:
     from app.services.llm_client import chat_json, llm_available
 
     if not llm_available():
@@ -74,7 +78,7 @@ def _llm_json(system: str, user: str, *, org_id: uuid.UUID, feature: str) -> Opt
             temperature=0.1,
             timeout=90.0,
             org_id=org_id,
-            max_tokens=700,
+            max_tokens=max_tokens,
             feature=feature,
             prompt_version=PROMPT_VERSION,
         )
@@ -96,19 +100,31 @@ def _confident_text(raw: Optional[dict], key: str, limit: int) -> Optional[str]:
     return _extractive(text, limit)
 
 
+def _has_evidence(raw: Optional[dict], source: str) -> bool:
+    """LLM.md: no evidence, no output. At least one quote must really appear in the document."""
+    quotes = raw.get("evidence") if isinstance(raw, dict) else None
+    if not isinstance(quotes, list):
+        return False
+    haystack = " ".join((source or "").split()).lower()
+    for q in quotes:
+        needle = " ".join(str(q or "").split()).lower()[:80]
+        if len(needle) >= 8 and needle in haystack:
+            return True
+    return False
+
+
 def write_brief(db: Session, doc: IntelligenceDocument) -> str:
     focus = SECTION_FOCUS.get(doc.section, "the main facts")
     system = SWEEPBOT_SYSTEM + "\n\n" + DIGEST_TASK.format(focus=focus, max_chars=BRIEF_MAX_CHARS)
     user = "DATA:\n" + json.dumps(
         {"filename": doc.filename, "section": doc.section, "text": (doc.extracted_text or "")[:DIGEST_INPUT_CHARS]}
     )
-    raw = _llm_json(system, user, org_id=doc.org_id, feature="intelligence_doc_digest")
-    return _confident_text(raw, "brief", BRIEF_MAX_CHARS) or _extractive(doc.extracted_text, BRIEF_MAX_CHARS)
+    raw = _llm_json(system, user, org_id=doc.org_id, feature="intelligence_doc_digest", max_tokens=BRIEF_MAX_TOKENS)
+    brief = _confident_text(raw, "brief", BRIEF_MAX_CHARS) if _has_evidence(raw, doc.extracted_text or "") else None
+    return brief or _extractive(doc.extracted_text, BRIEF_MAX_CHARS)
 
 
-def rebuild_section_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, section: str) -> Optional[str]:
-    """Create, refresh or drop the rollup for one section. Returns the summary, or None if the
-    briefs are small enough to use as they are."""
+def _ready_briefs(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, section: str):
     docs: List[IntelligenceDocument] = (
         db.query(IntelligenceDocument)
         .filter(
@@ -121,8 +137,17 @@ def rebuild_section_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, s
         .order_by(IntelligenceDocument.created_at.asc(), IntelligenceDocument.id.asc())
         .all()
     )
-    briefs = [(d, (d.brief or "").strip()) for d in docs if (d.brief or "").strip()]
-    existing = (
+    return [(d, (d.brief or "").strip()) for d in docs if (d.brief or "").strip()]
+
+
+def _briefs_hash(briefs) -> str:
+    return hashlib.sha256(
+        "\n".join(f"{d.id}:{d.content_sha256}:{hashlib.sha256(b.encode()).hexdigest()}" for d, b in briefs).encode()
+    ).hexdigest()
+
+
+def _existing_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, section: str):
+    return (
         db.query(IntelligenceSectionRollup)
         .filter(
             IntelligenceSectionRollup.org_id == org_id,
@@ -131,27 +156,49 @@ def rebuild_section_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, s
         )
         .first()
     )
+
+
+def rebuild_section_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, section: str) -> Optional[str]:
+    """Create, refresh or drop the rollup for one section. Returns the summary, or None if the
+    briefs are small enough to use as they are (or a newer job owns the rollup).
+
+    Several digest jobs can run for one section at once. The LLM call happens outside any lock;
+    the write happens under a per-section lock, and only if the briefs it summarised are still
+    the section's current briefs. A job that summarised an older set writes nothing, so a newer
+    rollup is never replaced by one that leaves a document out.
+    """
+    briefs = _ready_briefs(db, org_id, user_id, section)
     if sum(len(b) for _, b in briefs) <= ROLLUP_TRIGGER_CHARS:
-        if existing is not None:
-            db.delete(existing)
-            db.commit()
+        section_lock(db, org_id, user_id, section)
+        if _briefs_hash(_ready_briefs(db, org_id, user_id, section)) == _briefs_hash(briefs):
+            existing = _existing_rollup(db, org_id, user_id, section)
+            if existing is not None:
+                db.delete(existing)
+        db.commit()
         return None
 
-    source_hash = hashlib.sha256(
-        "\n".join(f"{d.id}:{d.content_sha256}:{hashlib.sha256(b.encode()).hexdigest()}" for d, b in briefs).encode()
-    ).hexdigest()
+    source_hash = _briefs_hash(briefs)
+    existing = _existing_rollup(db, org_id, user_id, section)
     if existing is not None and existing.source_hash == source_hash:
         return existing.summary
 
+    # Rollup output is built only from stored briefs, each of which already passed the
+    # confidence and evidence checks, so the rollup checks confidence only.
     system = SWEEPBOT_SYSTEM + "\n\n" + ROLLUP_TASK.format(section=section, max_chars=ROLLUP_MAX_CHARS)
     user = "DATA:\n" + json.dumps([{"file": d.filename, "brief": b} for d, b in briefs])
-    raw = _llm_json(system, user, org_id=org_id, feature="intelligence_section_rollup")
+    raw = _llm_json(system, user, org_id=org_id, feature="intelligence_section_rollup", max_tokens=ROLLUP_MAX_TOKENS)
     summary = _confident_text(raw, "summary", ROLLUP_MAX_CHARS)
     if summary is None:
         # Fallback: an equal share of each brief, so every document still shows up.
         share = max(120, ROLLUP_MAX_CHARS // len(briefs) - 8)
         summary = _extractive("\n".join(f"- {_extractive(b, share)}" for _, b in briefs), ROLLUP_MAX_CHARS)
 
+    section_lock(db, org_id, user_id, section)
+    db.expire_all()  # read what other jobs committed while the LLM ran
+    if _briefs_hash(_ready_briefs(db, org_id, user_id, section)) != source_hash:
+        db.commit()  # briefs changed meanwhile; the job for that change writes the rollup
+        return None
+    existing = _existing_rollup(db, org_id, user_id, section)
     if existing is None:
         db.add(
             IntelligenceSectionRollup(
@@ -174,6 +221,7 @@ def digest_document(document_id: str) -> None:
         doc = db.query(IntelligenceDocument).filter(IntelligenceDocument.id == uuid.UUID(str(document_id))).first()
         if doc is None:
             return
+        org_id, user_id, section = doc.org_id, doc.user_id, doc.section
         if doc.status != "ready" or not doc.brief:
             try:
                 doc.brief = write_brief(db, doc)
@@ -183,8 +231,14 @@ def digest_document(document_id: str) -> None:
                 logger.exception("intelligence digest failed doc=%s", document_id)
                 doc.status = "failed"
                 doc.error = f"Could not summarise this document ({type(exc).__name__})."[:500]
-            db.commit()
-        rebuild_section_rollup(db, doc.org_id, doc.user_id, doc.section)
+            try:
+                db.commit()
+            except (StaleDataError, ObjectDeletedError):
+                # Deleted while it was being summarised: nothing to save; the rollup refresh
+                # below drops it from the section.
+                db.rollback()
+                logger.info("intelligence digest: document %s deleted during digest", document_id)
+        rebuild_section_rollup(db, org_id, user_id, section)
     finally:
         db.close()
 

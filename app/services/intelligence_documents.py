@@ -11,11 +11,13 @@ import hashlib
 import io
 import logging
 import re
+import threading
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
 from app.models.intelligence_document import (
@@ -35,7 +37,12 @@ EXTRACT_TIMEOUT_SEC = 30
 CHUNK_CHARS = 800
 
 _TEXT_EXTS = {".txt", ".md", ".markdown"}
-_extract_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="intel-doc-extract")
+_EXTRACT_WORKERS = 2
+_extract_pool = ThreadPoolExecutor(max_workers=_EXTRACT_WORKERS, thread_name_prefix="intel-doc-extract")
+# A slot is held until the extraction thread really ends (a timed-out thread cannot be killed), so
+# stuck extractions make new uploads fail fast with 503 instead of queueing into their own timeout.
+_extract_slots = threading.BoundedSemaphore(_EXTRACT_WORKERS)
+SLOT_WAIT_SEC = 5
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -121,9 +128,26 @@ def clean_text(text: str) -> str:
     return text.strip()[:MAX_TEXT_CHARS]
 
 
+def section_lock(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, section: str) -> None:
+    """Serialize writes to one user's section until the transaction ends (Postgres advisory lock)."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.execute(
+        sql_text("select pg_advisory_xact_lock(hashtext(:k))"),
+        {"k": f"intel-doc:{org_id}:{user_id}:{section}"},
+    )
+
+
 def extract_text(kind: str, data: bytes) -> str:
     """Extract with a hard time limit so a hostile PDF cannot hold a request open."""
-    future = _extract_pool.submit(_extract, kind, data)
+    if not _extract_slots.acquire(timeout=SLOT_WAIT_SEC):
+        raise DocumentRejected("Busy reading other files. Try again in a minute.", 503)
+    try:
+        future = _extract_pool.submit(_extract, kind, data)
+    except Exception:
+        _extract_slots.release()
+        raise
+    future.add_done_callback(lambda _f: _extract_slots.release())
     try:
         raw = future.result(timeout=EXTRACT_TIMEOUT_SEC)
     except FutureTimeout:
@@ -194,15 +218,22 @@ def create_document(
         raise DocumentRejected("That file is empty.")
     if len(data) > MAX_FILE_BYTES:
         raise DocumentRejected("Files can be up to 10 MB.", status_code=413)
-    owned = _owned(db, org_id, user_id).filter(IntelligenceDocument.section == section)
-    if owned.count() >= MAX_DOCS_PER_SECTION:
-        raise DocumentRejected(f"A section holds up to {MAX_DOCS_PER_SECTION} documents. Remove one first.", 409)
     sha = hashlib.sha256(data).hexdigest()
-    if owned.filter(IntelligenceDocument.content_sha256 == sha).first() is not None:
-        raise DocumentRejected("That file is already in this section.", 409)
 
+    def check_room() -> None:
+        owned = _owned(db, org_id, user_id).filter(IntelligenceDocument.section == section)
+        if owned.count() >= MAX_DOCS_PER_SECTION:
+            raise DocumentRejected(f"A section holds up to {MAX_DOCS_PER_SECTION} documents. Remove one first.", 409)
+        if owned.filter(IntelligenceDocument.content_sha256 == sha).first() is not None:
+            raise DocumentRejected("That file is already in this section.", 409)
+
+    check_room()  # cheap early answer before reading the file
     kind = detect_kind(filename, data)
     text = extract_text(kind, data)
+    # Check again under a per-section lock held until commit, so parallel uploads cannot pass
+    # the limit or store the same file twice.
+    section_lock(db, org_id, user_id, section)
+    check_room()
     doc = IntelligenceDocument(
         id=uuid.uuid4(),
         org_id=org_id,
