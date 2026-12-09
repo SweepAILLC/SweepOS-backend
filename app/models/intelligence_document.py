@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Column, Computed, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import Column, Computed, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import TSVECTOR, UUID
 
 from app.db.session import Base
@@ -52,3 +52,23 @@ class IntelligenceDocumentChunk(Base):
     tsv = Column(TSVECTOR, Computed("to_tsvector('english', content)", persisted=True))
 
     __table_args__ = (Index("ix_intelligence_document_chunks_tsv", "tsv", postgresql_using="gin"),)
+
+
+class IntelligenceSectionRollup(Base):
+    """One compressed summary of all of a section's document briefs, used once they outgrow the
+    prompt budget. Rebuilt only when `source_hash` (the briefs it was made from) changes."""
+
+    __tablename__ = "intelligence_section_rollups"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    section = Column(String(16), nullable=False)
+    source_hash = Column(String(64), nullable=False)
+    summary = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("org_id", "user_id", "section", name="uq_intelligence_section_rollup_owner_section"),
+    )

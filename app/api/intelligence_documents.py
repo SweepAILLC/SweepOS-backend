@@ -4,14 +4,16 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.rate_limit import check_sliding_window
 from app.db.session import get_db
+from app.long_jobs import schedule_background_work
 from app.models.user import User
 from app.services import intelligence_documents as svc
+from app.services.intelligence_digest import digest_document, refresh_rollup_job
 
 router = APIRouter()
 
@@ -39,6 +41,7 @@ def list_intelligence_documents(
 @router.post("", status_code=201)
 async def upload_intelligence_document(
     request: Request,
+    background_tasks: BackgroundTasks,
     section: str = Form(...),
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
@@ -65,15 +68,20 @@ async def upload_intelligence_document(
         )
     except svc.DocumentRejected as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    schedule_background_work(digest_document, background_tasks, str(doc.id))
     return svc.serialize_document(doc)
 
 
 @router.delete("/{document_id}", status_code=204)
 def delete_intelligence_document(
     document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not svc.delete_document(db, org_id=_org_id(current_user), user_id=current_user.id, document_id=document_id):
+    org_id = _org_id(current_user)
+    section = svc.delete_document(db, org_id=org_id, user_id=current_user.id, document_id=document_id)
+    if section is None:
         raise HTTPException(status_code=404, detail="Document not found")
+    schedule_background_work(refresh_rollup_job, background_tasks, str(org_id), str(current_user.id), section)
     return None

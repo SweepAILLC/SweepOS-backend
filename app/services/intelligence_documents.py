@@ -233,13 +233,17 @@ def list_documents(
     return q.order_by(IntelligenceDocument.created_at.asc()).all()
 
 
-def delete_document(db: Session, *, org_id: uuid.UUID, user_id: uuid.UUID, document_id: uuid.UUID) -> bool:
+def delete_document(
+    db: Session, *, org_id: uuid.UUID, user_id: uuid.UUID, document_id: uuid.UUID
+) -> Optional[str]:
+    """Delete one of the user's documents; returns its section, or None if not theirs."""
     doc = _owned(db, org_id, user_id).filter(IntelligenceDocument.id == document_id).first()
     if doc is None:
-        return False
+        return None
+    section = doc.section
     db.delete(doc)
     db.commit()
-    return True
+    return section
 
 
 def serialize_document(doc: IntelligenceDocument) -> Dict[str, Any]:

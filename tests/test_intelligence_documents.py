@@ -165,7 +165,14 @@ def _upload(client, section, name, data):
 
 @pytest.fixture(autouse=False)
 def no_rate_limit(monkeypatch):
+    """No rate limit, and background jobs recorded instead of run (they open their own session)."""
+    jobs = []
     monkeypatch.setattr("app.api.intelligence_documents.check_sliding_window", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "app.api.intelligence_documents.schedule_background_work",
+        lambda fn, _bg, *args, **_k: jobs.append((fn.__name__, args)),
+    )
+    return jobs
 
 
 def test_upload_list_delete_round_trip(db, no_rate_limit):
@@ -184,7 +191,9 @@ def test_upload_list_delete_round_trip(db, no_rate_limit):
     assert [d["id"] for d in listed] == [doc["id"]]
     assert c.get("/intelligence/documents", params={"section": "brand"}).json()["documents"] == []
 
+    assert no_rate_limit[0] == ("digest_document", (doc["id"],))
     assert c.delete(f"/intelligence/documents/{doc['id']}").status_code == 204
+    assert no_rate_limit[-1] == ("refresh_rollup_job", (str(user.org_id), str(user.id), "offers"))
     assert c.get("/intelligence/documents").json()["documents"] == []
     assert db.query(IntelligenceDocumentChunk).filter_by(document_id=uuid.UUID(doc["id"])).count() == 0
 
