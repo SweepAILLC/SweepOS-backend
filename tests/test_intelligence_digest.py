@@ -113,7 +113,9 @@ def test_rollup_built_once_briefs_outgrow_budget_and_reused_until_they_change(db
     _doc(db, org, user, brief="new brief " + "fact " * 50, status="ready")
     with patch.object(dg, "_llm_json", return_value=None):
         summary = dg.rebuild_section_rollup(db, org.id, user.id, "offers")
-    assert summary.startswith("- brief 0") and "new brief" in summary and len(summary) <= dg.ROLLUP_MAX_CHARS
+    # Fallback keeps a share of every brief.
+    assert all(f"- brief {i}" in summary for i in range(3)) and "- new brief" in summary
+    assert len(summary) <= dg.ROLLUP_MAX_CHARS
     assert _rollup(db, org, user, "offers").source_hash != first_hash
 
 

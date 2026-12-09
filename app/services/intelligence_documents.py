@@ -230,7 +230,7 @@ def list_documents(
     q = _owned(db, org_id, user_id)
     if section:
         q = q.filter(IntelligenceDocument.section == validate_section(section))
-    return q.order_by(IntelligenceDocument.created_at.asc()).all()
+    return q.order_by(IntelligenceDocument.created_at.asc(), IntelligenceDocument.id.asc()).all()
 
 
 def delete_document(

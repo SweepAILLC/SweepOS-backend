@@ -117,7 +117,8 @@ def rebuild_section_rollup(db: Session, org_id: uuid.UUID, user_id: uuid.UUID, s
             IntelligenceDocument.section == section,
             IntelligenceDocument.status == "ready",
         )
-        .order_by(IntelligenceDocument.created_at.asc())
+        # id breaks created_at ties so the hash and the prompt order are stable.
+        .order_by(IntelligenceDocument.created_at.asc(), IntelligenceDocument.id.asc())
         .all()
     )
     briefs = [(d, (d.brief or "").strip()) for d in docs if (d.brief or "").strip()]
