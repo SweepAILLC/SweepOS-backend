@@ -68,7 +68,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.13.0",
+    "version": "1.14.0",
     "protocolVersion": "2025-03-26",
 }
 
@@ -2252,6 +2252,63 @@ def _visible_tools(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID])
     return [t for t in TOOLS if t["name"] not in hidden]
 
 
+# Every tool that is not readOnlyHint: rate limited per connection and audited.
+_AUDITED_WRITE_TOOLS = frozenset(_WRITE_TOOLS | _DRAFT_WRITE_TOOLS)
+
+
+def _run_write_tool(
+    name: str,
+    arguments: dict,
+    org_id: uuid.UUID,
+    db: Session,
+    *,
+    user_id: Optional[uuid.UUID],
+    auth_ctx: Optional[dict],
+    request_meta: Optional[dict],
+) -> dict:
+    """Run a write tool under the per-connection write limit, and record it in audit_logs."""
+    from app.mcp.audit import outcome_of, record_write
+    from app.mcp.intelligence_tools import pop_audit_before
+    from app.mcp.limits import check_write
+
+    ctx = auth_ctx or {}
+    retry_after = check_write(ctx, org_id, name)
+    if retry_after is not None:
+        record_write(
+            tool=name, org_id=org_id, user_id=user_id, auth_ctx=ctx, arguments=arguments,
+            outcome={"outcome": "rate_limited", "retry_after_seconds": retry_after},
+            request_meta=request_meta,
+        )
+        result = _text_result(
+            {
+                "error": "rate_limited",
+                "message": (
+                    f"Too many changes from this connection. Nothing was saved. Wait up to "
+                    f"{retry_after} seconds, then retry only if the user still wants this change."
+                ),
+                "retry_after_seconds": retry_after,
+            }
+        )
+        result["isError"] = True
+        return result
+
+    pop_audit_before()  # clear anything left on this context by an earlier call
+    try:
+        result = _run_tool(name, arguments, org_id, db, user_id=user_id, auth_ctx=ctx)
+    except Exception as exc:
+        record_write(
+            tool=name, org_id=org_id, user_id=user_id, auth_ctx=ctx, arguments=arguments,
+            outcome={"outcome": "error", "error": type(exc).__name__}, before=pop_audit_before(),
+            request_meta=request_meta,
+        )
+        raise
+    record_write(
+        tool=name, org_id=org_id, user_id=user_id, auth_ctx=ctx, arguments=arguments,
+        outcome=outcome_of(result), before=pop_audit_before(), request_meta=request_meta,
+    )
+    return result
+
+
 def _handle_jsonrpc(
     body: dict,
     org_id: uuid.UUID,
@@ -2259,6 +2316,7 @@ def _handle_jsonrpc(
     *,
     user_id: Optional[uuid.UUID] = None,
     auth_ctx: Optional[dict] = None,
+    request_meta: Optional[dict] = None,
 ) -> dict:
     req_id = body.get("id")
     method = body.get("method") or ""
@@ -2291,7 +2349,12 @@ def _handle_jsonrpc(
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments") or {}
-        result = _run_tool(name, arguments, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+        if name in _AUDITED_WRITE_TOOLS:
+            result = _run_write_tool(
+                name, arguments, org_id, db, user_id=user_id, auth_ctx=auth_ctx, request_meta=request_meta
+            )
+        else:
+            result = _run_tool(name, arguments, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
         from app.mcp.budget import fit_result
 
         # The owner proxy gets the size budget of the tool it ran.
@@ -2677,6 +2740,14 @@ def _handle_jsonrpc(
     }
 
 
+# JSON-RPC batch cap: each message counts against the rate limit, and one HTTP request
+# should not carry an unbounded amount of work.
+MAX_BATCH_MESSAGES = 20
+# Requests per IP per minute that carry a bearer token which fails to verify. Generous:
+# every user of one AI client shares its egress IPs, and expired tokens are routine.
+BAD_TOKEN_PER_MINUTE = 600
+
+
 @router.api_route("/mcp", methods=["GET", "POST", "DELETE", "OPTIONS"])
 @router.api_route("/mcp/", methods=["GET", "POST", "DELETE", "OPTIONS"])
 async def mcp_endpoint(request: Request):
@@ -2686,6 +2757,18 @@ async def mcp_endpoint(request: Request):
     # Unauthenticated GET is used by Claude for discovery handshake → 401
     ctx = _auth_context(request)
     if ctx is None:
+        if _extract_bearer(request):
+            # A bad or expired token skips the per-IP global throttle (see
+            # app/middleware/global_rate_limit.py), so failed attempts get their own cap.
+            from app.core.rate_limit import sliding_window_try_acquire
+            from app.core.request_ip import get_client_ip
+
+            if not sliding_window_try_acquire(f"mcp:badtoken:{get_client_ip(request)}", BAD_TOKEN_PER_MINUTE, 60):
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests with an invalid token."},
+                    headers={"Retry-After": "60"},
+                )
         return _unauthorized()
 
     try:
@@ -2771,11 +2854,42 @@ async def mcp_endpoint(request: Request):
             headers=_mcp_headers(),
         )
 
+    from app.core.request_ip import get_client_ip
+    from app.mcp.limits import check_requests
+
+    messages = len(body) if isinstance(body, list) else 1
+    if messages > MAX_BATCH_MESSAGES:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": f"Batch too large (max {MAX_BATCH_MESSAGES} messages)"},
+            },
+            headers=_mcp_headers(),
+        )
+    retry_after = check_requests(ctx, org_id, messages)
+    if retry_after is not None:
+        req_id = body.get("id") if isinstance(body, dict) else None
+        return JSONResponse(
+            status_code=429,
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": f"Rate limit exceeded for this connection. Retry in {retry_after} seconds.",
+                    "data": {"retry_after_seconds": retry_after},
+                },
+            },
+            headers=_mcp_headers({"Retry-After": str(retry_after)}),
+        )
+    meta = {"ip": get_client_ip(request), "user_agent": request.headers.get("user-agent")}
+
     db = SessionLocal()
     try:
         if isinstance(body, list):
             results = [
-                _handle_jsonrpc(item, org_id, db, user_id=user_id, auth_ctx=ctx)
+                _handle_jsonrpc(item, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
                 for item in body
                 if isinstance(item, dict)
             ]
@@ -2788,10 +2902,10 @@ async def mcp_endpoint(request: Request):
             )
         # Notifications may omit id
         if body.get("method") and body.get("id") is None and str(body.get("method", "")).startswith("notifications/"):
-            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx)
+            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
             return Response(status_code=202, headers=_mcp_headers())
         return JSONResponse(
-            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx),
+            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta),
             headers=_mcp_headers(),
         )
     finally:

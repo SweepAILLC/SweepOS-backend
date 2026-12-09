@@ -28,6 +28,12 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
+        # MCP calls with a bearer token come from AI clients' shared egress IPs; they are
+        # limited per connection and per org in app/mcp/limits.py instead. Without a
+        # token they stay under this per-IP limit.
+        if path in ("/mcp", "/mcp/") and (request.headers.get("authorization") or "").lower().startswith("bearer "):
+            return await call_next(request)
+
         from app.core.request_ip import get_client_ip
         from app.core.rate_limit import sliding_window_try_acquire
 

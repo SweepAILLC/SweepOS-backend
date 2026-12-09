@@ -140,6 +140,14 @@ class Settings(BaseSettings):
     # per UTC day (counts every attempt, auto-sync ones included) and max posts per tool call.
     MCP_IG_TRANSCRIBE_DAILY_LIMIT: int = 10
     MCP_IG_TRANSCRIBE_MAX_PER_CALL: int = 2
+    # MCP rate limits (app/mcp/limits.py), per connection (user + org) and per org, sliding
+    # windows. AI clients call from shared egress IPs, so /mcp with a bearer token is keyed
+    # on the token's user and org instead of the per-IP global throttle. 0 = disabled.
+    MCP_REQUESTS_PER_MINUTE: int = 120
+    MCP_ORG_REQUESTS_PER_MINUTE: int = 600
+    # Write tools (anything not readOnlyHint) per connection.
+    MCP_WRITES_PER_MINUTE: int = 10
+    MCP_WRITES_PER_HOUR: int = 120
 
     # Shared Meta Business app id/secret (currently doubles as the Instagram
     # Login app too — see META_ADS_APP_ID below for the Ads-specific override).

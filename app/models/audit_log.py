@@ -16,6 +16,7 @@ class AuditEventType(str, enum.Enum):
     TOKEN_DECRYPTED = "token_decrypted"
     RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
     UNAUTHORIZED_ACCESS = "unauthorized_access"
+    MCP_TOOL_WRITE = "mcp_tool_write"
 
 
 class AuditLog(Base):
