@@ -57,7 +57,7 @@ def _org_id(user: User) -> uuid.UUID:
 def _is_stale(last_sync_at: Optional[datetime]) -> bool:
     if last_sync_at is None:
         return False
-    interval = int(getattr(settings, "CLOSELOOP_SYNC_INTERVAL_SEC", 21600) or 21600)
+    interval = int(getattr(settings, "CLOSELOOP_SYNC_INTERVAL_SEC", 3600) or 3600)
     return datetime.utcnow() - last_sync_at.replace(tzinfo=None) > timedelta(seconds=2 * interval)
 
 

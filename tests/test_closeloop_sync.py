@@ -177,20 +177,123 @@ def test_not_connected(monkeypatch):
         cs.sync_closeloop_for_org(_FakeDb(), ORG, today=TODAY)
 
 
-def test_all_orgs_skips_fresh_tokens(monkeypatch):
+class _TokDb:
+    def __init__(self, toks):
+        self.toks = toks
+
+    def query(self, _m):
+        return SimpleNamespace(filter=lambda *a: SimpleNamespace(all=lambda: list(self.toks)))
+
+    def rollback(self):
+        pass
+
+
+@pytest.fixture
+def free_lock(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _lock(org_id):
+        yield True
+
+    monkeypatch.setattr(cs, "_org_lock", _lock)
+    monkeypatch.setattr(cs, "_redis", lambda: None)
+
+
+def test_all_orgs_skips_fresh_tokens_and_runs_never_synced_first(monkeypatch, free_lock):
     fresh = SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=datetime.utcnow())
-    stale = SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=datetime.utcnow() - timedelta(hours=7))
+    stale = SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=datetime.utcnow() - timedelta(hours=2))
     never = SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=None)
     synced = []
 
-    class _TokDb:
-        def query(self, _m):
-            return SimpleNamespace(filter=lambda *a: SimpleNamespace(all=lambda: [fresh, stale, never]))
+    def fake(db, org_id, window_days=None):
+        synced.append(org_id)
+        return {}
 
-        def rollback(self):
-            pass
+    monkeypatch.setattr(cs, "sync_closeloop_for_org", fake)
+    out = cs.sync_closeloop_all_orgs(_TokDb([fresh, stale, never]))
+    assert out["synced"] == 2 and out["skipped_fresh"] == 1 and out["failed"] == 0
+    assert synced == [never.org_id, stale.org_id]
 
-    monkeypatch.setattr(cs, "sync_closeloop_for_org", lambda db, org_id: synced.append(org_id))
-    out = cs.sync_closeloop_all_orgs(_TokDb())
-    assert out == {"synced": 2, "failed": 0, "skipped_fresh": 1, "candidates": 3}
-    assert synced == [stale.org_id, never.org_id]
+
+def test_rate_limit_stops_the_run_without_moving_last_sync(token):
+    before = token.last_sync_at
+    db = _FakeDb()
+    by_day = {TODAY: _stats(leads=2), TODAY - timedelta(days=1): CloseloopApiError("429", status_code=429)}
+    with pytest.raises(cs.CloseloopRateLimitedError):
+        _run(db, by_day)
+    assert token.last_sync_at == before
+    assert [r.entry_date for r in db.rows] == [TODAY] and db.commits == 1
+
+
+def test_rate_limit_stops_the_sweep(monkeypatch, free_lock):
+    toks = [SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=None) for _ in range(3)]
+    calls = []
+
+    def fake(db, org_id, window_days=None):
+        calls.append(org_id)
+        raise cs.CloseloopRateLimitedError("429", status_code=429)
+
+    monkeypatch.setattr(cs, "sync_closeloop_for_org", fake)
+    out = cs.sync_closeloop_all_orgs(_TokDb(toks))
+    assert len(calls) == 1 and out["rate_limited"] and out["deferred"] == 2
+
+
+def test_sweep_stops_starting_orgs_past_the_budget(monkeypatch, free_lock):
+    toks = [SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=None) for _ in range(3)]
+    ticks = iter([0, 0, cs.SWEEP_BUDGET_SEC + 1, cs.SWEEP_BUDGET_SEC + 2])
+    monkeypatch.setattr(cs, "sync_closeloop_for_org", lambda db, org_id, window_days=None: {})
+    out = cs.sync_closeloop_all_orgs(_TokDb(toks), clock=lambda: next(ticks))
+    assert out["synced"] == 1 and out["deferred"] == 2
+
+
+def test_org_already_running_is_skipped(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _held(org_id):
+        yield False
+
+    monkeypatch.setattr(cs, "_org_lock", _held)
+    monkeypatch.setattr(cs, "sync_closeloop_for_org", lambda *a, **k: pytest.fail("ran while locked"))
+    tok = SimpleNamespace(org_id=uuid.uuid4(), last_sync_at=None)
+    out = cs.sync_closeloop_all_orgs(_TokDb([tok]))
+    assert out["busy"] == 1 and out["synced"] == 0
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.keys = {}
+
+    def exists(self, k):
+        return k in self.keys
+
+    def set(self, k, v, ex=None):
+        self.keys[k] = (v, ex)
+
+
+def test_quick_window_between_full_refreshes(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _lock(org_id):
+        yield True
+
+    r = _FakeRedis()
+    monkeypatch.setattr(cs, "_org_lock", _lock)
+    monkeypatch.setattr(cs, "_redis", lambda: r)
+    windows = []
+    monkeypatch.setattr(
+        cs, "sync_closeloop_for_org", lambda db, org_id, window_days=None: windows.append(window_days) or {}
+    )
+    cs.run_org_sync(None, ORG)
+    cs.run_org_sync(None, ORG)
+    cs.run_org_sync(None, ORG, force_full=True)
+    assert windows == [None, cs.QUICK_REFRESH_DAYS, None]
+    assert r.keys[cs._full_refresh_key(ORG)][1] == 21600
+
+
+def test_quick_window_fetches_only_recent_days(token):
+    db = _FakeDb()
+    out = _run(db, {TODAY - timedelta(days=10): _stats(leads=5)}, window_days=cs.QUICK_REFRESH_DAYS)
+    assert out["days_fetched"] == cs.QUICK_REFRESH_DAYS and not db.rows

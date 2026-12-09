@@ -191,6 +191,12 @@ class Settings(BaseSettings):
     WHOP_CATCHUP_INTERVAL_SEC: int = 300
     # GHL lead reconcile pull per org without a live opt-in webhook (daily when one is live).
     GHL_LEAD_SYNC_INTERVAL_SEC: int = 900
+    # Closeloop → KPI sync (app.services.closeloop_sync). The worker checks every
+    # CHECK interval; an org is due once its last sync is older than SYNC interval.
+    # A due run re-pulls the last few days, and the trailing 45 days once per FULL interval.
+    CLOSELOOP_SYNC_CHECK_INTERVAL_SEC: int = 900
+    CLOSELOOP_SYNC_INTERVAL_SEC: int = 3600
+    CLOSELOOP_FULL_REFRESH_SEC: int = 21600
     # SWEEP Setter (white-labelled Closeloop partner API). Platform-level secrets, never per org.
     CLOSELOOP_PARTNER_API_KEY: Optional[str] = None
     CLOSELOOP_PARTNER_BASE_URL: str = "https://partners.closeloopdm.com/api/v1"
