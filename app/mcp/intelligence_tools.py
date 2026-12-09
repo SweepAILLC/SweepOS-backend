@@ -12,9 +12,11 @@ list matches the app.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import uuid
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -278,6 +280,22 @@ def _list_notifications(db: Session, org_id: uuid.UUID, args: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# What a write replaced, for the MCP write audit log (app.mcp.audit). Set by each write
+# handler after it locks the row, read once by the dispatcher in app.mcp.server.
+_AUDIT_BEFORE: ContextVar[Optional[Dict[str, Any]]] = ContextVar("intelligence_audit_before", default=None)
+
+
+def _note_before(value: Dict[str, Any]) -> None:
+    _AUDIT_BEFORE.set(copy.deepcopy(value))
+
+
+def pop_audit_before() -> Optional[Dict[str, Any]]:
+    """The values the last Intelligence write replaced (None if it saved nothing)."""
+    value = _AUDIT_BEFORE.get()
+    _AUDIT_BEFORE.set(None)
+    return value
+
+
 def _target(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID], *, lock: bool) -> Tuple[Any, Dict[str, Any]]:
     """The caller's ai_profile row for this org (the row the Intelligence tab edits)."""
     from app.models.user import User
@@ -397,6 +415,7 @@ def _update_profile(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID]
 
     row, profile = _target(db, org_id, user_id, lock=True)
     before = {k: profile.get(k) for k in changes}
+    _note_before(before)
     for key, value in changes.items():
         if value in ("", []):
             profile.pop(key, None)
@@ -436,6 +455,7 @@ def _update_ladder(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID],
             raise _Invalid(f"{key} must be {'an object' if want is dict else 'a list'} or null")
 
     row, profile = _target(db, org_id, user_id, lock=True)
+    _note_before({"offer_ladder": profile.get("offer_ladder")})
     ladder = validate_offer_ladder(profile.get("offer_ladder")) or {}
     for key in passed:
         if args[key] is None:
@@ -502,11 +522,13 @@ def _save_template(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID],
     samples = list(samples) if isinstance(samples, list) else []
     if args.get("index") is not None:
         index = _check_index(samples, args)
+        _note_before({"index": index, "template": samples[index]})
         samples[index] = sample
         action = "replaced"
     else:
         if len(samples) >= MAX_TEMPLATES:
             raise _Invalid(f"the Intelligence tab holds at most {MAX_TEMPLATES} templates; delete one first")
+        _note_before({"template_count": len(samples)})
         samples.append(sample)
         index = len(samples) - 1
         action = "added"
@@ -524,6 +546,7 @@ def _delete_template(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID
     samples = list(samples) if isinstance(samples, list) else []
     index = _check_index(samples, args)
     removed = samples.pop(index)
+    _note_before({"index": index, "template": removed})
     if samples:
         profile["writing_samples"] = samples
     else:

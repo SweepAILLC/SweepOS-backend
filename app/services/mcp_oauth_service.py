@@ -541,6 +541,8 @@ def _mint_tokens(db: Session, grant: McpOAuthGrant, user: User) -> tuple[str, st
             "scope": grant.scope or " ".join(mcp_scopes()),
             "aud": mcp_resource(),
             "token_use": "mcp",
+            # Names the connection (OAuth client) in the MCP write audit log.
+            "grant_id": str(grant.id),
         },
         expires_delta=timedelta(minutes=expires_minutes),
     )
