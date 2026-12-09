@@ -50,6 +50,7 @@ from app.services.offer_ladder import (
     select_best_upsell_or_add_on,
 )
 from app.services.user_ai_profile_context import extract_intelligence_profile_for_automation_llm
+from app.services.intelligence_context import attach_document_context
 
 LOG = logging.getLogger(__name__)
 
@@ -1229,7 +1230,9 @@ def resolve_ai_profile_context(
             SimpleNamespace(id=row.id, email=row.email, ai_profile=raw_profile)
         )
         if candidate:
-            profile = candidate
+            profile = attach_document_context(
+                db, candidate, org_id=org_id, user_id=row.id, task="automation_email"
+            )
             break
     ladder = (profile or {}).get("offer_ladder") if profile else None
     if not ladder:
