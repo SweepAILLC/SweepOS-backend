@@ -186,7 +186,11 @@ EXTRA_TOOLS: List[dict] = [
         "off-target weeks, the best-matching delay between posting and clients, and onboarding-"
         "survey evidence. This is association, not proof: say 'linked with', never 'caused'. "
         "Null comparison/lag fields mean not enough data yet.",
-        {"days": {"type": "integer", "default": 180, "minimum": 28, "maximum": 365}},
+        {
+            "days": {"type": "integer", "default": 180, "minimum": 28, "maximum": 365},
+            "start": {**_DATE, "description": "Inclusive org-local YYYY-MM-DD; needs end"},
+            "end": {**_DATE, "description": "Inclusive org-local YYYY-MM-DD; overrides days"},
+        },
     ),
     _tool(
         "list_instagram_posts",
@@ -859,8 +863,16 @@ def run_extra_tool(
                 return denial
             from app.services.content_attribution import build_content_attribution
 
+            from app.services.date_window import parse_ymd
+
             days = max(28, min(365, int(args.get("days") or 180)))
-            return _text_result(_dump(build_content_attribution(db, org_id, days=days)))
+            start_d = parse_ymd(_opt_str(args, "start"), "start")
+            end_d = parse_ymd(_opt_str(args, "end"), "end")
+            if start_d and end_d and start_d > end_d:
+                return _text_result({"error": "invalid_input", "detail": "start must be on or before end"})
+            return _text_result(_dump(build_content_attribution(
+                db, org_id, days=days, start_date=start_d, end_date=end_d
+            )))
 
         if name in ("list_instagram_posts", "get_instagram_post", "get_instagram_account_history", "transcribe_instagram_post"):
             denial = _gate_content_studio(db, org_id, user_id)
@@ -881,6 +893,9 @@ def run_extra_tool(
             return _text_result(_dump(update_kpi_daily_entry(db, org_id, args, user_id)))
     except ValueError as exc:  # malformed uuid / date argument
         return _text_result({"error": "invalid_input", "detail": str(exc)})
+    except HTTPException as exc:  # e.g. parse_ymd on a bad start/end
+        db.rollback()
+        return _text_result({"error": "invalid_input", "detail": exc.detail})
     except Exception:
         logger.exception("MCP extra tool %s failed", name)
         db.rollback()

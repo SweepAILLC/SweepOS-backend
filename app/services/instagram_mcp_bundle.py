@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -49,9 +50,17 @@ def get_instagram_performance_for_mcp(
     org_id: uuid.UUID,
     *,
     days: int = 90,
+    window: Optional[Tuple[datetime, datetime]] = None,
+    compare_window: Optional[Tuple[datetime, datetime]] = None,
 ) -> Dict[str, Any]:
-    """Period KPIs, weekly trend patterns, and top/underperformer posts with links."""
-    payload = build_instagram_performance(db, org_id, days=days)
+    """Period KPIs, weekly trend patterns, and top/underperformer posts with links.
+
+    window / compare_window are the shared date-range filter's naive-UTC bounds (see
+    app.services.date_window.explicit_window); without them the period is trailing `days`.
+    """
+    payload = build_instagram_performance(
+        db, org_id, days=days, window=window, compare_window=compare_window
+    )
     summary = payload.get("summary") or {}
     top = [_post_for_reference(p) for p in (payload.get("top_posts") or [])[:5]]
     bottom = [_post_for_reference(p) for p in (payload.get("bottom_posts") or [])[:5]]

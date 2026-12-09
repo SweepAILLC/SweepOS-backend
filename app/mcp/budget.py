@@ -114,7 +114,12 @@ def shrink(payload: Any, budget: int) -> Any:
 
 
 def fit_result(tool_name: Optional[str], result: Any) -> Any:
-    """Apply the budget to an MCP tools/call result ({"content": [{"type": "text", ...}]})."""
+    """Apply the budget to an MCP tools/call result ({"content": [{"type": "text", ...}]}).
+
+    Also strips hidden / direction-changing characters (app.mcp.safety.clean_text) from
+    every text part, so third-party text can't smuggle instructions past the reader."""
+    from app.mcp.safety import clean_text
+
     if not isinstance(result, dict):
         return result
     content = result.get("content")
@@ -125,6 +130,8 @@ def fit_result(tool_name: Optional[str], result: Any) -> Any:
         if not isinstance(part, dict) or part.get("type") != "text":
             continue
         text = part.get("text")
+        if isinstance(text, str):
+            text = part["text"] = clean_text(text)
         if not isinstance(text, str) or len(text) <= budget:
             continue
         try:
