@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, TypeDecorator
+from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, TypeDecorator, SmallInteger
 from sqlalchemy.dialects.postgresql import UUID, JSON
 import uuid
 from datetime import datetime
@@ -104,6 +104,9 @@ class User(Base):
     onboarding_call_booked_at = Column(DateTime, nullable=True)
     # Driver.js first-run product tour. Null = still required. Org-scoped user row.
     onboarding_tour_completed_at = Column(DateTime, nullable=True)
+    # New-org Intelligence setup modal: finished/skipped time, and the step to resume at.
+    onboarding_intelligence_completed_at = Column(DateTime, nullable=True)
+    onboarding_intelligence_step = Column(SmallInteger, nullable=True)
 
     __table_args__ = (
         {"schema": None},
