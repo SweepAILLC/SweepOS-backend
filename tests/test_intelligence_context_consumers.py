@@ -59,3 +59,22 @@ def test_automation_email_profile_includes_documents(db):
     profile, _ = resolve_ai_profile_context(db, org.id)
     assert profile["writing_tone"] == "Warm"
     assert profile["documents"] == [{"section": "voice", "source": "doc.txt", "text": "Short sentences, no jargon."}]
+
+
+def test_recommendation_email_context_includes_documents_and_excerpts(db):
+    from app.models.client import Client, LifecycleState
+    from app.services.ai_recommendation_email_draft import build_conversion_email_context
+
+    org, user = _owner_with_doc(
+        db, section="offers", brief="Inner Circle, 12 weeks.", body="Inner Circle includes a quarterly strategy day."
+    )
+    client = Client(
+        id=uuid.uuid4(), org_id=org.id, first_name="Ana", last_name="Rivera", email=f"{uuid.uuid4().hex[:8]}@c.test",
+        lifecycle_state=LifecycleState.ACTIVE, meta={},
+    )
+    db.add(client)
+    db.flush()
+    ctx = build_conversion_email_context(db, client, org.id, sender_user=user, doc_query="strategy day")
+    profile = next(v for v in ctx.values() if isinstance(v, dict) and "documents" in v)
+    assert profile["documents"][0]["text"] == "Inner Circle, 12 weeks."
+    assert profile["document_excerpts"][0]["text"] == "Inner Circle includes a quarterly strategy day."
