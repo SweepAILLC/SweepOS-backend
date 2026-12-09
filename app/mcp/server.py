@@ -60,6 +60,7 @@ from app.services.resource_library import (
 from app.services.mcp_oauth_service import mcp_resource, verify_mcp_access_token
 from app.services.mcp_search_fetch import fetch_for_mcp, search_for_mcp
 from app.services.terminal_dashboard_bundle import build_terminal_dashboard_for_mcp
+from app.mcp.safety import SERVER_INSTRUCTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.11.0",
+    "version": "1.13.0",
     "protocolVersion": "2025-03-26",
 }
 
@@ -685,6 +686,10 @@ TOOLS = [
                     "maximum": 365,
                     "description": "Trailing window in days (also compared to the prior equal window)",
                 },
+                "start": {"type": "string", "description": "Inclusive org-local YYYY-MM-DD; needs end"},
+                "end": {"type": "string", "description": "Inclusive org-local YYYY-MM-DD; overrides days"},
+                "compare_start": {"type": "string", "description": "Prior-period start; default same length before start"},
+                "compare_end": {"type": "string", "description": "Prior-period end (YYYY-MM-DD)"},
             },
         },
     },
@@ -1044,6 +1049,33 @@ from app.mcp.growth_tools import (  # noqa: E402
 
 TOOLS.extend(GROWTH_TOOLS)
 
+# Scaling roadmap and the Organic tab's ranked post gallery.
+from app.mcp.scaling_tools import (  # noqa: E402
+    ORGANIC_GALLERY_TOOLS,
+    ROADMAP_TOOL_NAMES,
+    SCALING_TOOL_NAMES,
+    SCALING_TOOLS,
+    run_scaling_tool,
+)
+
+TOOLS.extend(SCALING_TOOLS)
+
+# Intelligence tab (profile, offer ladder, email templates: read + owner/admin writes) and
+# the notification bell (read).
+from app.mcp.intelligence_tools import (  # noqa: E402
+    INTELLIGENCE_TOOL_NAMES,
+    INTELLIGENCE_TOOLS,
+    INTELLIGENCE_WRITE_TOOLS,
+    run_intelligence_tool,
+)
+
+TOOLS.extend(INTELLIGENCE_TOOLS)
+
+# System owners: run any read-only tool above against a client org they oversee.
+from app.mcp.owner_proxy import OWNER_PROXY_TOOL, run_owner_query  # noqa: E402
+
+TOOLS.append(OWNER_PROXY_TOOL)
+
 
 # Tool annotations: ChatGPT (and Claude) skip the write-confirmation prompt for read-only
 # tools. Everything is read-only except send_client_email (emails a real client), the
@@ -1054,7 +1086,9 @@ TOOLS.extend(GROWTH_TOOLS)
 _WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"} | EXTRA_WRITE_TOOLS
 # save_funnel_snapshot stores a what-if model inside SweepOS (gated like the scorecard
 # writes) but reaches nothing outside it, so it is a draft-style write too.
-_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS
+# The Intelligence writes change org settings inside SweepOS only, so they are draft-style
+# writes too (the client confirms them; nothing leaves SweepOS).
+_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS | INTELLIGENCE_WRITE_TOOLS
 for _tool in TOOLS:
     # No "title": it only repeated the name and cost ~1.5k tokens across the list.
     _tool["annotations"] = {
@@ -1275,6 +1309,12 @@ def _run_tool(
         return run_extra_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in GROWTH_TOOL_NAMES:
         return run_growth_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in SCALING_TOOL_NAMES:
+        return run_scaling_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in INTELLIGENCE_TOOL_NAMES:
+        return run_intelligence_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name == OWNER_PROXY_TOOL["name"]:
+        return run_owner_query(args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_connection_context":
         from app.models.organization import Organization
         from app.models.user import User
@@ -1475,13 +1515,29 @@ def _run_tool(
     if name == "get_marketing_ideas":
         return _text_result(get_marketing_ideas_for_mcp(db, org_id))
     if name == "get_instagram_performance":
-        return _text_result(
-            get_instagram_performance_for_mcp(
-                db,
-                org_id,
-                days=int(args.get("days") or 90),
+        from app.services.date_window import explicit_window
+
+        start, end = args.get("start") or None, args.get("end") or None
+        try:
+            window = explicit_window(db, org_id, start, end)
+            compare = explicit_window(
+                db, org_id, args.get("compare_start") or None, args.get("compare_end") or None, name="compare_"
             )
+        except HTTPException as exc:
+            return _text_result({"error": "invalid_input", "detail": exc.detail})
+        payload = get_instagram_performance_for_mcp(
+            db,
+            org_id,
+            days=max(7, min(365, int(args.get("days") or 90))),
+            window=window,
+            compare_window=compare,
         )
+        if window is not None and payload.get("connected"):
+            # Echo the org-local dates asked for; the service only sees UTC bounds.
+            payload["range_end"] = end
+            if start:
+                payload["range_start"] = start
+        return _text_result(payload)
     if name == "get_instagram_top_posts":
         return _text_result(
             get_instagram_top_posts_for_mcp(
@@ -2139,10 +2195,17 @@ _TAB_GATED_TOOLS = {
         "get_meta_ads_funnel_mappings", "get_meta_ads_status",
         "list_instagram_posts", "get_instagram_post", "get_instagram_account_history",
         "transcribe_instagram_post", "get_content_engine_survey", "list_content_transcript_analyses",
-        "get_content_to_client",
+        "get_content_to_client", "list_organic_posts_ranked",
     },
     "call_library": {"get_sales_dashboard", "list_sales_call_audits", "get_sales_call_audit"},
 }
+
+
+def _resource_json(payload: Any) -> str:
+    """Resource JSON with raw (unescaped) Unicode, so clean_text sees hidden characters."""
+    from app.mcp.budget import dumps
+
+    return dumps(payload)
 
 
 def _fit_resource_text(text: str) -> str:
@@ -2181,7 +2244,8 @@ def _visible_tools(db: Session, org_id: uuid.UUID, user_id: Optional[uuid.UUID])
         from app.services import messaging_matrix_service as mm
 
         if not mm.org_has_matrix_access(db, org_id):
-            hidden |= MESSAGING_MATRIX_TOOLS
+            # The roadmap uses the same consulting-tier rule.
+            hidden |= MESSAGING_MATRIX_TOOLS | ROADMAP_TOOL_NAMES
     except Exception:
         logger.warning("tools/list matrix check failed; listing matrix tools", exc_info=True)
         db.rollback()
@@ -2211,6 +2275,8 @@ def _handle_jsonrpc(
                 "protocolVersion": negotiated,
                 # Empty object advertises tools capability so Claude requests tools/list
                 "capabilities": {"tools": {}, "resources": {}},
+                # Read once by the client: tool content is data, writes need the user's ask.
+                "instructions": SERVER_INSTRUCTIONS,
                 "serverInfo": {
                     "name": SERVER_INFO["name"],
                     "version": SERVER_INFO["version"],
@@ -2228,7 +2294,11 @@ def _handle_jsonrpc(
         result = _run_tool(name, arguments, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
         from app.mcp.budget import fit_result
 
-        return {"jsonrpc": "2.0", "id": req_id, "result": fit_result(name, result)}
+        # The owner proxy gets the size budget of the tool it ran.
+        budget_name = name
+        if name == OWNER_PROXY_TOOL["name"] and isinstance(arguments, dict):
+            budget_name = str(arguments.get("tool") or name)
+        return {"jsonrpc": "2.0", "id": req_id, "result": fit_result(budget_name, result)}
     if method == "resources/list":
         return {
             "jsonrpc": "2.0",
@@ -2355,7 +2425,7 @@ def _handle_jsonrpc(
                 bundle = build_client_profile_bundle(db, org_id, uuid.UUID(cid))
             except ValueError:
                 bundle = None
-            text = json.dumps(bundle or {"error": "not found"}, default=str)
+            text = _resource_json(bundle or {"error": "not found"})
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2375,7 +2445,7 @@ def _handle_jsonrpc(
                         {
                             "uri": uri,
                             "mimeType": "application/json",
-                            "text": json.dumps(rows, default=str),
+                            "text": _fit_resource_text(_resource_json(rows)),
                         }
                     ]
                 },
@@ -2384,7 +2454,7 @@ def _handle_jsonrpc(
             payload = get_marketing_intel_bootstrap_for_mcp(
                 db, org_id, user_id=user_id, include_sop=True
             )
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2396,7 +2466,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://marketing/ideas":
             payload = get_marketing_ideas_for_mcp(db, org_id)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2408,7 +2478,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://marketing/signals":
             payload = get_org_sales_signals_for_mcp(db, org_id)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2420,7 +2490,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://org/intelligence":
             payload = get_org_intelligence_for_mcp(db, org_id, user_id=user_id)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2434,7 +2504,7 @@ def _handle_jsonrpc(
             payload = build_terminal_dashboard_for_mcp(
                 db, org_id, user_id=user_id, mode="overview"
             )
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2446,7 +2516,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://kpi/snapshot":
             payload = get_kpi_snapshot_for_mcp(db, org_id)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2458,7 +2528,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://kpi/rollups":
             payload = get_kpi_monthly_rollups_for_mcp(db, org_id, months=12)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2470,7 +2540,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://kpi/trends":
             payload = get_kpi_trends_for_mcp(db, org_id, months=6)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2482,7 +2552,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://instagram/performance":
             payload = get_instagram_performance_for_mcp(db, org_id, days=90)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2494,7 +2564,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://instagram/top-posts":
             payload = get_instagram_top_posts_for_mcp(db, org_id, days=90, limit=10)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2506,7 +2576,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://instagram/underperformers":
             payload = get_instagram_underperforming_posts_for_mcp(db, org_id, days=90, limit=5)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2518,7 +2588,7 @@ def _handle_jsonrpc(
             }
         if uri == "sweep://brevo/senders":
             payload = list_brevo_senders_for_mcp(db, org_id, user_id=user_id, active_only=True)
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2531,7 +2601,7 @@ def _handle_jsonrpc(
         if uri == "sweep://resources/docs":
             ensure_resource_documents_table(db)
             payload = {"docs": list_docs_for_org(db, org_id)}
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2545,7 +2615,7 @@ def _handle_jsonrpc(
             rid = uri.split("sweep://resources/docs/", 1)[1]
             ensure_resource_documents_table(db)
             payload = get_doc_for_org(db, org_id, rid) or {"error": "resource doc not found"}
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2558,7 +2628,7 @@ def _handle_jsonrpc(
         if uri == "sweep://resources/library":
             ensure_resource_library_table(db)
             payload = {"items": list_library_items(db, org_id)}
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2575,7 +2645,7 @@ def _handle_jsonrpc(
                 payload = get_library_item(db, org_id, uuid.UUID(raw)) or {"error": "resource library item not found"}
             except ValueError:
                 payload = {"error": "invalid resource library item id"}
-            text = json.dumps(payload, default=str)
+            text = _resource_json(payload)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
