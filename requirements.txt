@@ -21,3 +21,5 @@ composio>=0.18.0,<0.19
 dnspython>=2.4.0
 gunicorn==21.2.0
 sentry-sdk[fastapi]>=2.0.0,<3
+pypdf==7.3.1
+python-docx==1.1.2

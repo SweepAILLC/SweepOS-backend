@@ -296,6 +296,31 @@ def _onboarding_form_flags(db: Session, user_id: UUID) -> tuple[bool, bool, bool
     )
 
 
+def _intelligence_setup_state(
+    db: Session, current_user: User, org_id: UUID, role_value: str
+) -> tuple[bool, Optional[int]]:
+    """(pending, resume step) for the new-org Intelligence setup modal.
+
+    Pending only when the org is flagged (created after the feature shipped), the user is its
+    owner or admin, and the user has not finished or skipped it.
+    """
+    if str(role_value or "").lower() not in ("owner", "admin"):
+        return False, None
+    required = (
+        db.query(Organization.intelligence_setup_required).filter(Organization.id == org_id).scalar()
+    )
+    if not required:
+        return False, None
+    row = (
+        db.query(User.onboarding_intelligence_completed_at, User.onboarding_intelligence_step)
+        .filter(User.id == current_user.id)
+        .first()
+    )
+    if row is None or row.onboarding_intelligence_completed_at is not None:
+        return False, None
+    return True, row.onboarding_intelligence_step
+
+
 def _user_schema_response(current_user: User, db: Session) -> UserSchema:
     role_value = role_to_api(current_user.role)
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
@@ -303,6 +328,7 @@ def _user_schema_response(current_user: User, db: Session) -> UserSchema:
         _organization_portal_fields(db, org_id)
     )
     csa_done, intake_done, call_booked, tour_done = _onboarding_form_flags(db, current_user.id)
+    intel_pending, intel_step = _intelligence_setup_state(db, current_user, org_id, role_value)
     return UserSchema(
         id=current_user.id,
         org_id=org_id,
@@ -321,6 +347,8 @@ def _user_schema_response(current_user: User, db: Session) -> UserSchema:
         onboarding_intake_completed=intake_done,
         onboarding_call_booked=call_booked,
         onboarding_tour_completed=tour_done,
+        intelligence_setup_pending=intel_pending,
+        onboarding_intelligence_step=intel_step,
     )
 
 
@@ -343,7 +371,9 @@ def complete_onboarding_form(
         endpoint_name="complete_onboarding_form",
     )
     form_id = (body.form_id or "").strip()
-    if form_id not in ("mJyDAX", "KY0yqg", "cal_onboarding", "product_tour"):
+    if form_id not in (
+        "mJyDAX", "KY0yqg", "cal_onboarding", "product_tour", "intelligence_setup", "intelligence_setup_step"
+    ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown onboarding form")
     user_row = db.query(User).filter(User.id == current_user.id).first()
     if not user_row:
@@ -357,6 +387,12 @@ def complete_onboarding_form(
         user_row.onboarding_call_booked_at = now
     if form_id == "product_tour" and getattr(user_row, "onboarding_tour_completed_at", None) is None:
         user_row.onboarding_tour_completed_at = now
+    if form_id == "intelligence_setup" and user_row.onboarding_intelligence_completed_at is None:
+        user_row.onboarding_intelligence_completed_at = now
+    if form_id == "intelligence_setup_step":
+        if body.step is None or not 0 <= body.step <= 5:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="step must be 0-5")
+        user_row.onboarding_intelligence_step = body.step
     db.commit()
     db.refresh(user_row)
     return _user_schema_response(current_user, db)
@@ -539,17 +575,18 @@ def get_user_settings(
 
 @router.get("/me/sales-content-themes")
 def get_my_org_sales_content_themes(
+    detail: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Recurring objection/circumstance themes validated across multiple clients in the current org.
-    Used for transparency (Intelligence) and for email-draft LLM context.
+    `detail=true` adds kind, won-deal count and first/last seen dates (Sales Dashboard).
     """
     from app.services.org_sales_theme_service import list_validated_themes_payload
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
-    themes = list_validated_themes_payload(db, org_id)
+    themes = list_validated_themes_payload(db, org_id, detail=detail)
     return {"themes": themes}
 
 

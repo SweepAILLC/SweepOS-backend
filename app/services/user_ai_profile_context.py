@@ -158,18 +158,23 @@ def resolve_org_sales_lens(db: Session, org_id: uuid.UUID) -> Optional[Dict[str,
     from app.models.user import User, UserRole
 
     role_order = {UserRole.OWNER: 0, UserRole.ADMIN: 1, UserRole.MEMBER: 2}
+    from app.services.intelligence_context import attach_document_context, document_owner_for_org
+
     users = (
         db.query(User)
         .filter(User.org_id == org_id, User.ai_profile.isnot(None))
         .all()
     )
-    if not users:
-        return None
     users.sort(key=lambda u: (role_order.get(u.role, 99), u.created_at or 0))
     for u in users:
         lens = extract_sales_lens_for_llm(u.ai_profile)
         if lens:
-            return lens
+            # Sales and offer documents, within the 1,200-token call-analysis budget.
+            return attach_document_context(db, lens, org_id=org_id, user_id=u.id, task="call_analysis")
+    # No typed sales fields: a sales playbook uploaded as a document still counts.
+    owner_id = document_owner_for_org(db, org_id)
+    if owner_id is not None:
+        return attach_document_context(db, None, org_id=org_id, user_id=owner_id, task="call_analysis")
     return None
 
 

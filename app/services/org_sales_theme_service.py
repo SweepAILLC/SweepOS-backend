@@ -386,12 +386,15 @@ def list_validated_theme_keys(
 
 
 def list_validated_themes_payload(
-    db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None
+    db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None, detail: bool = False
 ) -> List[Dict[str, Any]]:
     """Themes with labels and samples for prompts / UI (check_in pool only).
 
     `kind` optionally narrows to "objection" | "question" | "other"; default (None) returns
     all kinds, matching the pre-issue-6 behavior for existing callers.
+
+    `detail=True` adds kind, closed_won_count and first/last seen dates for the Sales Dashboard.
+    LLM prompt callers leave it off so their prompts do not grow.
     """
     ensure_org_sales_content_themes_table(db)
     days = int(getattr(settings, "ORG_SALES_THEME_LOOKBACK_DAYS", 120) or 120)
@@ -414,15 +417,19 @@ def list_validated_themes_payload(
     for r in rows:
         if not _is_validated_row(r, cutoff):
             continue
-        out.append(
-            {
-                "theme_key": r.theme_key,
-                "label": r.label or "",
-                "distinct_client_count": r.distinct_client_count,
-                "occurrence_count": r.occurrence_count,
-                "sample_quotes": (r.sample_quotes or [])[:5],
-            }
-        )
+        item: Dict[str, Any] = {
+            "theme_key": r.theme_key,
+            "label": r.label or "",
+            "distinct_client_count": r.distinct_client_count,
+            "occurrence_count": r.occurrence_count,
+            "sample_quotes": (r.sample_quotes or [])[:5],
+        }
+        if detail:
+            item["kind"] = r.kind
+            item["closed_won_count"] = int(r.closed_won_count or 0)
+            item["first_seen_at"] = r.first_seen_at.isoformat() if r.first_seen_at else None
+            item["last_seen_at"] = r.last_seen_at.isoformat() if r.last_seen_at else None
+        out.append(item)
     return out[:40]
 
 

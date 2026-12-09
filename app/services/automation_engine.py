@@ -50,6 +50,7 @@ from app.services.offer_ladder import (
     select_best_upsell_or_add_on,
 )
 from app.services.user_ai_profile_context import extract_intelligence_profile_for_automation_llm
+from app.services.intelligence_context import attach_document_context, document_owner_for_org
 
 LOG = logging.getLogger(__name__)
 
@@ -1217,10 +1218,6 @@ def resolve_ai_profile_context(
         rank = role_rank.get(str(row.role or "").strip().lower(), 99)
         candidates.append((rank, row.created_at or datetime.min, row))
 
-    if not candidates:
-        ladder = resolve_org_offer_ladder(db, org_id)
-        return None, ladder
-
     candidates.sort(key=lambda item: (item[0], item[1]))
     profile: Optional[Dict[str, Any]] = None
     for _, _, row in candidates:
@@ -1229,8 +1226,15 @@ def resolve_ai_profile_context(
             SimpleNamespace(id=row.id, email=row.email, ai_profile=raw_profile)
         )
         if candidate:
-            profile = candidate
+            profile = attach_document_context(
+                db, candidate, org_id=org_id, user_id=row.id, task="automation_email"
+            )
             break
+    if profile is None:
+        # No typed Intelligence yet: uploaded documents alone still inform the draft.
+        owner_id = document_owner_for_org(db, org_id)
+        if owner_id is not None:
+            profile = attach_document_context(db, None, org_id=org_id, user_id=owner_id, task="automation_email")
     ladder = (profile or {}).get("offer_ladder") if profile else None
     if not ladder:
         ladder = resolve_org_offer_ladder(db, org_id)

@@ -34,7 +34,9 @@ class UserPasswordChange(BaseModel):
 class OnboardingFormCompleteRequest(BaseModel):
     """Mark one first-login Tally form complete after embed FormSubmitted."""
 
-    form_id: str  # mJyDAX | KY0yqg | cal_onboarding | product_tour
+    form_id: str  # mJyDAX | KY0yqg | cal_onboarding | product_tour | intelligence_setup | intelligence_setup_step
+    # Only for intelligence_setup_step: the modal step (0-5) to resume at.
+    step: Optional[int] = None
 
 
 class UserSettingsUpdate(BaseModel):
@@ -65,6 +67,10 @@ class User(UserBase):
     onboarding_intake_completed: bool = True
     onboarding_call_booked: bool = True
     onboarding_tour_completed: bool = True
+    # True only for an owner/admin of an org created after the Intelligence overhaul shipped
+    # who has not finished or skipped the setup modal.
+    intelligence_setup_pending: bool = False
+    onboarding_intelligence_step: Optional[int] = None
 
     class Config:
         from_attributes = True

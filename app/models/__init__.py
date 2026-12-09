@@ -31,6 +31,11 @@ from app.models.health_outcome_snapshot import HealthOutcomeSnapshot
 from app.models.client_ai_recommendation_state import ClientAIRecommendationState
 from app.models.client_call_insight import ClientCallInsight, ClientInsightSummary
 from app.models.org_sales_content_theme import OrgSalesContentTheme
+from app.models.intelligence_document import (
+    IntelligenceDocument,
+    IntelligenceDocumentChunk,
+    IntelligenceSectionRollup,
+)
 from app.models.content_studio_knowledge_item import ContentStudioKnowledgeItem
 from app.models.content_studio_generation import ContentStudioGeneration
 from app.models.content_studio_transcript_analysis import ContentStudioTranscriptAnalysis
@@ -85,6 +90,9 @@ __all__ = [
     "ClientAIRecommendationState",
     "ClientCallInsight", "ClientInsightSummary",
     "OrgSalesContentTheme",
+    "IntelligenceDocument",
+    "IntelligenceDocumentChunk",
+    "IntelligenceSectionRollup",
     "ContentStudioKnowledgeItem",
     "ContentStudioGeneration",
     "ContentStudioTranscriptAnalysis",
