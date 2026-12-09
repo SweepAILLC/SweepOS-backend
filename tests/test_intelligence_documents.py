@@ -243,3 +243,34 @@ def test_documents_are_private_to_their_owner_and_org(db, no_rate_limit):
         assert oc.get("/intelligence/documents").json()["documents"] == []
         assert oc.delete(f"/intelligence/documents/{doc['id']}").status_code == 404
     assert len(_api(db, owner).get("/intelligence/documents").json()["documents"]) == 1
+
+
+def test_pdf_decompression_bomb_is_rejected_not_expanded():
+    """A small PDF whose content stream inflates past pypdf's 75 MB cap is refused cleanly."""
+    import io
+    import zlib
+
+    from pypdf import PdfWriter
+    from pypdf.generic import NameObject, StreamObject
+
+    from app.services import intelligence_documents as svc
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    bomb = StreamObject()
+    bomb._data = zlib.compress(b" " * (100 * 1024 * 1024), 9)
+    bomb[NameObject("/Filter")] = NameObject("/FlateDecode")
+    page[NameObject("/Contents")] = writer._add_object(bomb)
+    buf = io.BytesIO()
+    writer.write(buf)
+    data = buf.getvalue()
+    assert len(data) < svc.MAX_FILE_BYTES
+
+    # pypdf itself must refuse to inflate the stream (not merely find no text after inflating it).
+    from pypdf import PdfReader
+    from pypdf.errors import LimitReachedError
+
+    with pytest.raises(LimitReachedError):
+        PdfReader(io.BytesIO(data)).pages[0]["/Contents"].get_object().get_data()
+    with pytest.raises(svc.DocumentRejected):
+        svc.extract_text("pdf", data)

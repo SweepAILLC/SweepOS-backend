@@ -39,7 +39,7 @@ def list_intelligence_documents(
 
 
 @router.post("", status_code=201)
-async def upload_intelligence_document(
+def upload_intelligence_document(
     request: Request,
     background_tasks: BackgroundTasks,
     section: str = Form(...),
@@ -53,7 +53,9 @@ async def upload_intelligence_document(
         UPLOAD_WINDOW_SEC,
         endpoint_name="upload_intelligence_document",
     )
-    data = await file.read(svc.MAX_FILE_BYTES + 1)
+    # Sync handler on purpose: extraction can take seconds, so it runs in FastAPI's threadpool
+    # and never blocks the event loop.
+    data = file.file.read(svc.MAX_FILE_BYTES + 1)
     if len(data) > svc.MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="Files can be up to 10 MB.")
     try:
