@@ -78,7 +78,8 @@ def test_low_confidence_or_bad_shape_is_rejected():
 def test_write_brief_uses_llm_then_falls_back(db):
     org, user = _owner(db)
     doc = _doc(db, org, user, text="word " * 600)
-    good = {"brief": "Twelve week program.", "confidence": 0.85, "evidence": ["word word word word"]}
+    # Quotes as models really return them: wrapped in quotation marks.
+    good = {"brief": "Twelve week program.", "confidence": 0.85, "evidence": ['"word word word word"']}
     with patch.object(dg, "_llm_json", return_value=good) as m:
         assert dg.write_brief(db, doc) == "Twelve week program."
     system, user_prompt = m.call_args.args[:2]

@@ -107,7 +107,8 @@ def _has_evidence(raw: Optional[dict], source: str) -> bool:
         return False
     haystack = " ".join((source or "").split()).lower()
     for q in quotes:
-        needle = " ".join(str(q or "").split()).lower()[:80]
+        # Models often wrap quotes in quotation marks or trail them with "…"; compare the words only.
+        needle = " ".join(str(q or "").split()).strip(" \"'“”‘’….").lower()[:80]
         if len(needle) >= 8 and needle in haystack:
             return True
     return False
