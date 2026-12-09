@@ -539,17 +539,18 @@ def get_user_settings(
 
 @router.get("/me/sales-content-themes")
 def get_my_org_sales_content_themes(
+    detail: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Recurring objection/circumstance themes validated across multiple clients in the current org.
-    Used for transparency (Intelligence) and for email-draft LLM context.
+    `detail=true` adds kind, won-deal count and first/last seen dates (Sales Dashboard).
     """
     from app.services.org_sales_theme_service import list_validated_themes_payload
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
-    themes = list_validated_themes_payload(db, org_id)
+    themes = list_validated_themes_payload(db, org_id, detail=detail)
     return {"themes": themes}
 
 
