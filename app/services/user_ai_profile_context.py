@@ -169,7 +169,10 @@ def resolve_org_sales_lens(db: Session, org_id: uuid.UUID) -> Optional[Dict[str,
     for u in users:
         lens = extract_sales_lens_for_llm(u.ai_profile)
         if lens:
-            return lens
+            from app.services.intelligence_context import attach_document_context
+
+            # Sales and offer documents, within the 1,200-token call-analysis budget.
+            return attach_document_context(db, lens, org_id=org_id, user_id=u.id, task="call_analysis")
     return None
 
 

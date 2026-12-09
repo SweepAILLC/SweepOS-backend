@@ -90,3 +90,12 @@ def test_content_transcript_analysis_prompt_includes_documents(db):
         css.analyze_transcript_llm(db, org.id, "transcript text", "sales", None, user)
     prompts = " ".join(str(a) for a in m.call_args.args)
     assert "Mission: free coaches from admin." in prompts and "Warm" in prompts
+
+
+def test_call_analysis_sales_lens_includes_sales_documents(db):
+    from app.services.user_ai_profile_context import resolve_org_sales_lens
+
+    org, _ = _owner_with_doc(db, section="sales", brief="Handles price by reframing cost of inaction.")
+    lens = resolve_org_sales_lens(db, org.id)
+    assert lens["sales_tactics"] == "Lead with an audit."
+    assert lens["documents"][0]["text"] == "Handles price by reframing cost of inaction."
