@@ -301,10 +301,14 @@ def _intelligence_setup_state(
 ) -> tuple[bool, Optional[int]]:
     """(pending, resume step) for the new-org Intelligence setup modal.
 
-    Pending only when the org is flagged (created after the feature shipped), the user is its
-    owner or admin, and the user has not finished or skipped it.
+    Pending only when the org is flagged (created after the feature shipped), the user is an
+    owner or admin OF THAT ORG, and they have not finished or skipped it. The role is read from
+    the user's own row in the selected org, never from another org's row: a user who reaches the
+    org only through membership or platform access (system owner, sudo admin) never qualifies.
     """
     if str(role_value or "").lower() not in ("owner", "admin"):
+        return False, None
+    if is_sudo_admin(current_user) or user_is_system_owner(current_user, db):
         return False, None
     required = (
         db.query(Organization.intelligence_setup_required).filter(Organization.id == org_id).scalar()
@@ -312,11 +316,13 @@ def _intelligence_setup_state(
     if not required:
         return False, None
     row = (
-        db.query(User.onboarding_intelligence_completed_at, User.onboarding_intelligence_step)
-        .filter(User.id == current_user.id)
+        db.query(User.role, User.onboarding_intelligence_completed_at, User.onboarding_intelligence_step)
+        .filter(User.id == current_user.id, User.org_id == org_id)
         .first()
     )
     if row is None or row.onboarding_intelligence_completed_at is not None:
+        return False, None
+    if role_to_api(row.role) not in ("owner", "admin"):
         return False, None
     return True, row.onboarding_intelligence_step
 
