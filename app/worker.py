@@ -170,12 +170,12 @@ def _dispatcher_loop() -> None:
         meta_ads_sync_check_interval = float(
             getattr(settings, "META_ADS_SYNC_INTERVAL_SEC", 86400) or 86400
         )
-    # Check hourly for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (6 h).
+    # Check every 15 min for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (1 h).
     last_closeloop_sync = 0.0
     last_matrix_refresh_check = 0.0
     last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
-        getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 3600) or 3600
+        getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 900) or 900
     )
     while not _SHUTDOWN:
         loop_started = time.time()
