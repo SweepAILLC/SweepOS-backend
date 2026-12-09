@@ -68,7 +68,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.12.0",
+    "version": "1.13.0",
     "protocolVersion": "2025-03-26",
 }
 
@@ -1060,6 +1060,17 @@ from app.mcp.scaling_tools import (  # noqa: E402
 
 TOOLS.extend(SCALING_TOOLS)
 
+# Intelligence tab (profile, offer ladder, email templates: read + owner/admin writes) and
+# the notification bell (read).
+from app.mcp.intelligence_tools import (  # noqa: E402
+    INTELLIGENCE_TOOL_NAMES,
+    INTELLIGENCE_TOOLS,
+    INTELLIGENCE_WRITE_TOOLS,
+    run_intelligence_tool,
+)
+
+TOOLS.extend(INTELLIGENCE_TOOLS)
+
 # System owners: run any read-only tool above against a client org they oversee.
 from app.mcp.owner_proxy import OWNER_PROXY_TOOL, run_owner_query  # noqa: E402
 
@@ -1075,7 +1086,9 @@ TOOLS.append(OWNER_PROXY_TOOL)
 _WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"} | EXTRA_WRITE_TOOLS
 # save_funnel_snapshot stores a what-if model inside SweepOS (gated like the scorecard
 # writes) but reaches nothing outside it, so it is a draft-style write too.
-_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS
+# The Intelligence writes change org settings inside SweepOS only, so they are draft-style
+# writes too (the client confirms them; nothing leaves SweepOS).
+_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS | INTELLIGENCE_WRITE_TOOLS
 for _tool in TOOLS:
     # No "title": it only repeated the name and cost ~1.5k tokens across the list.
     _tool["annotations"] = {
@@ -1298,6 +1311,8 @@ def _run_tool(
         return run_growth_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in SCALING_TOOL_NAMES:
         return run_scaling_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in INTELLIGENCE_TOOL_NAMES:
+        return run_intelligence_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == OWNER_PROXY_TOOL["name"]:
         return run_owner_query(args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_connection_context":
