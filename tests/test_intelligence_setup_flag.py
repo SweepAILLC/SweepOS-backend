@@ -117,3 +117,25 @@ def test_org_creation_paths_flag_new_orgs():
     col = Organization.__table__.c.intelligence_setup_required
     assert col.default.arg is True  # ORM default for every new org, whichever endpoint creates it
     assert str(col.server_default.arg) == "false"  # what pre-existing rows received
+
+
+def test_owner_of_another_org_never_sees_setup_in_a_flagged_org(db):
+    """Role must come from the user's own row in the selected org, not their home org."""
+    home = _new_org(db)
+    flagged = _new_org(db)
+    owner_elsewhere = _user(db, home.id, "OWNER")
+    owner_elsewhere.selected_org_id = flagged.id  # reached the flagged org without a row there
+    me = _api(db, owner_elsewhere).get("/auth/me").json()
+    assert me["intelligence_setup_pending"] is False
+
+
+def test_system_owner_and_sudo_never_see_setup(db, monkeypatch):
+    org = _new_org(db)
+    owner = _user(db, org.id, "OWNER")
+    monkeypatch.setattr("app.api.auth.user_is_system_owner", lambda *a, **k: True)
+    assert _api(db, owner).get("/auth/me").json()["intelligence_setup_pending"] is False
+    monkeypatch.setattr("app.api.auth.user_is_system_owner", lambda *a, **k: False)
+    monkeypatch.setattr("app.api.auth.is_sudo_admin", lambda *a, **k: True)
+    assert _api(db, owner).get("/auth/me").json()["intelligence_setup_pending"] is False
+    monkeypatch.setattr("app.api.auth.is_sudo_admin", lambda *a, **k: False)
+    assert _api(db, owner).get("/auth/me").json()["intelligence_setup_pending"] is True
