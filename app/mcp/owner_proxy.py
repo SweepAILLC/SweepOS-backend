@@ -118,8 +118,10 @@ def run_owner_query(
     if locked:
         return _text_result({"error": "tab_disabled", "detail": f"The {locked} tab is turned off for this org."})
 
-    logger.info(
-        "mcp.owner_query owner_user_id=%s from_org=%s target_org=%s tool=%s",
+    # WARNING, not INFO: the app sets no logging config, so INFO from app loggers is dropped
+    # and this line is the audit trail of cross-org reads.
+    logger.warning(
+        "audit mcp.owner_query owner_user_id=%s from_org=%s target_org=%s tool=%s",
         user_id, org_id, target, tool,
     )
     inner_ctx = {
