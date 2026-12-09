@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
@@ -61,6 +61,13 @@ def _is_stale(last_sync_at: Optional[datetime]) -> bool:
     return datetime.utcnow() - last_sync_at.replace(tzinfo=None) > timedelta(seconds=2 * interval)
 
 
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """last_sync_at is stored as naive UTC; send it with its offset so browsers don't read it as local."""
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
 @router.post("/connect", response_model=CloseloopStatusResponse)
 def connect_closeloop(
     body: CloseloopConnectIn,
@@ -106,7 +113,7 @@ def get_closeloop_status(
     return CloseloopStatusResponse(
         connected=True,
         host=row.account_id,
-        last_sync_at=row.last_sync_at.isoformat() if row.last_sync_at else None,
+        last_sync_at=_utc_iso(row.last_sync_at),
         stale=_is_stale(row.last_sync_at),
     )
 

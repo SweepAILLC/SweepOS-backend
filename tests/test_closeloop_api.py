@@ -74,10 +74,11 @@ class TestStatusAndSync:
             assert api.get_closeloop_status(db=MagicMock(), current_user=_user()).connected is False
 
     def test_status_stale_after_two_intervals(self):
-        row = SimpleNamespace(account_id="knight.closeloopdm.com", last_sync_at=datetime.utcnow() - timedelta(hours=13))
+        row = SimpleNamespace(account_id="knight.closeloopdm.com", last_sync_at=datetime.utcnow() - timedelta(hours=3))
         with patch.object(cl, "get_closeloop_token", return_value=row):
             out = api.get_closeloop_status(db=MagicMock(), current_user=_user())
         assert out.connected and out.stale and out.host == "knight.closeloopdm.com"
+        assert out.last_sync_at.endswith("+00:00")
 
     def test_status_fresh(self):
         row = SimpleNamespace(account_id="k", last_sync_at=datetime.utcnow() - timedelta(hours=1))
