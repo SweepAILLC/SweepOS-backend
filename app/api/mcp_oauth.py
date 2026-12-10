@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.db.session import get_db
@@ -278,7 +279,9 @@ async def authorize_post(
             status_code=400,
             detail="response_type, client_id, redirect_uri, and code_challenge are required",
         )
-    return _run_authorize(
+    # Database work: keep it off the event loop (see app/mcp/server.py mcp_endpoint).
+    return await run_in_threadpool(
+        _run_authorize,
         response_type=response_type,
         client_id=client_id,
         redirect_uri=redirect_uri,
@@ -372,7 +375,8 @@ async def token(
                     status_code=400,
                     content={"error": "invalid_request", "error_description": "code, redirect_uri, code_verifier required"},
                 )
-            result = svc.exchange_authorization_code(
+            result = await run_in_threadpool(
+                svc.exchange_authorization_code,
                 db,
                 code=code,
                 client_id=client_id,
@@ -385,7 +389,8 @@ async def token(
         if grant_type == "refresh_token":
             if not refresh_token:
                 return JSONResponse(status_code=400, content={"error": "invalid_request"})
-            result = svc.refresh_access_token(
+            result = await run_in_threadpool(
+                svc.refresh_access_token,
                 db,
                 refresh_token=refresh_token,
                 client_id=client_id,

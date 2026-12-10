@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 import asyncio
 
 from app.db.session import SessionLocal
+from starlette.concurrency import run_in_threadpool
 from app.services.client_profile_bundle import (
     BOOKING_STATUSES,
     build_client_profile_bundle,
@@ -68,7 +69,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.14.0",
+    "version": "1.14.1",
     "protocolVersion": "2025-03-26",
 }
 
@@ -2740,6 +2741,73 @@ def _handle_jsonrpc(
     }
 
 
+def _serve_post(
+    body: Any,
+    ctx: dict,
+    org_id: uuid.UUID,
+    user_id: Optional[uuid.UUID],
+    meta: dict,
+    _mcp_headers,
+) -> Response:
+    """The blocking half of POST /mcp: rate-limit counters (Redis), then the JSON-RPC
+    messages and their tools (database, provider APIs, LLM calls). mcp_endpoint runs it
+    on the thread pool so a slow tool never holds the event loop, which every other
+    request on this worker (web app included) shares."""
+    from app.mcp.limits import check_requests
+
+    messages = len(body) if isinstance(body, list) else 1
+    if messages > MAX_BATCH_MESSAGES:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "jsonrpc": "2.0",
+                "error": {"code": -32600, "message": f"Batch too large (max {MAX_BATCH_MESSAGES} messages)"},
+            },
+            headers=_mcp_headers(),
+        )
+    retry_after = check_requests(ctx, org_id, messages)
+    if retry_after is not None:
+        req_id = body.get("id") if isinstance(body, dict) else None
+        return JSONResponse(
+            status_code=429,
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": f"Rate limit exceeded for this connection. Retry in {retry_after} seconds.",
+                    "data": {"retry_after_seconds": retry_after},
+                },
+            },
+            headers=_mcp_headers({"Retry-After": str(retry_after)}),
+        )
+    db = SessionLocal()
+    try:
+        if isinstance(body, list):
+            results = [
+                _handle_jsonrpc(item, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
+                for item in body
+                if isinstance(item, dict)
+            ]
+            return JSONResponse(results, headers=_mcp_headers())
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}},
+                headers=_mcp_headers(),
+            )
+        # Notifications may omit id
+        if body.get("method") and body.get("id") is None and str(body.get("method", "")).startswith("notifications/"):
+            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
+            return Response(status_code=202, headers=_mcp_headers())
+        return JSONResponse(
+            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta),
+            headers=_mcp_headers(),
+        )
+    finally:
+        db.close()
+
+
 # JSON-RPC batch cap: each message counts against the rate limit, and one HTTP request
 # should not carry an unbounded amount of work.
 MAX_BATCH_MESSAGES = 20
@@ -2763,7 +2831,10 @@ async def mcp_endpoint(request: Request):
             from app.core.rate_limit import sliding_window_try_acquire
             from app.core.request_ip import get_client_ip
 
-            if not sliding_window_try_acquire(f"mcp:badtoken:{get_client_ip(request)}", BAD_TOKEN_PER_MINUTE, 60):
+            allowed = await run_in_threadpool(
+                sliding_window_try_acquire, f"mcp:badtoken:{get_client_ip(request)}", BAD_TOKEN_PER_MINUTE, 60
+            )
+            if not allowed:
                 return JSONResponse(
                     status_code=429,
                     content={"detail": "Too many requests with an invalid token."},
@@ -2855,58 +2926,6 @@ async def mcp_endpoint(request: Request):
         )
 
     from app.core.request_ip import get_client_ip
-    from app.mcp.limits import check_requests
 
-    messages = len(body) if isinstance(body, list) else 1
-    if messages > MAX_BATCH_MESSAGES:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "jsonrpc": "2.0",
-                "error": {"code": -32600, "message": f"Batch too large (max {MAX_BATCH_MESSAGES} messages)"},
-            },
-            headers=_mcp_headers(),
-        )
-    retry_after = check_requests(ctx, org_id, messages)
-    if retry_after is not None:
-        req_id = body.get("id") if isinstance(body, dict) else None
-        return JSONResponse(
-            status_code=429,
-            content={
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32000,
-                    "message": f"Rate limit exceeded for this connection. Retry in {retry_after} seconds.",
-                    "data": {"retry_after_seconds": retry_after},
-                },
-            },
-            headers=_mcp_headers({"Retry-After": str(retry_after)}),
-        )
     meta = {"ip": get_client_ip(request), "user_agent": request.headers.get("user-agent")}
-
-    db = SessionLocal()
-    try:
-        if isinstance(body, list):
-            results = [
-                _handle_jsonrpc(item, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
-                for item in body
-                if isinstance(item, dict)
-            ]
-            return JSONResponse(results, headers=_mcp_headers())
-        if not isinstance(body, dict):
-            return JSONResponse(
-                status_code=400,
-                content={"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}},
-                headers=_mcp_headers(),
-            )
-        # Notifications may omit id
-        if body.get("method") and body.get("id") is None and str(body.get("method", "")).startswith("notifications/"):
-            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta)
-            return Response(status_code=202, headers=_mcp_headers())
-        return JSONResponse(
-            _handle_jsonrpc(body, org_id, db, user_id=user_id, auth_ctx=ctx, request_meta=meta),
-            headers=_mcp_headers(),
-        )
-    finally:
-        db.close()
+    return await run_in_threadpool(_serve_post, body, ctx, org_id, user_id, meta, _mcp_headers)
