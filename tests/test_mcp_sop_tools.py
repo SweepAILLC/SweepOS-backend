@@ -232,3 +232,137 @@ def test_rest_delete_keeps_reset_meaning_unless_permanent(db):
         assert _catalog(db)[rid]["title"] != "Edited"
         assert remove_doc_document(rid, permanent=True, db=db, current_user=caller)["deleted"] is True
     assert rid not in _catalog(db)
+
+
+# ---------------------------------------------------------------- rate limits and monitoring
+@pytest.fixture()
+def memory_limiter(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "REDIS_URL", None, raising=False)
+    monkeypatch.setattr(settings, "MCP_WRITES_PER_MINUTE", 100)
+    monkeypatch.setattr(settings, "MCP_WRITES_PER_HOUR", 1000)
+    return settings
+
+
+def test_sop_budget_is_per_user_across_orgs(memory_limiter, monkeypatch):
+    from app.mcp import limits
+
+    monkeypatch.setattr(memory_limiter, "MCP_SOP_WRITES_PER_HOUR", 3)
+    ctx = {"user_id": str(uuid.uuid4())}
+    # Three different orgs: one global budget, because the SOP library is global.
+    assert [limits.check_write(ctx, uuid.uuid4(), "owner_update_sop") for _ in range(3)] == [None] * 3
+    assert limits.check_write(ctx, uuid.uuid4(), "owner_create_sop") == limits.HOUR
+    # Other write tools are not charged to the SOP budget.
+    assert limits.check_write(ctx, uuid.uuid4(), "save_email_template") is None
+
+
+def test_sop_deletes_have_a_tighter_budget(memory_limiter, monkeypatch):
+    from app.mcp import limits
+
+    monkeypatch.setattr(memory_limiter, "MCP_SOP_DELETES_PER_HOUR", 2)
+    ctx = {"user_id": str(uuid.uuid4())}
+    org = uuid.uuid4()
+    assert limits.check_write(ctx, org, "owner_delete_sop") is None
+    assert limits.check_write(ctx, org, "owner_delete_sop") is None
+    assert limits.check_write(ctx, org, "owner_delete_sop") == limits.HOUR
+    assert limits.check_write(ctx, org, "owner_update_sop") is None
+
+
+def test_rate_limited_sop_write_is_refused_audited_and_notified(memory_limiter, monkeypatch):
+    monkeypatch.setattr(memory_limiter, "MCP_SOP_WRITES_PER_HOUR", 1)
+    user = uuid.uuid4()
+    ctx = {"user_id": str(user), "role": "owner"}
+    with patch("app.mcp.audit.record_write") as audit, patch(
+        "app.mcp.sop_tools.notify_owners"
+    ) as notify, patch("app.mcp.server._run_tool", return_value={"content": [{"type": "text", "text": "{}"}]}):
+        mcp_server._run_write_tool("owner_update_sop", {"resource_id": "x"}, uuid.uuid4(), MagicMock(),
+                                   user_id=user, auth_ctx=ctx, request_meta={})
+        out = mcp_server._run_write_tool("owner_update_sop", {"resource_id": "x"}, uuid.uuid4(), MagicMock(),
+                                         user_id=user, auth_ctx=ctx, request_meta={})
+    assert _payload(out)["error"] == "rate_limited"
+    assert audit.call_args.kwargs["outcome"]["outcome"] == "rate_limited"
+    assert notify.call_count == 1
+    assert notify.call_args.kwargs["priority"] == "high"
+
+
+def test_non_owner_call_by_name_notifies_owners():
+    with patch("app.api.deps.user_is_system_owner", return_value=False), patch(
+        "app.mcp.sop_tools.notify_owners"
+    ) as notify:
+        out = _call("owner_delete_sop", {"resource_id": "x", "expected_title": "x"}, MagicMock(), uuid.uuid4())
+    assert out["error"] == "forbidden"
+    assert notify.call_args.args[0] == "mcp_sop_forbidden"
+
+
+@pytest.mark.parametrize("content", [
+    "[click](javascript:alert(1))",
+    "[x]( DATA:text/html;base64,AAA)",
+    "<script>alert(1)</script>",
+    '<img src=x onerror="alert(1)">',
+    "<iframe src=https://evil.test>",
+])
+def test_unsafe_content_is_refused(content):
+    with pytest.raises(st._Invalid):
+        st._safe_content(content, "content")
+
+
+def test_plain_markdown_is_allowed():
+    md = "# Title\n\nSee [the doc](https://example.com/a?b=1). If one=1 then x < y.\n\n```js\nconst a = 1;\n```"
+    assert st._safe_content(md, "content") == md
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://youtu.be/abc", True),
+    ("https://www.youtube.com/watch?v=abc", True),
+    ("https://www.loom.com/share/abc", True),
+    ("https://www.figma.com/board/abc", True),
+    ("https://fathom.video/share/abc", True),
+    ("http://youtu.be/abc", False),
+    ("https://evil.test/watch", False),
+    ("https://notyoutube.com/x", False),
+])
+def test_links_must_be_https_on_an_embed_host(url, ok):
+    if ok:
+        assert st._links([url]) == [url]
+    else:
+        with pytest.raises(st._Invalid):
+            st._links([url])
+
+
+@needs_pg
+def test_delete_notifies_owners(db):
+    owner = _user(db, owner=True)
+    out = _call("owner_create_sop", {"title": f"Notify {uuid.uuid4().hex[:6]}", "content": "x"}, db, owner.id)
+    rid, title = out["doc"]["resource_id"], out["doc"]["title"]
+    with patch("app.mcp.sop_tools.notify_owners") as notify:
+        out = _call("owner_delete_sop", {"resource_id": rid, "expected_title": title}, db, owner.id)
+    assert out["deleted"] is True
+    assert notify.call_args.args[0] == "mcp_sop_deleted"
+    assert title in notify.call_args.args[1]
+
+
+@needs_pg
+def test_admin_mcp_write_log_lists_sop_writes(db):
+    from types import SimpleNamespace
+
+    from app.api.admin import list_mcp_writes
+    from app.core.audit import log_security_event
+    from app.models.audit_log import AuditEventType
+
+    owner = _user(db, owner=True)
+    log_security_event(
+        db, AuditEventType.MCP_TOOL_WRITE, org_id=owner.org_id, user_id=owner.id,
+        resource_type="mcp_tool", resource_id="owner_delete_sop",
+        details={"tool": "owner_delete_sop", "outcome": "ok",
+                 "arguments": {"resource_id": "abc", "expected_title": "ABC"}},
+    )
+    with patch("app.api.deps.user_is_system_owner", return_value=True):
+        rows = list_mcp_writes(tool=None, prefix="owner_", outcome=None, days=1, limit=20,
+                               admin_user=SimpleNamespace(), db=db)
+    hit = next(r for r in rows if r["target"].get("resource_id") == "abc")
+    assert hit["tool"] == "owner_delete_sop" and hit["user_email"] == owner.email
+    with patch("app.api.deps.user_is_system_owner", return_value=False):
+        with pytest.raises(Exception):
+            list_mcp_writes(tool=None, prefix=None, outcome=None, days=1, limit=20,
+                            admin_user=SimpleNamespace(), db=db)

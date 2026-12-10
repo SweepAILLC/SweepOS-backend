@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import uuid
+from datetime import datetime
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
@@ -35,8 +38,8 @@ _LINKS_SCHEMA = {
     "items": {"type": "string"},
     "maxItems": MAX_LINKS,
     "description": (
-        "Embed links shown above the document, in order: http(s) URLs such as YouTube, Loom, "
-        "Vimeo, Figma / FigJam boards or Fathom calls."
+        "Embed links shown above the document, in order: https URLs on YouTube, Loom, Vimeo, "
+        "Figma / FigJam or Fathom (other hosts are refused)."
     ),
 }
 _SOP_CATEGORY_SCHEMA = {
@@ -151,6 +154,35 @@ def _text(value: Any, field: str, cap: int, *, required: bool = False) -> str:
     return out
 
 
+# Links become iframes in every org's SOP library, so an agent may only embed from the
+# hosts the library is built for. (Owners can still add other links in the app.)
+EMBED_HOSTS = (
+    "youtube.com", "youtu.be", "vimeo.com", "loom.com", "figma.com", "fathom.video",
+)
+
+# Markdown link targets and raw HTML that would run script when the SOP is rendered.
+_UNSAFE_CONTENT = re.compile(
+    r"\]\(\s*(?:javascript|data|vbscript|file):"
+    r"|<\s*(?:script|iframe|object|embed|svg|math|form|meta|base|link|style)\b"
+    r"|<[^>]*\bon[a-z]+\s*=",
+    re.IGNORECASE,
+)
+
+
+def _allowed_embed(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in EMBED_HOSTS)
+
+
+def _safe_content(value: str, field: str) -> str:
+    if _UNSAFE_CONTENT.search(value):
+        raise _Invalid(
+            f"{field} contains a script link or active HTML (javascript:/data: links, <script>, "
+            "<iframe>, on…= handlers). Remove it; plain markdown and http(s) links are fine."
+        )
+    return value
+
+
 def _links(value: Any) -> List[str]:
     from app.services.resource_documents import normalize_video_url
 
@@ -165,6 +197,11 @@ def _links(value: Any) -> List[str]:
             url = normalize_video_url(raw)
         except ValueError:
             raise _Invalid(f"links: {raw[:200]!r} is not an http(s) URL")
+        if url and (urlparse(url).scheme != "https" or not _allowed_embed(url)):
+            raise _Invalid(
+                f"links: {raw[:200]!r} is not an https link on an embed host "
+                f"({', '.join(EMBED_HOSTS)})"
+            )
         if url and url not in out:
             out.append(url)
     if len(out) > MAX_LINKS:
@@ -223,14 +260,14 @@ def _create(db: Session, user_id: uuid.UUID, args: dict) -> dict:
     if category not in DOC_CATEGORIES:
         raise _Invalid(f"category must be one of: {', '.join(DOC_CATEGORIES)}")
     title = _text(args.get("title"), "title", MAX_TITLE, required=True)
-    content = _text(args.get("content"), "content", MAX_CONTENT, required=True)
+    content = _safe_content(_text(args.get("content"), "content", MAX_CONTENT, required=True), "content")
     doc = create_doc(
         db,
         _catalog_org(),
         category=category,
         sop_category=_sop_category(db, args.get("sop_category")) if category == "SOP" else None,
         title=title,
-        description=_text(args.get("description"), "description", MAX_DESCRIPTION),
+        description=_safe_content(_text(args.get("description"), "description", MAX_DESCRIPTION), "description"),
         content=content,
         powered_by=None,
         video_url=_links(args.get("links")) if args.get("links") is not None else None,
@@ -256,10 +293,10 @@ def _update(db: Session, user_id: uuid.UUID, args: dict) -> dict:
         title = _text(args["title"], "title", MAX_TITLE, required=True)
     description = existing.get("description") or ""
     if args.get("description") is not None:
-        description = _text(args["description"], "description", MAX_DESCRIPTION)
+        description = _safe_content(_text(args["description"], "description", MAX_DESCRIPTION), "description")
     content = existing.get("content") or ""
     if args.get("content") is not None:
-        content = _text(args["content"], "content", MAX_CONTENT, required=True)
+        content = _safe_content(_text(args["content"], "content", MAX_CONTENT, required=True), "content")
     sop_category = existing.get("sop_category")
     if args.get("sop_category") is not None:
         sop_category = _sop_category(db, args["sop_category"])
@@ -306,6 +343,61 @@ def _delete(db: Session, user_id: uuid.UUID, args: dict) -> dict:
     return {"deleted": True, "resource_id": rid, "title": existing.get("title")}
 
 
+def _who(db: Session, user_id: Optional[uuid.UUID]) -> str:
+    try:
+        from app.models.user import User
+
+        user = db.query(User).filter(User.id == user_id).first() if user_id else None
+        return (user.email if user else None) or str(user_id or "unknown user")
+    except Exception:
+        return str(user_id or "unknown user")
+
+
+def notify_owners(
+    kind: str,
+    title: str,
+    body: str,
+    *,
+    priority: str = "normal",
+    dedupe_key: Optional[str] = None,
+) -> None:
+    """Put a Security notification in Sweep Internal's inbox (the system owners' bell).
+
+    Never raises: monitoring must not break the tool call.
+    """
+    try:
+        from app.api.deps import MAIN_ORG_ID
+        from app.models.pipeline_notification import NotificationCategory
+        from app.services.inbox_events import record_event
+
+        record_event(
+            MAIN_ORG_ID,
+            NotificationCategory.SECURITY,
+            kind,
+            title[:200],
+            body=body[:1000],
+            priority=priority,
+            link_url="/?tab=org_portal",
+            dedupe_key=dedupe_key,
+        )
+    except Exception:
+        logger.warning("sop tool owner notification failed kind=%s", kind, exc_info=True)
+
+
+def notify_rate_limited(db: Session, tool: str, user_id: Optional[uuid.UUID], retry_after: int) -> None:
+    """Called by the server when a SOP write is refused by the rate limiter."""
+    hour = datetime.utcnow().strftime("%Y%m%d%H")
+    notify_owners(
+        "mcp_sop_rate_limited",
+        "SOP library writes rate limited",
+        f"{_who(db, user_id)} hit the MCP limit on {tool}; further SOP writes from this "
+        f"account are refused for up to {retry_after // 60} minutes. Check the MCP write log "
+        "if this was not expected.",
+        priority="high",
+        dedupe_key=f"mcp_sop_rate_limited:{user_id}:{hour}",
+    )
+
+
 _HANDLERS = {
     "owner_create_sop": _create,
     "owner_update_sop": _update,
@@ -325,19 +417,49 @@ def run_sop_tool(
     from app.mcp.server import _require_system_owner
     from app.services.resource_documents import ensure_resource_documents_table
 
-    if (auth_ctx or {}).get("owner_proxy"):
+    ctx = auth_ctx or {}
+    if ctx.get("owner_proxy"):
+        logger.warning("mcp sop write refused (owner proxy) tool=%s user=%s org=%s", name, user_id, org_id)
         return _err("forbidden", "SOP library writes cannot run through owner_query_organization.")
     _user, denial = _require_system_owner(db, user_id)
     if denial:
+        # These tools are hidden from non-owners, so a call means someone called it by name.
+        logger.warning("mcp sop write refused (not a system owner) tool=%s user=%s org=%s", name, user_id, org_id)
+        day = datetime.utcnow().strftime("%Y%m%d")
+        notify_owners(
+            "mcp_sop_forbidden",
+            "Blocked SOP library write from a non-owner",
+            f"{_who(db, user_id)} (org {org_id}) called {name} over MCP without system owner "
+            "access. Nothing was changed.",
+            priority="high",
+            dedupe_key=f"mcp_sop_forbidden:{user_id}:{day}",
+        )
         denial["isError"] = True
         return denial
     try:
         ensure_resource_documents_table(db)
-        return _result(_HANDLERS[name](db, user_id, args or {}))
+        payload = _HANDLERS[name](db, user_id, args or {})
     except ValueError as exc:  # _Invalid, or a service-level check such as invalid_sop_category
         db.rollback()
+        logger.info("mcp sop write invalid tool=%s user=%s: %s", name, user_id, exc)
         return _err("invalid_input", str(exc))
     except Exception:
         db.rollback()
         logger.exception("sop tool %s failed org=%s", name, org_id)
         return _err("internal_error", "The tool failed; nothing was saved.")
+
+    doc = payload.get("doc") or payload
+    logger.warning(
+        "mcp sop write tool=%s user=%s org=%s grant=%s resource_id=%s",
+        name, user_id, org_id, ctx.get("grant_id"), doc.get("resource_id"),
+    )
+    if name in SOP_DESTRUCTIVE_TOOLS:
+        notify_owners(
+            "mcp_sop_deleted",
+            f"SOP deleted over MCP: {payload.get('title')}",
+            f"{_who(db, user_id)} removed \"{payload.get('title')}\" ({payload.get('resource_id')}) "
+            "from the SOP library for every org. Its text is kept (marked deleted), so it "
+            "can be restored.",
+            dedupe_key=f"mcp_sop_deleted:{payload.get('resource_id')}:{datetime.utcnow():%Y%m%dT%H%M%S}",
+        )
+    return _result(payload)

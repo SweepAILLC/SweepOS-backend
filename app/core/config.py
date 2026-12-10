@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     # Write tools (anything not readOnlyHint) per connection.
     MCP_WRITES_PER_MINUTE: int = 10
     MCP_WRITES_PER_HOUR: int = 120
+    # Platform SOP library writes (owner_*_sop). Keyed on the user alone: the library is
+    # global, so connecting through several orgs must not multiply the budget.
+    MCP_SOP_WRITES_PER_HOUR: int = 30
+    MCP_SOP_DELETES_PER_HOUR: int = 5
 
     # Shared Meta Business app id/secret (currently doubles as the Instagram
     # Login app too — see META_ADS_APP_ID below for the Ads-specific override).
