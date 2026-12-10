@@ -195,6 +195,9 @@ def reconcile_fathom_webhooks_for_existing_orgs() -> dict[str, int]:
             skipped += 1
         elif result.get("success") and result.get("webhook_active"):
             registered += 1
+            # Registering a webhook proves the key works too.
+            integration_health.record_success(org_id, "fathom", integration_health.CAPABILITY_WEBHOOKS)
+            integration_health.record_success(org_id, "fathom")
         else:
             failed += 1
             if not integration_health.record_failure(

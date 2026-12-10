@@ -247,3 +247,62 @@ def test_stripe_catchup_stops_calling_a_rejected_key(conn, monkeypatch):
 
     assert calls.count(MAIN_ORG) == 1
     assert len(_inbox(conn)) == 1
+
+
+@pg
+def test_scope_only_change_keeps_the_mark(conn):
+    """Composio flips an auth-invalid marker in scope; that is not a reconnect."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    s = conn()
+    token = s.query(OAuthToken).filter_by(org_id=MAIN_ORG, provider=OAuthProvider.COMPOSIO).first()
+    if token is None:
+        token = OAuthToken(org_id=MAIN_ORG, provider=OAuthProvider.COMPOSIO, access_token="enc")
+        s.add(token)
+        s.commit()
+    s.close()
+    ih.record_failure(MAIN_ORG, "composio", COMPOSIO_403)
+
+    s = conn()
+    token = s.query(OAuthToken).filter_by(org_id=MAIN_ORG, provider=OAuthProvider.COMPOSIO).one()
+    token.scope = (token.scope or "") + " auth_invalid"
+    s.commit()
+    s.close()
+
+    assert [r.status for r in _rows(conn, "composio")] == [STATUS_NEEDS_RECONNECT]
+
+
+@pg
+def test_webhook_reconcile_success_clears_both_marks(conn, monkeypatch):
+    from app.models.organization import Organization
+    from app.services import fathom_client, fathom_onboard
+
+    # Give the main org a Fathom key first: saving a key clears marks by itself.
+    s = conn()
+    s.query(Organization).filter(Organization.id == MAIN_ORG).one().fathom_api_key = "test-key"
+    s.commit()
+    s.close()
+    ih.record_failure(MAIN_ORG, "fathom", FATHOM_401, attempted=CAPABILITY_WEBHOOKS)
+    ih.record_failure(MAIN_ORG, "fathom", "403 Forbidden", attempted=CAPABILITY_WEBHOOKS)
+    s = conn()
+    s.query(IntegrationConnectionHealth).filter_by(org_id=MAIN_ORG, provider="fathom").update(
+        {IntegrationConnectionHealth.last_checked_at: datetime.utcnow() - timedelta(days=2)}
+    )
+    s.commit()
+    s.close()
+    assert len(ih.broken_for_org(conn(), MAIN_ORG)) == 2
+
+    monkeypatch.setattr(fathom_onboard, "SessionLocal", conn)
+    monkeypatch.setattr(fathom_onboard, "fathom_webhook_destination_for_org", lambda org_id: "https://x.invalid/hook")
+    monkeypatch.setattr(fathom_client, "decrypt_fathom_api_key", lambda v: v)
+    monkeypatch.setattr(fathom_client, "normalize_fathom_api_key", lambda v: v)
+    registered = []
+    monkeypatch.setattr(
+        fathom_onboard,
+        "register_fathom_webhook_for_org",
+        lambda org_id, force=False: registered.append(org_id) or {"success": True, "webhook_active": True},
+    )
+    fathom_onboard.reconcile_fathom_webhooks_for_existing_orgs()
+
+    assert str(MAIN_ORG) in registered  # the daily re-test ran
+    assert ih.broken_for_org(conn(), MAIN_ORG) == []

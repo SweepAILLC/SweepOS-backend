@@ -84,7 +84,7 @@ def _register_listeners() -> None:
     def _token_updated(mapper, connection, target):  # noqa: ARG001
         state = inspect(target)
         changed = any(
-            state.attrs[name].history.has_changes() for name in ("access_token", "refresh_token", "scope")
+            state.attrs[name].history.has_changes() for name in ("access_token", "refresh_token")
         )
         if changed:
             _clear_on_new_credentials(connection, target.org_id, provider_key(target.provider))
