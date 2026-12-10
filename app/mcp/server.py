@@ -1072,6 +1072,17 @@ from app.mcp.intelligence_tools import (  # noqa: E402
 
 TOOLS.extend(INTELLIGENCE_TOOLS)
 
+# Platform SOP library writes (owner_* so only system owners see or run them).
+from app.mcp.sop_tools import (  # noqa: E402
+    SOP_DESTRUCTIVE_TOOLS,
+    SOP_TOOL_NAMES,
+    SOP_TOOLS,
+    SOP_WRITE_TOOLS,
+    run_sop_tool,
+)
+
+TOOLS.extend(SOP_TOOLS)
+
 # System owners: run any read-only tool above against a client org they oversee.
 from app.mcp.owner_proxy import OWNER_PROXY_TOOL, run_owner_query  # noqa: E402
 
@@ -1089,12 +1100,16 @@ _WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_score
 # writes) but reaches nothing outside it, so it is a draft-style write too.
 # The Intelligence writes change org settings inside SweepOS only, so they are draft-style
 # writes too (the client confirms them; nothing leaves SweepOS).
-_DRAFT_WRITE_TOOLS = {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS | INTELLIGENCE_WRITE_TOOLS
+# The SOP library writes change platform content inside SweepOS only, so they are
+# draft-style writes too; deleting a SOP is the one destructive tool.
+_DRAFT_WRITE_TOOLS = (
+    {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS | INTELLIGENCE_WRITE_TOOLS | SOP_WRITE_TOOLS
+)
 for _tool in TOOLS:
     # No "title": it only repeated the name and cost ~1.5k tokens across the list.
     _tool["annotations"] = {
         "readOnlyHint": _tool["name"] not in _WRITE_TOOLS | _DRAFT_WRITE_TOOLS,
-        "destructiveHint": False,
+        "destructiveHint": _tool["name"] in SOP_DESTRUCTIVE_TOOLS,
         "openWorldHint": _tool["name"] in _WRITE_TOOLS,
     }
 
@@ -1314,6 +1329,8 @@ def _run_tool(
         return run_scaling_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in INTELLIGENCE_TOOL_NAMES:
         return run_intelligence_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in SOP_TOOL_NAMES:
+        return run_sop_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == OWNER_PROXY_TOOL["name"]:
         return run_owner_query(args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_connection_context":

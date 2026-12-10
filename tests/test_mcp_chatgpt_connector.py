@@ -74,6 +74,10 @@ def test_only_email_send_scorecard_eod_and_transcribe_writes_are_not_read_only()
         "update_offer_ladder",
         "save_email_template",
         "delete_email_template",
+        # Platform SOP library edits (system owners only; stay inside SweepOS)
+        "owner_create_sop",
+        "owner_update_sop",
+        "owner_delete_sop",
     }
 
 
