@@ -23,6 +23,16 @@ depends_on = None
 
 def upgrade() -> None:
     with op.get_context().autocommit_block():
+        # A CONCURRENTLY build that fails partway leaves an INVALID index behind.
+        # IF NOT EXISTS would then skip it on the next deploy, leaving an index
+        # that is never used but still maintained on every insert. Drop it first.
+        op.execute(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = 'ix_events_org_idempotency_key' AND NOT i.indisvalid) THEN "
+            "DROP INDEX ix_events_org_idempotency_key; "
+            "END IF; END $$"
+        )
         op.execute(
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_events_org_idempotency_key "
             "ON events (org_id, ((CAST(event_metadata AS JSONB) ->> 'idempotency_key'))) "
