@@ -21,6 +21,7 @@ from app.models.instagram_account_snapshot import InstagramAccountSnapshot
 from app.models.instagram_media import InstagramMedia
 from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.services import composio_client as cc
+from app.services import integration_health
 from app.services.composio_client import (
     ComposioAuthError,
     ComposioConfigError,
@@ -943,6 +944,7 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     skipped_fresh = 0
     skipped_no_creds = 0
     skipped_auth_invalid = 0
+    skipped_needs_reconnect = 0
     for tok in tokens:
         if tok.last_sync_at and tok.last_sync_at > cutoff:
             skipped_fresh += 1
@@ -953,17 +955,26 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         if cc.instagram_auth_invalid_from_scope(tok.scope):
             skipped_auth_invalid += 1
             continue
+        # The org's Composio key was rejected earlier: wait for a new key or the daily re-test.
+        if not integration_health.should_attempt(tok.org_id, "composio"):
+            skipped_needs_reconnect += 1
+            continue
         try:
             sync_instagram_for_org(db, tok.org_id, full=False)
             synced += 1
+            integration_health.record_success(tok.org_id, "composio")
         except ComposioAuthError as e:
             skipped_auth_invalid += 1
             logger.warning("instagram sync needs reconnect org=%s: %s", tok.org_id, e)
         except (ComposioNotConnectedError, ComposioConfigError) as e:
             logger.info("instagram sync skip org=%s: %s", tok.org_id, e)
-        except Exception:
-            failed += 1
-            logger.exception("instagram sync failed org=%s", tok.org_id)
+        except Exception as e:
+            # A rejected Composio key is logged once by integration_health; other errors every time.
+            if integration_health.record_failure(tok.org_id, "composio", e):
+                skipped_needs_reconnect += 1
+            else:
+                failed += 1
+                logger.exception("instagram sync failed org=%s", tok.org_id)
             try:
                 db.rollback()
             except Exception:
@@ -974,6 +985,7 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         "skipped_fresh": skipped_fresh,
         "skipped_no_creds": skipped_no_creds,
         "skipped_auth_invalid": skipped_auth_invalid,
+        "skipped_needs_reconnect": skipped_needs_reconnect,
         "candidates": len(tokens),
     }
 
