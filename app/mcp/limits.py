@@ -53,6 +53,12 @@ def check_requests(ctx: dict, org_id: uuid.UUID, messages: int = 1) -> Optional[
 
 def check_write(ctx: dict, org_id: uuid.UUID, tool: str) -> Optional[int]:
     """Count one write-tool call. Returns None when allowed, else seconds to wait."""
+    from app.mcp.sop_tools import SOP_TOOL_NAMES
+
+    # SOP library edits are not rate limited (owner-only, non-sensitive content); they are
+    # still audited, and deletes notify the system owners.
+    if tool in SOP_TOOL_NAMES:
+        return None
     who = _principal(ctx, org_id)
     if not _acquire(f"mcp:write:m:{who}", settings.MCP_WRITES_PER_MINUTE, MINUTE):
         logger.warning("mcp write limit: %s over %s/min (%s)", who, settings.MCP_WRITES_PER_MINUTE, tool)

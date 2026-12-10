@@ -21,6 +21,7 @@ from app.services.resource_documents import (
     upsert_doc,
     create_doc,
     delete_doc,
+    reset_doc,
     reorder_docs,
     BUILTIN_DOCS,
 )
@@ -321,17 +322,43 @@ def reorder_doc_documents(
 @router.delete("/docs/{resource_id}")
 def remove_doc_document(
     resource_id: str,
+    permanent: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
-    """Delete a custom doc, or reset a built-in doc to its default. System owners only."""
+    """Delete a platform doc for every org. System owners only.
+
+    permanent=true removes any doc, built-ins included. Without it a built-in is reset to
+    its default instead (the old meaning of this route, kept for clients that still call
+    it to reset); use POST /docs/{id}/reset for that.
+    """
     from uuid import UUID
 
     _require_system_owner(current_user, db)
-    ok = delete_doc(db, UUID(_docs_org_id()), resource_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Document not found or cannot be deleted.")
+    ensure_resource_documents_table(db)
+    org = UUID(_docs_org_id())
+    if not permanent and resource_id in _BUILTIN_IDS:
+        reset_doc(db, org, resource_id)
+        return {"resource_id": resource_id, "deleted": False, "reset": True}
+    if not delete_doc(db, org, resource_id, user_id=current_user.id):
+        raise HTTPException(status_code=404, detail="Document not found.")
     return {"resource_id": resource_id, "deleted": True}
+
+
+@router.post("/docs/{resource_id}/reset")
+def reset_doc_document(
+    resource_id: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Reset a built-in doc to its default content (also restores a deleted one)."""
+    from uuid import UUID
+
+    _require_system_owner(current_user, db)
+    ensure_resource_documents_table(db)
+    if not reset_doc(db, UUID(_docs_org_id()), resource_id):
+        raise HTTPException(status_code=400, detail="Only built-in documents can be reset.")
+    return {"resource_id": resource_id, "reset": True}
 
 
 # ---------------------------------------------------------------------------

@@ -25,8 +25,9 @@ class NotificationCategory:
     PAYMENT = "payment"
     ONBOARDING = "onboarding"
     INTEGRATION = "integration"  # a connection the org has to reconnect
+    SECURITY = "security"  # platform changes and refused attempts, for system owners
 
-    ALL = (PIPELINE, ADS, FUNNEL, PAYMENT, ONBOARDING, INTEGRATION)
+    ALL = (PIPELINE, ADS, FUNNEL, PAYMENT, ONBOARDING, INTEGRATION, SECURITY)
 
 
 class PipelineNotification(Base):

@@ -373,6 +373,11 @@ def ensure_resource_documents_table(db: Session) -> None:
     db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS sop_category TEXT"))
     db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS video_url TEXT"))
     db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS sort_order INTEGER"))
+    # Deleted docs keep a tombstone row: a built-in needs one to stay hidden (its default
+    # would show again), and a custom one must not be re-promoted from an older org copy.
+    db.execute(
+        text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT false")
+    )
     db.commit()
     ensure_sop_categories_table(db)
     _promote_docs_to_global_catalog(db)
@@ -413,6 +418,7 @@ def _promote_docs_to_global_catalog(db: Session) -> None:
                         powered_by, video_url, sort_order, is_custom, updated_by, updated_at
                     FROM resource_documents
                     WHERE org_id <> CAST(:global_org_id AS uuid)
+                      AND NOT is_deleted
                     ORDER BY resource_id, updated_at DESC NULLS LAST
                 ) src
                 WHERE NOT EXISTS (
@@ -568,6 +574,7 @@ def _row_to_dict(row) -> Dict[str, Any]:
         "is_custom": bool(row[8]),
         "updated_at": row[9].isoformat() if row[9] else None,
         "sort_order": row[10] if len(row) > 10 else None,
+        "is_deleted": bool(row[11]) if len(row) > 11 else False,
     }
 
 
@@ -580,7 +587,7 @@ def list_docs(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
         result = db.execute(
             text(
                 """
-                SELECT resource_id, category, sop_category, title, description, content, powered_by, video_url, is_custom, updated_at, sort_order
+                SELECT resource_id, category, sop_category, title, description, content, powered_by, video_url, is_custom, updated_at, sort_order, is_deleted
                 FROM resource_documents
                 WHERE org_id = :org_id
                 ORDER BY updated_at DESC
@@ -600,6 +607,8 @@ def list_docs(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
         builtin_index[rid] = idx
         if rid in rows:
             doc = rows.pop(rid)
+            if doc.get("is_deleted"):
+                continue
             if not doc.get("sop_category"):
                 doc["sop_category"] = builtin.get("sop_category")
             if not doc.get("video_url"):
@@ -631,7 +640,7 @@ def list_docs(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
             )
 
     for rid, doc in rows.items():
-        if doc.get("is_custom"):
+        if doc.get("is_custom") and not doc.get("is_deleted"):
             doc["sop_category"] = _live_category(doc.get("sop_category"), valid_cats)
             doc["is_builtin"] = False
             out.append(doc)
@@ -668,13 +677,17 @@ def get_doc_for_org(db: Session, org_id: uuid.UUID, resource_id: str) -> Optiona
     return doc
 
 
-def get_doc(db: Session, org_id: uuid.UUID, resource_id: str) -> Optional[Dict[str, Any]]:
+def get_doc(
+    db: Session, org_id: uuid.UUID, resource_id: str, *, include_deleted: bool = False
+) -> Optional[Dict[str, Any]]:
+    """One platform doc, or None. A deleted doc is None unless include_deleted (then a
+    deleted built-in comes back with its default content, for internal LLM context)."""
     org_str = str(_catalog_org_id(org_id))
     try:
         row = db.execute(
             text(
                 """
-                SELECT resource_id, category, sop_category, title, description, content, powered_by, video_url, is_custom, updated_at, sort_order
+                SELECT resource_id, category, sop_category, title, description, content, powered_by, video_url, is_custom, updated_at, sort_order, is_deleted
                 FROM resource_documents
                 WHERE org_id = :org_id AND resource_id = :resource_id
                 """
@@ -688,6 +701,8 @@ def get_doc(db: Session, org_id: uuid.UUID, resource_id: str) -> Optional[Dict[s
     valid_cats = valid_category_slugs(db)
     if row:
         doc = _row_to_dict(row)
+        if doc.get("is_deleted") and not include_deleted:
+            return None
         builtin = _default_for(resource_id)
         if builtin and not doc.get("sop_category"):
             doc["sop_category"] = builtin.get("sop_category")
@@ -725,8 +740,12 @@ def get_doc(db: Session, org_id: uuid.UUID, resource_id: str) -> Optional[Dict[s
 
 
 def get_document_content(db: Session, org_id: uuid.UUID, resource_id: str, *, fallback: str = "") -> str:
-    """Return doc markdown for LLM context — DB override, then default file, then fallback."""
-    doc = get_doc(db, org_id, resource_id)
+    """Return doc markdown for LLM context — DB override, then default file, then fallback.
+
+    A built-in the owner deleted from the library still feeds the features built on it
+    (Marketing Intel, Content Studio, Call Library) with its default text.
+    """
+    doc = get_doc(db, org_id, resource_id, include_deleted=True)
     if doc and (doc.get("content") or "").strip():
         return str(doc["content"]).strip()
     return fallback.strip()
@@ -896,7 +915,8 @@ def upsert_doc(
                 powered_by = EXCLUDED.powered_by,
                 video_url = EXCLUDED.video_url,
                 updated_by = EXCLUDED.updated_by,
-                updated_at = now()
+                updated_at = now(),
+                is_deleted = false
             """
         ),
         {
@@ -1086,28 +1106,76 @@ def create_doc(
     return get_doc(db, org_id, candidate) or doc
 
 
-def delete_doc(db: Session, org_id: uuid.UUID, resource_id: str) -> bool:
-    org_str = str(_catalog_org_id(org_id))
-    if resource_id in _BUILTIN_IDS:
-        # Reset built-in to defaults by removing override row
-        db.execute(
-            text("DELETE FROM resource_documents WHERE org_id = :org_id AND resource_id = :resource_id"),
-            {"org_id": org_str, "resource_id": resource_id},
-        )
-        db.commit()
-        return True
-
-    result = db.execute(
-        text(
-            """
-            DELETE FROM resource_documents
-            WHERE org_id = :org_id AND resource_id = :resource_id AND is_custom = true
-            """
-        ),
-        {"org_id": org_str, "resource_id": resource_id},
+def reset_doc(db: Session, org_id: uuid.UUID, resource_id: str) -> bool:
+    """Drop a built-in's override row so it shows its default again (also undeletes it)."""
+    if resource_id not in _BUILTIN_IDS:
+        return False
+    db.execute(
+        text("DELETE FROM resource_documents WHERE org_id = :org_id AND resource_id = :resource_id"),
+        {"org_id": str(_catalog_org_id(org_id)), "resource_id": resource_id},
     )
     db.commit()
-    return result.rowcount > 0
+    return True
+
+
+def delete_doc(
+    db: Session,
+    org_id: uuid.UUID,
+    resource_id: str,
+    *,
+    user_id: Optional[uuid.UUID] = None,
+) -> bool:
+    """Remove a doc from the library for every org. Built-ins and custom docs alike.
+
+    The row stays as a tombstone (is_deleted, content kept) so a built-in's default does
+    not reappear and an older copy in another org is not promoted back. Saving a doc with
+    the same resource_id again, or reset_doc on a built-in, brings it back.
+    Returns False when no visible doc has that resource_id.
+    """
+    if get_doc(db, org_id, resource_id) is None:
+        return False
+    org_str = str(_catalog_org_id(org_id))
+    params = {
+        "org_id": org_str,
+        "resource_id": resource_id,
+        "user_id": str(user_id) if user_id else None,
+    }
+    updated = db.execute(
+        text(
+            """
+            UPDATE resource_documents
+            SET is_deleted = true, updated_by = :user_id, updated_at = now()
+            WHERE org_id = :org_id AND resource_id = :resource_id
+            """
+        ),
+        params,
+    )
+    if updated.rowcount == 0:
+        # A built-in that was never edited has no row yet: write a tombstone for it.
+        builtin = _default_for(resource_id)
+        if builtin is None:
+            db.rollback()
+            return False
+        db.execute(
+            text(
+                """
+                INSERT INTO resource_documents
+                    (org_id, resource_id, category, title, description, content, is_custom,
+                     is_deleted, updated_by, updated_at)
+                VALUES
+                    (:org_id, :resource_id, :category, :title, '', '', false, true, :user_id, now())
+                ON CONFLICT (org_id, resource_id) DO UPDATE
+                SET is_deleted = true, updated_by = EXCLUDED.updated_by, updated_at = now()
+                """
+            ),
+            {
+                **params,
+                "category": (builtin.get("category") or "SOP")[:32],
+                "title": str(builtin["title"])[:240],
+            },
+        )
+    db.commit()
+    return True
 
 
 # Backwards-compatible aliases (older code paths)
@@ -1117,4 +1185,5 @@ get_sop_content = get_document_content
 upsert_sop = upsert_doc
 create_sop = create_doc
 delete_sop = delete_doc
+reset_sop = reset_doc
 

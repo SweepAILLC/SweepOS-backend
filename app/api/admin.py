@@ -2885,3 +2885,83 @@ def create_owner_notices(
         )
         for n, name in created
     ]
+
+
+@router.get("/mcp-writes")
+def list_mcp_writes(
+    tool: Optional[str] = Query(None, description="Only this tool, e.g. owner_delete_sop"),
+    prefix: Optional[str] = Query(None, description="Only tools starting with this, e.g. owner_"),
+    outcome: Optional[str] = Query(None, description="ok | error | rate_limited"),
+    days: int = Query(7, ge=1, le=90),
+    limit: int = Query(100, ge=1, le=500),
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Recent MCP write-tool calls across all orgs (the audit_logs mcp_tool_write rows):
+    who, which tool and connection, what it touched and how it ended. Argument bodies are
+    left out; the full row stays in audit_logs."""
+    import json as _json
+    from datetime import datetime, timedelta
+
+    from app.api.deps import user_is_system_owner
+
+    if not user_is_system_owner(admin_user, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="System owner access required.")
+
+    # Raw SQL: the auditeventtype enum stores lowercase values, which the ORM enum maps by name.
+    where = ["a.event_type = CAST('mcp_tool_write' AS auditeventtype)", "a.created_at >= :since"]
+    params: Dict[str, object] = {
+        "since": datetime.utcnow() - timedelta(days=days),
+        "lim": limit * 3 if outcome else limit,
+    }
+    if tool:
+        where.append("a.resource_id = :tool")
+        params["tool"] = tool
+    elif prefix:
+        where.append("left(a.resource_id, :plen) = :prefix")
+        params["prefix"] = prefix
+        params["plen"] = len(prefix)
+    rows = db.execute(
+        text(
+            f"""
+            SELECT a.created_at, a.resource_id, a.details, a.org_id, a.ip_address, u.email, o.name
+            FROM audit_logs a
+            LEFT JOIN users u ON u.id = a.user_id
+            LEFT JOIN organizations o ON o.id = a.org_id
+            WHERE {' AND '.join(where)}
+            ORDER BY a.created_at DESC
+            LIMIT :lim
+            """
+        ),
+        params,
+    ).fetchall()
+
+    out = []
+    for created_at, tool_name, raw_details, org_id, ip, email, org_name in rows:
+        try:
+            details = _json.loads(raw_details or "{}")
+        except ValueError:
+            details = {}
+        if outcome and details.get("outcome") != outcome:
+            continue
+        args = details.get("arguments") if isinstance(details.get("arguments"), dict) else {}
+        out.append(
+            {
+                "at": created_at.isoformat() + "Z" if created_at else None,
+                "tool": tool_name,
+                "outcome": details.get("outcome"),
+                "error": details.get("error"),
+                "message": details.get("message"),
+                "retry_after_seconds": details.get("retry_after_seconds"),
+                "user_email": email,
+                "org_id": str(org_id),
+                "org_name": org_name,
+                "client": details.get("client"),
+                "ip": ip,
+                "target": {k: args[k] for k in ("resource_id", "title", "expected_title", "client_id") if k in args},
+                "argument_keys": sorted(args.keys()),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
