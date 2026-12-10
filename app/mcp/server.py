@@ -2292,10 +2292,6 @@ def _run_write_tool(
     ctx = auth_ctx or {}
     retry_after = check_write(ctx, org_id, name)
     if retry_after is not None:
-        if name in SOP_TOOL_NAMES:
-            from app.mcp.sop_tools import notify_rate_limited
-
-            notify_rate_limited(db, name, user_id, retry_after)
         record_write(
             tool=name, org_id=org_id, user_id=user_id, auth_ctx=ctx, arguments=arguments,
             outcome={"outcome": "rate_limited", "retry_after_seconds": retry_after},

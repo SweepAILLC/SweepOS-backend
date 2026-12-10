@@ -8,8 +8,9 @@ embed links and SOP category.
 
 Gating: the owner_ prefix keeps them out of tools/list for anyone who is not a system
 owner and out of owner_query_organization; each handler checks the caller again, since a
-hidden tool can still be called by name. They are write tools, so the server rate limits
-and audits every call (app/mcp/server.py, _run_write_tool).
+hidden tool can still be called by name. They are not rate limited (owner-only, and SOPs
+are not sensitive), but every call is audited (app/mcp/server.py, _run_write_tool), and
+deletes and refused non-owner calls notify the system owners.
 """
 from __future__ import annotations
 
@@ -382,20 +383,6 @@ def notify_owners(
         )
     except Exception:
         logger.warning("sop tool owner notification failed kind=%s", kind, exc_info=True)
-
-
-def notify_rate_limited(db: Session, tool: str, user_id: Optional[uuid.UUID], retry_after: int) -> None:
-    """Called by the server when a SOP write is refused by the rate limiter."""
-    hour = datetime.utcnow().strftime("%Y%m%d%H")
-    notify_owners(
-        "mcp_sop_rate_limited",
-        "SOP library writes rate limited",
-        f"{_who(db, user_id)} hit the MCP limit on {tool}; further SOP writes from this "
-        f"account are refused for up to {retry_after // 60} minutes. Check the MCP write log "
-        "if this was not expected.",
-        priority="high",
-        dedupe_key=f"mcp_sop_rate_limited:{user_id}:{hour}",
-    )
 
 
 _HANDLERS = {

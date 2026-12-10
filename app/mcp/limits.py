@@ -51,30 +51,15 @@ def check_requests(ctx: dict, org_id: uuid.UUID, messages: int = 1) -> Optional[
     return None
 
 
-def _check_sop_write(ctx: dict, tool: str) -> Optional[int]:
-    """Extra budget for the global SOP library: per user, whatever org the token is for."""
-    from app.mcp.sop_tools import SOP_DESTRUCTIVE_TOOLS, SOP_TOOL_NAMES
-
-    if tool not in SOP_TOOL_NAMES:
-        return None
-    user = ctx.get("user_id") or ctx.get("sub") or "anon"
-    if not _acquire(f"mcp:sop:h:{user}", settings.MCP_SOP_WRITES_PER_HOUR, HOUR):
-        logger.warning("mcp sop limit: user %s over %s writes/hour (%s)", user, settings.MCP_SOP_WRITES_PER_HOUR, tool)
-        return HOUR
-    if tool in SOP_DESTRUCTIVE_TOOLS and not _acquire(
-        f"mcp:sop:del:h:{user}", settings.MCP_SOP_DELETES_PER_HOUR, HOUR
-    ):
-        logger.warning("mcp sop limit: user %s over %s deletes/hour", user, settings.MCP_SOP_DELETES_PER_HOUR)
-        return HOUR
-    return None
-
-
 def check_write(ctx: dict, org_id: uuid.UUID, tool: str) -> Optional[int]:
     """Count one write-tool call. Returns None when allowed, else seconds to wait."""
+    from app.mcp.sop_tools import SOP_TOOL_NAMES
+
+    # SOP library edits are not rate limited (owner-only, non-sensitive content); they are
+    # still audited, and deletes notify the system owners.
+    if tool in SOP_TOOL_NAMES:
+        return None
     who = _principal(ctx, org_id)
-    retry = _check_sop_write(ctx, tool)
-    if retry is not None:
-        return retry
     if not _acquire(f"mcp:write:m:{who}", settings.MCP_WRITES_PER_MINUTE, MINUTE):
         logger.warning("mcp write limit: %s over %s/min (%s)", who, settings.MCP_WRITES_PER_MINUTE, tool)
         return MINUTE

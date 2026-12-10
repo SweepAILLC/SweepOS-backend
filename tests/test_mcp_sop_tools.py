@@ -235,55 +235,29 @@ def test_rest_delete_keeps_reset_meaning_unless_permanent(db):
 
 
 # ---------------------------------------------------------------- rate limits and monitoring
-@pytest.fixture()
-def memory_limiter(monkeypatch):
+def test_sop_writes_are_not_rate_limited(monkeypatch):
     from app.core.config import settings
+    from app.mcp import limits
 
     monkeypatch.setattr(settings, "REDIS_URL", None, raising=False)
-    monkeypatch.setattr(settings, "MCP_WRITES_PER_MINUTE", 100)
-    monkeypatch.setattr(settings, "MCP_WRITES_PER_HOUR", 1000)
-    return settings
-
-
-def test_sop_budget_is_per_user_across_orgs(memory_limiter, monkeypatch):
-    from app.mcp import limits
-
-    monkeypatch.setattr(memory_limiter, "MCP_SOP_WRITES_PER_HOUR", 3)
-    ctx = {"user_id": str(uuid.uuid4())}
-    # Three different orgs: one global budget, because the SOP library is global.
-    assert [limits.check_write(ctx, uuid.uuid4(), "owner_update_sop") for _ in range(3)] == [None] * 3
-    assert limits.check_write(ctx, uuid.uuid4(), "owner_create_sop") == limits.HOUR
-    # Other write tools are not charged to the SOP budget.
-    assert limits.check_write(ctx, uuid.uuid4(), "save_email_template") is None
-
-
-def test_sop_deletes_have_a_tighter_budget(memory_limiter, monkeypatch):
-    from app.mcp import limits
-
-    monkeypatch.setattr(memory_limiter, "MCP_SOP_DELETES_PER_HOUR", 2)
+    monkeypatch.setattr(settings, "MCP_WRITES_PER_MINUTE", 1)
     ctx = {"user_id": str(uuid.uuid4())}
     org = uuid.uuid4()
-    assert limits.check_write(ctx, org, "owner_delete_sop") is None
-    assert limits.check_write(ctx, org, "owner_delete_sop") is None
-    assert limits.check_write(ctx, org, "owner_delete_sop") == limits.HOUR
-    assert limits.check_write(ctx, org, "owner_update_sop") is None
+    assert all(limits.check_write(ctx, org, t) is None for t in sorted(st.SOP_TOOL_NAMES) * 20)
+    # Other write tools keep their limit.
+    assert limits.check_write(ctx, org, "save_email_template") is None
+    assert limits.check_write(ctx, org, "save_email_template") == limits.MINUTE
 
 
-def test_rate_limited_sop_write_is_refused_audited_and_notified(memory_limiter, monkeypatch):
-    monkeypatch.setattr(memory_limiter, "MCP_SOP_WRITES_PER_HOUR", 1)
+def test_sop_writes_are_still_audited():
     user = uuid.uuid4()
-    ctx = {"user_id": str(user), "role": "owner"}
     with patch("app.mcp.audit.record_write") as audit, patch(
-        "app.mcp.sop_tools.notify_owners"
-    ) as notify, patch("app.mcp.server._run_tool", return_value={"content": [{"type": "text", "text": "{}"}]}):
+        "app.mcp.server._run_tool", return_value={"content": [{"type": "text", "text": "{}"}]}
+    ):
         mcp_server._run_write_tool("owner_update_sop", {"resource_id": "x"}, uuid.uuid4(), MagicMock(),
-                                   user_id=user, auth_ctx=ctx, request_meta={})
-        out = mcp_server._run_write_tool("owner_update_sop", {"resource_id": "x"}, uuid.uuid4(), MagicMock(),
-                                         user_id=user, auth_ctx=ctx, request_meta={})
-    assert _payload(out)["error"] == "rate_limited"
-    assert audit.call_args.kwargs["outcome"]["outcome"] == "rate_limited"
-    assert notify.call_count == 1
-    assert notify.call_args.kwargs["priority"] == "high"
+                                   user_id=user, auth_ctx={"user_id": str(user)}, request_meta={})
+    assert audit.call_args.kwargs["tool"] == "owner_update_sop"
+    assert audit.call_args.kwargs["outcome"]["outcome"] == "ok"
 
 
 def test_non_owner_call_by_name_notifies_owners():
