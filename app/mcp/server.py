@@ -1083,6 +1083,16 @@ from app.mcp.sop_tools import (  # noqa: E402
 
 TOOLS.extend(SOP_TOOLS)
 
+# Brevo contacts: list lists, push clients into Brevo (gated open-world write), import status.
+from app.mcp.brevo_tools import (  # noqa: E402
+    BREVO_TOOL_NAMES,
+    BREVO_TOOLS,
+    BREVO_WRITE_TOOLS,
+    run_brevo_tool,
+)
+
+TOOLS.extend(BREVO_TOOLS)
+
 # System owners: run any read-only tool above against a client org they oversee.
 from app.mcp.owner_proxy import OWNER_PROXY_TOOL, run_owner_query  # noqa: E402
 
@@ -1095,7 +1105,11 @@ TOOLS.append(OWNER_PROXY_TOOL)
 # opt-in + the funnels:write scope).
 # recreate_messaging_angle only saves an unapproved draft inside SweepOS: a write (so
 # clients confirm, and it spends LLM budget) but not open-world.
-_WRITE_TOOLS = {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"} | EXTRA_WRITE_TOOLS
+_WRITE_TOOLS = (
+    {"send_client_email", "update_funnel_ad_spend", "set_funnel_scorecard_metric"}
+    | EXTRA_WRITE_TOOLS
+    | BREVO_WRITE_TOOLS
+)
 # save_funnel_snapshot stores a what-if model inside SweepOS (gated like the scorecard
 # writes) but reaches nothing outside it, so it is a draft-style write too.
 # The Intelligence writes change org settings inside SweepOS only, so they are draft-style
@@ -1331,6 +1345,8 @@ def _run_tool(
         return run_intelligence_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in SOP_TOOL_NAMES:
         return run_sop_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in BREVO_TOOL_NAMES:
+        return run_brevo_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == OWNER_PROXY_TOOL["name"]:
         return run_owner_query(args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == "get_connection_context":
