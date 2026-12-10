@@ -1024,8 +1024,48 @@ def sync_calendly_events(
         return 0
 
 
+# Columns the sync writes that arrived in later migrations (028, 029, 044).
+_CHECKIN_LATE_COLUMNS = frozenset(
+    {"no_show", "is_sales_call", "sale_closed", "event_type_id", "event_type_label"}
+)
+# Set once the schema is confirmed in this process, so later syncs skip the check entirely.
+_checkin_schema_ready = False
+
+
+def _client_check_ins_schema_present(db: Session) -> bool:
+    """True when the table, its later columns and its unique constraint all exist.
+
+    Reads the catalog only, so it takes no table lock. The DDL fallback below takes
+    an ACCESS EXCLUSIVE lock per statement even when IF NOT EXISTS makes it a no-op,
+    which queued every check-in read behind it on each sync.
+    """
+    cols = {
+        row[0]
+        for row in db.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'client_check_ins'"
+        ))
+    }
+    if not _CHECKIN_LATE_COLUMNS.issubset(cols):
+        return False
+    has_uq = db.execute(text(
+        "SELECT 1 FROM pg_constraint WHERE conname = 'uq_client_check_ins_event_org'"
+    )).first()
+    return has_uq is not None
+
+
 def _ensure_client_check_ins_table(db: Session) -> None:
     """Create client_check_ins table and add optional columns if missing (fallback when migrations not run)."""
+    global _checkin_schema_ready
+    if _checkin_schema_ready:
+        return
+    try:
+        if _client_check_ins_schema_present(db):
+            _checkin_schema_ready = True
+            return
+    except Exception as check_e:
+        db.rollback()
+        print(f"[CHECKIN SYNC] schema check failed, running DDL fallback: {check_e}")
     try:
         db.execute(text("""
             CREATE TABLE IF NOT EXISTS client_check_ins (

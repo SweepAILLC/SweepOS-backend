@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+import httpx
+
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -529,9 +531,12 @@ def sync_whop_incremental(db: Session, org_id: uuid.UUID, force_full: bool = Fal
     api_key = decrypt_token(token.access_token)
     from app.services import whop_client
 
-    updated_after: Optional[datetime] = None
+    # Incremental runs fetch payments created since the last sync. Whop no longer
+    # filters on updated_after, so status changes to older payments (refunds,
+    # disputes) arrive through the payment webhooks; force_full re-reads everything.
+    created_after: Optional[datetime] = None
     if not force_full and token.last_sync_at:
-        updated_after = token.last_sync_at - timedelta(seconds=SYNC_BUFFER_SECONDS)
+        created_after = token.last_sync_at - timedelta(seconds=SYNC_BUFFER_SECONDS)
 
     total_upserted = 0
     cursor: Optional[str] = None
@@ -542,13 +547,19 @@ def sync_whop_incremental(db: Session, org_id: uuid.UUID, force_full: bool = Fal
         pages += 1
         if pages > 500:
             break
-        rows, page_info = whop_client.list_payments_page(
-            api_key,
-            company_id,
-            first=100,
-            after=cursor,
-            updated_after=updated_after,
-        )
+        try:
+            rows, page_info = whop_client.list_payments_page(
+                api_key,
+                company_id,
+                first=100,
+                after=cursor,
+                created_after=created_after,
+            )
+        except (ValueError, httpx.HTTPError) as e:
+            # Keep pages already upserted; leave last_sync_at alone so the next run retries.
+            db.commit()
+            print(f"[WHOP SYNC] org={org_id} page={pages} failed: {e}")
+            return {"error": str(e)}
 
         for item in rows:
             if isinstance(item, dict):
@@ -574,5 +585,5 @@ def sync_whop_incremental(db: Session, org_id: uuid.UUID, force_full: bool = Fal
     return {
         "payments_upserted": total_upserted,
         "pages": pages,
-        "incremental": updated_after is not None,
+        "incremental": created_after is not None,
     }
