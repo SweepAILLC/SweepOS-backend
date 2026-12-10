@@ -16,6 +16,7 @@ token, so owner_proxy keeps them out of owner_query_organization.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +35,8 @@ MAX_CLIENTS = 50_000
 PREVIEW_SAMPLE = 5
 MAX_LIST_NAME = 120
 _FOLDER_NAME = "SweepOS"
+MAX_RETRIES = 3  # retries on Brevo 429 per request
+MAX_RETRY_WAIT = 10.0
 _STATES = [s.value for s in LifecycleState]
 
 BREVO_TOOLS: List[Dict[str, Any]] = [
@@ -124,11 +127,29 @@ class _BrevoError(Exception):
         self.status_code = status_code
 
 
+def _retry_wait(response: httpx.Response, attempt: int) -> float:
+    """Seconds to wait after a 429: Brevo's reset header when present, else 1, 2, 4 s."""
+    for name in ("retry-after", "x-sib-ratelimit-reset"):
+        try:
+            return min(max(float(response.headers[name]), 0.5), MAX_RETRY_WAIT)
+        except (KeyError, ValueError):
+            continue
+    return float(min(2**attempt, MAX_RETRY_WAIT))
+
+
 def _request(method: str, path: str, headers: Dict[str, str], **kwargs: Any) -> Dict[str, Any]:
-    try:
-        response = httpx.request(method, f"{BREVO_API}{path}", headers=headers, timeout=60.0, **kwargs)
-    except httpx.RequestError as exc:
-        raise _BrevoError(f"Network error contacting Brevo: {exc}") from exc
+    attempt = 0
+    while True:
+        try:
+            response = httpx.request(method, f"{BREVO_API}{path}", headers=headers, timeout=60.0, **kwargs)
+        except httpx.RequestError as exc:
+            raise _BrevoError(f"Network error contacting Brevo: {exc}") from exc
+        if response.status_code != 429 or attempt >= MAX_RETRIES:
+            break
+        wait = _retry_wait(response, attempt)
+        logger.info("brevo 429 on %s %s; retrying in %.1fs", method, path, wait)
+        time.sleep(wait)
+        attempt += 1
     if response.status_code >= 400:
         raise _BrevoError(
             f"Brevo HTTP {response.status_code}: {_brevo_message(response)}", response.status_code
@@ -282,7 +303,7 @@ def _sync_clients_to_brevo(
     else:
         target = {"list_id": None, "list_name": new_list_name, "new_list": True}
 
-    collected = _collect_contacts(db, org_id, states)
+    collected = dict(_collect_contacts(db, org_id, states))
     contacts = collected.pop("contacts")
     summary = {
         **target,

@@ -209,3 +209,50 @@ def test_collect_contacts_dedupes_and_skips_missing_email():
     ]
     assert out["skipped_no_email"] == 1 and out["skipped_duplicate_email"] == 1
     assert out["clients_matched"] == 4 and out["truncated"] is False
+
+
+# ---------------------------------------------------------------- rate limits
+def test_brevo_429_is_retried_with_reset_header():
+    responses = [
+        httpx.Response(429, headers={"x-sib-ratelimit-reset": "2"}, json={"message": "slow"}),
+        httpx.Response(429, json={"message": "slow"}),
+        httpx.Response(202, json={"processId": 5}),
+    ]
+    sleeps = []
+    with patch.object(bt.httpx, "request", side_effect=responses), patch.object(bt.time, "sleep", sleeps.append):
+        assert bt._request("POST", "/contacts/import", HEADERS, json={}) == {"processId": 5}
+    assert sleeps == [2.0, 2.0]  # reset header, then exponential fallback (2**1)
+
+
+def test_brevo_429_gives_up_after_max_retries():
+    sleeps = []
+    always = httpx.Response(429, headers={"retry-after": "999"}, json={"message": "slow"})
+    with patch.object(bt.httpx, "request", return_value=always), patch.object(bt.time, "sleep", sleeps.append):
+        with pytest.raises(bt._BrevoError) as exc:
+            bt._request("GET", "/contacts/lists", HEADERS)
+    assert exc.value.status_code == 429
+    assert sleeps == [bt.MAX_RETRY_WAIT] * bt.MAX_RETRIES  # capped wait
+
+
+def test_sync_is_rate_limited_as_an_mcp_write(brevo):
+    from app.mcp import limits
+
+    ctx = {"role": "admin", "user_id": str(uuid.uuid4())}
+    org = uuid.uuid4()
+    with patch.object(limits.settings, "MCP_WRITES_PER_MINUTE", 2), patch(
+        "app.mcp.audit.record_write"
+    ) as audit, patch.object(bt, "_collect_contacts", return_value=_contacts(1)):
+        outs = [
+            _payload(
+                mcp_server._handle_jsonrpc(
+                    {"id": i, "method": "tools/call",
+                     "params": {"name": "sync_clients_to_brevo", "arguments": {"list_id": 7}}},
+                    org, MagicMock(), user_id=None, auth_ctx=ctx,
+                )["result"]
+            )
+            for i in range(3)
+        ]
+    assert [o.get("preview") for o in outs[:2]] == [True, True]
+    assert outs[2]["error"] == "rate_limited"
+    assert audit.call_count == 3
+    assert len([c for c in brevo.calls if c[1] == "/contacts/lists"]) == 2  # 3rd never reached Brevo
