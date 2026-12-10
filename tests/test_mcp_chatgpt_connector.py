@@ -63,6 +63,7 @@ def test_only_email_send_scorecard_eod_and_transcribe_writes_are_not_read_only()
     writes = {t["name"] for t in TOOLS if not t["annotations"]["readOnlyHint"]}
     assert writes == {
         "send_client_email",
+        "sync_clients_to_brevo",  # pushes clients into the org's Brevo (owners/admins; preview first)
         "update_funnel_ad_spend",
         "set_funnel_scorecard_metric",
         "update_kpi_daily_entry",

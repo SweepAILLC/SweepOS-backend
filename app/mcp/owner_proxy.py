@@ -54,7 +54,14 @@ OWNER_PROXY_TOOL = {
 
 # get_intelligence_bank is the caller's own editing view; owners read a client's bank
 # with get_org_intelligence_profile.
-_NEVER = {"get_connection_context", "get_intelligence_bank", TOOL_NAME}
+# Brevo tools call the target org's Brevo account with its stored token.
+_NEVER = {
+    "get_connection_context",
+    "get_intelligence_bank",
+    "list_brevo_lists",
+    "get_brevo_import_status",
+    TOOL_NAME,
+}
 
 
 def proxy_tool_names() -> Set[str]:
