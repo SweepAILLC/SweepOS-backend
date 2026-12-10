@@ -16,6 +16,8 @@ from typing import Optional
 
 from app.db.session import SessionLocal
 
+from app.services import integration_health
+
 logger = logging.getLogger(__name__)
 
 # Skip a Whop org whose last sync/webhook is fresher than this.
@@ -109,6 +111,9 @@ def catchup_whop_for_all_orgs() -> dict[str, int]:
             if token is None:
                 skipped += 1
                 continue
+            if not integration_health.should_attempt(org_id, "whop"):
+                skipped += 1
+                continue
             last = max((t for t in (token.last_sync_at, token.last_webhook_processed_at) if t), default=None)
             if last and datetime.utcnow() - last < WHOP_FRESH_WINDOW:
                 skipped += 1
@@ -116,9 +121,11 @@ def catchup_whop_for_all_orgs() -> dict[str, int]:
             result = sync_whop_incremental(bg, org_id=org_id, force_full=False)
             if result.get("error"):
                 failed += 1
-                logger.warning("integration_catchup: whop sync failed org=%s error=%s", org_id, result.get("error"))
+                if not integration_health.record_failure(org_id, "whop", result.get("error")):
+                    logger.warning("integration_catchup: whop sync failed org=%s error=%s", org_id, result.get("error"))
             else:
                 synced += 1
+                integration_health.record_success(org_id, "whop")
         except Exception:
             failed += 1
             logger.exception("integration_catchup: whop sync failed org=%s", org_id)

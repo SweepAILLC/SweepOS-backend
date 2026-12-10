@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.services import integration_health
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,9 @@ def reconcile_fathom_webhooks_for_existing_orgs() -> dict[str, int]:
             skipped += 1
             continue
 
+        if not integration_health.should_attempt(org_id, "fathom", integration_health.CAPABILITY_WEBHOOKS):
+            skipped += 1
+            continue
         checked += 1
         result = register_fathom_webhook_for_org(str(org_id), force=False)
         if result.get("success") and result.get("skipped"):
@@ -193,11 +197,14 @@ def reconcile_fathom_webhooks_for_existing_orgs() -> dict[str, int]:
             registered += 1
         else:
             failed += 1
-            logger.warning(
-                "fathom_onboard: startup reconcile failed org=%s error=%s",
-                org_id,
-                result.get("error"),
-            )
+            if not integration_health.record_failure(
+                org_id, "fathom", result.get("error"), attempted=integration_health.CAPABILITY_WEBHOOKS
+            ):
+                logger.warning(
+                    "fathom_onboard: startup reconcile failed org=%s error=%s",
+                    org_id,
+                    result.get("error"),
+                )
 
     logger.info(
         "fathom_onboard: startup reconcile complete checked=%s registered=%s skipped=%s failed=%s",

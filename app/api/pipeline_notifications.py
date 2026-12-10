@@ -90,7 +90,7 @@ def _stage(client_state) -> Optional[str]:
 @router.get("", response_model=List[PipelineNotificationOut])
 def list_notifications(
     include_read: bool = Query(False),
-    category: Optional[str] = Query(None, description="pipeline | ads | funnel | payment | onboarding"),
+    category: Optional[str] = Query(None, description="pipeline | ads | funnel | payment | onboarding | integration"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

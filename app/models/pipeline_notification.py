@@ -24,8 +24,9 @@ class NotificationCategory:
     FUNNEL = "funnel"
     PAYMENT = "payment"
     ONBOARDING = "onboarding"
+    INTEGRATION = "integration"  # a connection the org has to reconnect
 
-    ALL = (PIPELINE, ADS, FUNNEL, PAYMENT, ONBOARDING)
+    ALL = (PIPELINE, ADS, FUNNEL, PAYMENT, ONBOARDING, INTEGRATION)
 
 
 class PipelineNotification(Base):

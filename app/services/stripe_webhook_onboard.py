@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.services import integration_health
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +352,9 @@ def reconcile_stripe_webhooks_for_existing_orgs() -> dict[str, int]:
 
     checked = registered = failed = skipped = 0
     for org_id in org_ids:
+        if not integration_health.should_attempt(org_id, "stripe", integration_health.CAPABILITY_WEBHOOKS):
+            skipped += 1
+            continue
         checked += 1
         result = ensure_stripe_webhook_for_org(org_id, force=False)
         if result.get("success") and result.get("skipped"):
@@ -359,11 +363,14 @@ def reconcile_stripe_webhooks_for_existing_orgs() -> dict[str, int]:
             registered += 1
         else:
             failed += 1
-            logger.warning(
-                "stripe_webhook_onboard: startup reconcile failed org=%s error=%s",
-                org_id,
-                result.get("error"),
-            )
+            if not integration_health.record_failure(
+                org_id, "stripe", result.get("error"), attempted=integration_health.CAPABILITY_WEBHOOKS
+            ):
+                logger.warning(
+                    "stripe_webhook_onboard: startup reconcile failed org=%s error=%s",
+                    org_id,
+                    result.get("error"),
+                )
 
     logger.info(
         "stripe_webhook_onboard: startup reconcile complete checked=%s registered=%s skipped=%s failed=%s",
@@ -415,6 +422,11 @@ def catchup_stripe_recent_for_all_orgs() -> dict[str, int]:
                 skipped += 1
                 continue
 
+            # Key rejected earlier (expired/revoked): wait for a reconnect or the daily re-test.
+            if not integration_health.should_attempt(org_id, "stripe"):
+                skipped += 1
+                continue
+
             # Avoid hammering Stripe right after a fresh webhook/sync.
             if token.last_webhook_processed_at and (
                 datetime.utcnow() - token.last_webhook_processed_at
@@ -428,12 +440,15 @@ def catchup_stripe_recent_for_all_orgs() -> dict[str, int]:
             result = sync_stripe_incremental(bg, org_id=org_id, force_full=False, sync_recent=True)
             if result.get("error"):
                 failed += 1
-                logger.warning(
-                    "stripe_webhook_onboard: catch-up sync failed org=%s error=%s",
-                    org_id,
-                    result.get("error"),
-                )
+                # A rejected key is logged once by integration_health; other errors every time.
+                if not integration_health.record_failure(org_id, "stripe", result.get("error")):
+                    logger.warning(
+                        "stripe_webhook_onboard: catch-up sync failed org=%s error=%s",
+                        org_id,
+                        result.get("error"),
+                    )
                 continue
+            integration_health.record_success(org_id, "stripe")
 
             try:
                 from app.services.stripe_treasury_sync import sync_treasury_transactions

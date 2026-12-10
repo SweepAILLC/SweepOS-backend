@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.encryption import decrypt_token, encrypt_token
+from app.services import integration_health
 from app.db.session import SessionLocal
 from app.models.oauth_token import OAuthProvider, OAuthToken
 
@@ -377,8 +378,11 @@ def reconcile_calendar_webhooks_for_existing_orgs() -> dict[str, int]:
 
     checked = registered = failed = skipped = 0
     for org_id, provider in tokens:
-        checked += 1
         prov = provider.value if hasattr(provider, "value") else str(provider)
+        if not integration_health.should_attempt(org_id, prov, integration_health.CAPABILITY_WEBHOOKS):
+            skipped += 1
+            continue
+        checked += 1
         result = ensure_calendar_webhook_for_org(org_id, prov, force=False)
         if result.get("success") and result.get("skipped"):
             skipped += 1
@@ -386,12 +390,15 @@ def reconcile_calendar_webhooks_for_existing_orgs() -> dict[str, int]:
             registered += 1
         else:
             failed += 1
-            LOG.warning(
-                "calendar_webhook_onboard: reconcile failed org=%s provider=%s error=%s",
-                org_id,
-                prov,
-                result.get("error"),
-            )
+            if not integration_health.record_failure(
+                org_id, prov, result.get("error"), attempted=integration_health.CAPABILITY_WEBHOOKS
+            ):
+                LOG.warning(
+                    "calendar_webhook_onboard: reconcile failed org=%s provider=%s error=%s",
+                    org_id,
+                    prov,
+                    result.get("error"),
+                )
     LOG.info(
         "calendar_webhook_onboard: reconcile checked=%s registered=%s skipped=%s failed=%s",
         checked,

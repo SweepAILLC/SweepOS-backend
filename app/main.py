@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents, integration_health
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -150,6 +150,7 @@ app.include_router(oauth.router, prefix="/oauth", tags=["oauth"])
 # Specific /integrations/fathom/* routes before the general integrations router.
 app.include_router(fathom_connections.router, prefix="/integrations/fathom", tags=["fathom-connections"])
 app.include_router(closeloop.router, prefix="/integrations/closeloop", tags=["closeloop"])
+app.include_router(integration_health.router, prefix="/integrations/connection-health", tags=["integration-health"])
 app.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 app.include_router(finances.router, prefix="/integrations/finances", tags=["finances"])
 app.include_router(whop.router, prefix="/integrations/whop", tags=["whop"])
@@ -162,6 +163,7 @@ app.include_router(calendar_webhooks.router, prefix="/webhooks", tags=["calendar
 app.include_router(ghl_webhooks.router, prefix="/webhooks", tags=["ghl-webhooks"])
 app.include_router(funnel_webhooks.router, prefix="/webhooks", tags=["funnel-webhooks"])
 app.include_router(client_roadmap.admin_router, prefix="/admin", tags=["client-roadmap"])
+app.include_router(integration_health.admin_router, prefix="/admin", tags=["integration-health"])
 app.include_router(admin.router, prefix="/admin", tags=["admin"])
 app.include_router(encryption.router, prefix="/admin", tags=["encryption"])
 app.include_router(email_ingestion.router, prefix="/webhooks", tags=["brevo-webhooks"])
