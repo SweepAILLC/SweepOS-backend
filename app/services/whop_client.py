@@ -4,7 +4,7 @@ See https://docs.whop.com/developer/api/getting-started
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -59,20 +59,30 @@ def list_payments_page(
     *,
     first: int = 50,
     after: Optional[str] = None,
-    updated_after: Optional[datetime] = None,
+    created_after: Optional[datetime] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     One page of payments. Returns (data_rows, page_info).
+
+    Filters on created_after: Whop API version 2026-09-02-1 dropped updated_after
+    (it now answers 400 "updated_after is not supported").
+
+    Raises ValueError carrying Whop's own error message when the API refuses.
     """
     params: Dict[str, Any] = {"account_id": company_id.strip(), "first": first}
     if after:
         params["after"] = after
-    if updated_after:
-        params["updated_after"] = updated_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    if created_after:
+        ts = created_after.replace(microsecond=0)
+        if ts.tzinfo is None:
+            # Callers pass naive UTC (datetime.utcnow); say so, or Whop reads it ambiguously.
+            ts = ts.replace(tzinfo=timezone.utc)
+        params["created_after"] = ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
     with httpx.Client(timeout=60.0) as client:
         r = client.get(f"{WHOP_API_BASE}/payments", headers=_headers(api_key), params=params)
-        r.raise_for_status()
+        if r.is_error:
+            raise ValueError(f"Whop payments list failed ({r.status_code}): {_whop_error_detail(r)}")
         body = r.json()
     data = body.get("data") or []
     page_info = body.get("page_info") or {}

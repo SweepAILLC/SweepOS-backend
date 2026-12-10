@@ -704,13 +704,14 @@ def ingest_event(
                     detail="Client not found"
                 )
         
-        # Check idempotency if key provided (event_metadata is PG json, not jsonb — cast for @>)
+        # Check idempotency if key provided. event_metadata is PG json, not jsonb; this
+        # exact expression is indexed by ix_events_org_idempotency_key (migration 137),
+        # so keep it in step with that index or the lookup falls back to a full scan.
         if event_data.idempotency_key:
             existing = db.query(Event).filter(
                 Event.org_id == org_id,
-                cast(Event.event_metadata, JSONB).contains(
-                    {"idempotency_key": event_data.idempotency_key}
-                ),
+                cast(Event.event_metadata, JSONB)["idempotency_key"].astext
+                == event_data.idempotency_key,
             ).first()
             if existing:
                 return EventResponse(event_id=existing.id, status="duplicate")
