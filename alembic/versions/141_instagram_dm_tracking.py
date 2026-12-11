@@ -88,6 +88,7 @@ def upgrade() -> None:
     )
       op.create_index("uq_instagram_conversations_org_thread", "instagram_conversations", ["org_id", "ig_thread_id"], unique=True)
     _index_if_missing(insp, "ix_instagram_conversations_org_last_inbound", "instagram_conversations", ["org_id", "last_inbound_at"])
+    _index_if_missing(insp, "ix_instagram_conversations_org_last_message", "instagram_conversations", ["org_id", "last_message_at"])
 
     if insp.has_table("instagram_dm_events"):
         _add_missing(insp, "instagram_dm_events", EVENT_ADDS)
@@ -123,6 +124,7 @@ def downgrade() -> None:
     op.drop_index("ix_instagram_dm_events_conversation_sent", table_name="instagram_dm_events")
     op.drop_index("uq_instagram_dm_events_org_message", table_name="instagram_dm_events")
     op.drop_table("instagram_dm_events")
+    op.drop_index("ix_instagram_conversations_org_last_message", table_name="instagram_conversations")
     op.drop_index("ix_instagram_conversations_org_last_inbound", table_name="instagram_conversations")
     op.drop_index("uq_instagram_conversations_org_thread", table_name="instagram_conversations")
     op.drop_table("instagram_conversations")
