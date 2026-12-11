@@ -279,3 +279,117 @@ def test_lead_without_contact_details(db):
     _event(db, org, c)
     f = F.leads_section(db, org.id, PERIOD, now=NOW).facts[0]
     assert (f.data["email"], f.data["phone"], f.data["instagram"]) == (None, None, None)
+
+
+# ----- Content (stubbed sources) ----------------------------------------------------------
+
+
+def _angle(name, score, organic=0, paid=0, **kw):
+    return {"id": str(uuid.uuid4()), "name": name, "overall_score": score, "organic_samples": organic,
+            "paid_samples": paid, "scored_at": "2026-12-08T10:00:00", **kw}
+
+
+@pytest.fixture()
+def content_env(monkeypatch):
+    from app.services import content_growth, messaging_matrix_service
+
+    env = {"matrix": True, "intel": True, "angles": [], "gallery": {}}
+    monkeypatch.setattr(F, "has_matrix_access", lambda db, org_id: env["matrix"])
+    monkeypatch.setattr(F, "marketing_intel_enabled", lambda db, org_id: env["intel"])
+    monkeypatch.setattr(messaging_matrix_service, "list_matrix",
+                        lambda db, org_id, **kw: {"angles": env["angles"], "tagged_items": 40})
+
+    def gallery(db, org_id, *, window, sort, tier, limit, **kw):
+        env.setdefault("windows", []).append(window)
+        return env["gallery"].get(tier, {"items": [], "ranked": 0})
+
+    monkeypatch.setattr(content_growth, "build_gallery", gallery)
+    return env
+
+
+def test_matrix_winners_need_samples_and_score(content_env):
+    content_env["angles"] = [
+        _angle("Proof stacking", 82, organic=3, paid=2, promise="Clients see results in 30 days",
+               awareness_stage="problem aware", persona="new coach"),
+        _angle("Lucky one-off", 95, organic=1),  # great score, one post: not a winner
+        _angle("Almost", 59.9, organic=4),
+        _angle("Flop", 31, paid=5),
+        _angle("Unscored", None, organic=9),
+    ]
+    s = F.content_section(None, ORG, now=NOW)
+    assert s.status == F.OK and s.extra["source"] == "matrix"
+    assert [f.data["name"] for f in s.facts] == ["Proof stacking", "Flop"]
+    win = s.facts[0]
+    assert win.id == "M1" and "Winning angle" in win.text and "over 5 posts and ads" in win.text
+    assert "problem aware" in win.text and "promise: Clients see results in 30 days" in win.text
+    assert s.facts[1].data["role"] == "weak"
+    assert "last refreshed 2026-12-08" in s.horizon.note and "days ago" not in s.horizon.note
+
+
+def test_matrix_without_winner_explains(content_env):
+    content_env["angles"] = [_angle("Almost", 59, organic=4), _angle("Thin", 90, organic=1)]
+    s = F.content_section(None, ORG, now=NOW)
+    assert s.status == F.INSUFFICIENT and "1 of 2 angles have enough samples" in s.reason
+
+
+def test_matrix_stale_scores_are_called_out(content_env):
+    content_env["angles"] = [_angle("Proof", 80, organic=3, scored_at="2026-10-01T00:00:00")]
+    s = F.content_section(None, ORG, now=NOW)
+    assert "70 days ago" in s.horizon.note
+
+
+def test_empty_matrix_falls_back_to_organic(content_env):
+    content_env["gallery"] = {
+        "top": {"ranked": 12, "items": [{"id": "p1", "rank": 1, "format_bucket": "reel", "posted_at": "2026-12-01T10:00:00",
+                                         "hook_text": "Stop posting daily", "views": 12000, "saved": 340, "shares": 51,
+                                         "engagement_rate_pct": 6.25, "permalink": "https://instagram.com/p/abc",
+                                         "growth": {"drove_growth": True}, "metrics_settled": False}]},
+        "under": {"ranked": 12, "items": [{"id": "p9", "rank": 12, "caption": "Monday vibes", "views": 300}]},
+    }
+    s = F.content_section(None, ORG, now=NOW)
+    assert s.status == F.OK and s.extra["source"] == "organic"
+    top, under = s.facts
+    assert top.id == "P1" and "rank 1 of 12" in top.text and "views 12,000" in top.text
+    assert "engagement 6.2%" in top.text or "engagement 6.3%" in top.text
+    assert "drove follower growth" in top.text and "metrics still settling" in top.text
+    assert "instagram.com" not in top.text and top.data["permalink"] == "https://instagram.com/p/abc"
+    assert under.data["role"] == "underperforming" and 'hook "Monday vibes"' in under.text
+    start, end = content_env["windows"][0]
+    assert (end - start).days == F.ORGANIC_DAYS
+
+
+def test_marketing_intel_off_hides_section(content_env):
+    content_env["matrix"] = False
+    content_env["intel"] = False
+    assert F.content_section(None, ORG, now=NOW).status == F.UNAVAILABLE
+
+
+def test_content_failure_degrades(monkeypatch, content_env):
+    from app.services import messaging_matrix_service
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(messaging_matrix_service, "list_matrix", boom)
+
+    class _Db:
+        def rollback(self):
+            pass
+
+    s = F.content_section(_Db(), ORG, now=NOW)
+    assert s.status == F.INSUFFICIENT and "could not be loaded" in s.reason
+
+
+@pg
+def test_organic_reasons_name_last_post_or_ask_to_connect(db, monkeypatch):
+    from app.models.instagram_media import InstagramMedia
+
+    monkeypatch.setattr(F, "has_matrix_access", lambda db, org_id: False)
+    monkeypatch.setattr(F, "marketing_intel_enabled", lambda db, org_id: True)
+    org = _org(db)
+    s = F.content_section(db, org.id, now=NOW)
+    assert s.status == F.INSUFFICIENT and "Connect Instagram" in s.reason
+    db.add(InstagramMedia(org_id=org.id, ig_media_id=uuid.uuid4().hex, posted_at=datetime(2026, 8, 13, 14, 0)))
+    db.flush()
+    s = F.content_section(db, org.id, now=NOW)
+    assert "0 Instagram posts in the last 28 days" in s.reason and "Aug 13, 2026" in s.reason

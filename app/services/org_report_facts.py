@@ -416,3 +416,197 @@ def leads_section(db: Session, org_id: uuid.UUID, period: Period, *, now=None) -
     if more > 0:
         horizon.note = f"{more} more in the pipeline board."
     return Section("leads", OK, horizon=horizon, facts=facts)
+
+
+# ----- Gates ------------------------------------------------------------------------------
+
+
+class _OrgScope:
+    """current_user stand-in for org-level tab checks: no user, so only org settings apply."""
+
+    def __init__(self, org_id: uuid.UUID):
+        self.id = None
+        self.org_id = org_id
+        self.selected_org_id = org_id
+        self.role = None
+
+
+def marketing_intel_enabled(db: Session, org_id: uuid.UUID) -> bool:
+    from app.api.deps import check_tab_access
+
+    try:
+        return bool(check_tab_access("content_studio", _OrgScope(org_id), db))
+    except Exception:
+        LOG.warning("org report: tab check failed for org %s", org_id)
+        _safe_rollback(db)
+        return False
+
+
+def has_matrix_access(db: Session, org_id: uuid.UUID) -> bool:
+    from app.services.messaging_matrix_service import org_has_matrix_access
+
+    try:
+        return bool(org_has_matrix_access(db, org_id))
+    except Exception:
+        _safe_rollback(db)
+        return False
+
+
+def _clip(text: Any, n: int) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+# ----- Content ----------------------------------------------------------------------------
+
+ANGLE_MIN_SAMPLES = 3  # posts + ads tagged with the angle before it can be called a winner
+ANGLE_WIN_SCORE = 60.0  # percentile vs the org's own content; 50 is average
+ANGLE_WEAK_SCORE = 40.0
+ANGLE_WINNERS_MAX = 4
+ANGLE_WEAK_MAX = 2
+ORGANIC_DAYS = 28
+ORGANIC_MIN_POSTS = 8
+ORGANIC_TOP_MAX = 3
+ORGANIC_UNDER_MAX = 2
+MATRIX_STALE_DAYS = 21
+
+
+def _angle_samples(a: Dict[str, Any]) -> int:
+    return int(a.get("organic_samples") or 0) + int(a.get("paid_samples") or 0)
+
+
+def _angle_fact(fid: str, a: Dict[str, Any], label: str) -> Fact:
+    parts = [f"{label} angle \"{_clip(a.get('name'), 80)}\""]
+    meta = [x for x in (a.get("awareness_stage"), a.get("persona"), a.get("hook_mechanic")) if x]
+    if meta:
+        parts.append("(" + ", ".join(_clip(x, 40) for x in meta) + ")")
+    score = a.get("overall_score")
+    parts.append(
+        f": overall {score:.0f}/100 over {_angle_samples(a)} posts and ads "
+        f"(organic {a.get('organic_samples') or 0}, paid {a.get('paid_samples') or 0})"
+    )
+    if a.get("promise"):
+        parts.append(f"; promise: {_clip(a['promise'], 140)}")
+    if a.get("description"):
+        parts.append(f"; about: {_clip(a['description'], 160)}")
+    return Fact(fid, "angle", " ".join(parts).replace(" :", ":"), {
+        "angle_id": a.get("id"), "name": a.get("name"), "score": score,
+        "samples": _angle_samples(a), "role": label.lower(),
+    })
+
+
+def _matrix_section(db: Session, org_id: uuid.UUID, now) -> Optional[Section]:
+    """None when the org has no scored angles yet, so the caller can fall back to organic."""
+    from app.services.messaging_matrix_service import list_matrix
+
+    data = list_matrix(db, org_id, min_samples=1, limit=200)
+    angles = [a for a in data.get("angles") or [] if a.get("overall_score") is not None]
+    if not angles:
+        return None
+    proven = [a for a in angles if _angle_samples(a) >= ANGLE_MIN_SAMPLES]
+    winners = [a for a in proven if a["overall_score"] >= ANGLE_WIN_SCORE][:ANGLE_WINNERS_MAX]
+    weak = sorted((a for a in proven if a["overall_score"] <= ANGLE_WEAK_SCORE),
+                  key=lambda a: a["overall_score"])[:ANGLE_WEAK_MAX]
+    ids = Ids("M")
+    facts = [_angle_fact(ids.next(), a, "Winning") for a in winners]
+    facts += [_angle_fact(ids.next(), a, "Weak") for a in weak]
+    scored = [a.get("scored_at") for a in angles if a.get("scored_at")]
+    horizon = Horizon(samples=int(data.get("tagged_items") or 0))
+    extra = {"source": "matrix", "link_path": "/?tab=content_studio&sub=content_engine&ce=matrix"}
+    if scored:
+        last = max(scored)[:10]
+        horizon.end = last
+        try:
+            age = (now.date() - date.fromisoformat(last)).days
+        except ValueError:
+            age = 0
+        note = f"Angle scores cover all {horizon.samples} tagged posts and ads, last refreshed {last}."
+        if age > MATRIX_STALE_DAYS:
+            note += f" That is {age} days ago; refresh the Messaging Matrix for current scores."
+        horizon.note = note
+    if not winners:
+        return Section("content", INSUFFICIENT, horizon=horizon, extra=extra, reason=(
+            f"No angle has won yet: a winner needs {ANGLE_MIN_SAMPLES} or more posts and ads and a score "
+            f"of {ANGLE_WIN_SCORE:.0f}+. {len(proven)} of {len(angles)} angles have enough samples."
+        ))
+    return Section("content", OK, horizon=horizon, facts=facts, extra=extra)
+
+
+def _post_fact(fid: str, p: Dict[str, Any], label: str, ranked: int) -> Fact:
+    when = (p.get("posted_at") or "")[:10]
+    bits = [f"{label} post (rank {p.get('rank')} of {ranked}, {p.get('format_bucket') or 'post'}, posted {when})"]
+    hook = p.get("hook_text") or p.get("caption")
+    if hook:
+        bits.append(f"hook \"{_clip(hook, 140)}\"")
+    nums = [f"{k} {p[k]:,}" for k in ("views", "saved", "shares", "comments") if isinstance(p.get(k), int)]
+    if p.get("engagement_rate_pct") is not None:
+        nums.append(f"engagement {float(p['engagement_rate_pct']):.1f}%")
+    if nums:
+        bits.append(", ".join(nums))
+    if p.get("hook_pattern"):
+        bits.append(f"hook pattern {p['hook_pattern']}")
+    if (p.get("growth") or {}).get("drove_growth"):
+        bits.append("drove follower growth")
+    if p.get("metrics_settled") is False:
+        bits.append("metrics still settling")
+    return Fact(fid, "post", "; ".join(bits), {
+        "post_id": p.get("id"), "permalink": p.get("permalink"), "rank": p.get("rank"), "role": label.lower(),
+        "hook": _clip(hook, 140) if hook else None,
+    })
+
+
+def _organic_section(db: Session, org_id: uuid.UUID, now) -> Section:
+    from app.services.content_growth import build_gallery
+
+    start = now - timedelta(days=ORGANIC_DAYS)
+    top = build_gallery(db, org_id, window=(start, now), sort="best", tier="top", limit=ORGANIC_TOP_MAX)
+    ranked = int(top.get("ranked") or 0)
+    horizon = Horizon(start=start.date().isoformat(), end=now.date().isoformat(), samples=ranked)
+    extra = {"source": "organic", "link_path": "/?tab=content_studio&sub=organic"}
+    if ranked < ORGANIC_MIN_POSTS:
+        from sqlalchemy import func
+
+        from app.models.instagram_media import InstagramMedia
+
+        total, last = db.query(func.count(InstagramMedia.id), func.max(InstagramMedia.posted_at)).filter(
+            InstagramMedia.org_id == org_id
+        ).one()
+        if not total:
+            reason = "Connect Instagram in Marketing Intel to get a content plan from your own posts."
+        else:
+            reason = (
+                f"{ranked} Instagram post{'s' if ranked != 1 else ''} in the last {ORGANIC_DAYS} days; "
+                f"comparing posts needs {ORGANIC_MIN_POSTS}."
+            )
+            if ranked == 0 and last is not None:
+                reason += f" Your last post was {fmt_day(last.date())}, {last.year}."
+        return Section("content", INSUFFICIENT, horizon=horizon, extra=extra, reason=reason)
+    under = build_gallery(db, org_id, window=(start, now), sort="worst", tier="under", limit=ORGANIC_UNDER_MAX)
+    ids = Ids("P")
+    facts = [_post_fact(ids.next(), p, "Top", ranked) for p in top.get("items") or []]
+    facts += [_post_fact(ids.next(), p, "Underperforming", ranked) for p in under.get("items") or []]
+    horizon.note = f"Ranked against your {ranked} posts from the last {ORGANIC_DAYS} days."
+    if not any(f.data["role"] == "top" for f in facts):
+        return Section("content", INSUFFICIENT, horizon=horizon, extra=extra,
+                       reason="No post stood out from the rest in the last 28 days.")
+    return Section("content", OK, horizon=horizon, facts=facts, extra=extra)
+
+
+def content_section(db: Session, org_id: uuid.UUID, *, now=None) -> Section:
+    """Consulting orgs: Messaging Matrix angles. Everyone else (or a matrix with no scores
+    yet): the organic post ranking. Hidden when Marketing Intel is off for the org."""
+    from datetime import datetime
+
+    now = now or datetime.utcnow()
+    try:
+        if has_matrix_access(db, org_id):
+            sec = _matrix_section(db, org_id, now)
+            if sec is not None:
+                return sec
+        if not marketing_intel_enabled(db, org_id):
+            return Section("content", UNAVAILABLE)
+        return _organic_section(db, org_id, now)
+    except Exception:
+        LOG.exception("org report: content facts failed for org %s", org_id)
+        _safe_rollback(db)
+        return Section("content", INSUFFICIENT, reason="Content data could not be loaded this week.")
