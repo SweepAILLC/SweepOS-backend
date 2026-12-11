@@ -158,6 +158,23 @@ def test_a_deleted_message_loses_its_stored_text(monkeypatch, db):
 
 
 @pg
+def test_a_delete_that_arrives_before_its_message_still_wins(monkeypatch, db):
+    from app.api import instagram_inbox as I
+    from tests.test_instagram_inbox import _client as inbox_client
+
+    org = _org(db)
+    deleted = {"sender": {"id": LEAD}, "recipient": {"id": IG}, "timestamp": 1765400100000,
+               "message": {"mid": "m1", "is_deleted": True}}
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [deleted]}]})
+    # Until a real message lands, the inbox does not show a ghost thread.
+    assert inbox_client(db, org.id).get("/instagram-dm/inbox/threads").json()["total"] == 0
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "my address is 1 Main St")]}]})
+    (e,) = _events(db, org)
+    assert e.text_encrypted is None and e.message_type == "deleted"
+    assert I  # module imported for the inbox client
+
+
+@pg
 def test_an_edited_message_keeps_only_the_latest_text(monkeypatch, db):
     from app.core.encryption import decrypt_token
 

@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -118,10 +119,42 @@ def upsert_conversation(
     return convo
 
 
-def _wipe_deleted(db: Session, org_id: uuid.UUID, mid: str) -> None:
-    db.query(InstagramDmEvent).filter(
+def _wipe_deleted(
+    db: Session, org_id: uuid.UUID, mid: str, *, participant_id: str, outbound: bool, sent_at: datetime
+) -> None:
+    updated = db.query(InstagramDmEvent).filter(
         InstagramDmEvent.org_id == org_id, InstagramDmEvent.raw_ig_message_id == mid[:255]
     ).update({"text_encrypted": None, "message_type": "deleted"}, synchronize_session=False)
+    if updated:
+        return
+    # Meta does not guarantee order: the delete can arrive before the message. Leave a
+    # tombstone under the same message id so the late original is dropped on arrival.
+    # A thread created here has no times yet, so the inbox hides it until a real message lands.
+    db.execute(
+        pg_insert(InstagramConversation.__table__)
+        .values(id=uuid.uuid4(), org_id=org_id, ig_thread_id=participant_id, ig_participant_id=participant_id)
+        .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
+    )
+    convo_id = db.execute(
+        select(InstagramConversation.id).where(
+            InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == participant_id
+        )
+    ).scalar_one()
+    db.execute(
+        pg_insert(InstagramDmEvent.__table__)
+        .values(
+            id=uuid.uuid4(),
+            org_id=org_id,
+            conversation_id=convo_id,
+            direction="outbound" if outbound else "inbound",
+            sent_by="business" if outbound else "lead",
+            sent_at=sent_at,
+            message_type="deleted",
+            text_encrypted=None,
+            raw_ig_message_id=mid[:255],
+        )
+        .on_conflict_do_nothing(index_elements=["org_id", "raw_ig_message_id"])
+    )
 
 
 def _apply_edit(db: Session, org_id: uuid.UUID, mid: str, text: Any) -> None:
@@ -174,7 +207,7 @@ def ingest_messaging_event(
     mid = message.get("mid")
     if mid and message.get("is_deleted"):
         # The lead deleted it on Instagram: drop our copy of the text too.
-        _wipe_deleted(db, org_id, str(mid))
+        _wipe_deleted(db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at)
         return None
     if not mid or message.get("is_unsupported"):
         return None

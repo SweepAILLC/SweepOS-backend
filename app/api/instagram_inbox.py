@@ -171,6 +171,8 @@ def list_threads(
         .outerjoin(last, last.c.conversation_id == InstagramConversation.id)
         .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
         .filter(InstagramConversation.org_id == org_id)
+        # A thread holding only a tombstone (a delete that beat its message) has no times yet.
+        .filter(InstagramConversation.last_message_at.isnot(None))
     )
     if filter == "awaiting_reply":
         query = query.filter(InstagramDmEvent.direction == "inbound")
