@@ -159,6 +159,9 @@ def _record_entries(entries: list) -> Tuple[List[uuid.UUID], int]:
             org_id = org_cache[ig_business_id]
             if org_id is None:
                 unresolved += 1
+                # Account id only (a business id, not message content): shows which
+                # account is delivering without a Sweep connection.
+                logger.info("instagram_dm webhook: no connected org for account %s", ig_business_id)
                 continue
             payload = {
                 "ig_business_id": ig_business_id,

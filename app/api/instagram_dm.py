@@ -224,6 +224,7 @@ def instagram_dm_callback(
         )
 
     if not pages:
+        logger.warning("instagram_dm callback org=%s: login granted no Pages", org_id)
         return RedirectResponse(
             url=_frontend_integrations_url(connected=False, error="no_pages"),
             status_code=303,
@@ -248,6 +249,11 @@ def instagram_dm_callback(
             break
 
     if not chosen or not ig_account:
+        logger.warning(
+            "instagram_dm callback org=%s: none of %d granted Pages has a linked Instagram account",
+            org_id,
+            len(pages),
+        )
         return RedirectResponse(
             url=_frontend_integrations_url(connected=False, error="no_linked_instagram_account"),
             status_code=303,
@@ -259,6 +265,7 @@ def instagram_dm_callback(
     ig_username = ig_account.get("username")
 
     if _owned_by_other_org(db, org_id, ig_business_id):
+        logger.warning("instagram_dm callback org=%s: account %s belongs to another org", org_id, ig_business_id)
         return RedirectResponse(
             url=_frontend_integrations_url(connected=False, error="account_connected_to_another_org"),
             status_code=303,
