@@ -226,7 +226,7 @@ def test_story_reply_deleted_and_non_message_items(db):
     assert ingest_messaging_event(db, org.id, IG, read) is None
     assert ingest_messaging_event(db, org.id, IG, {"sender": {}, "recipient": {"id": IG}}) is None
     # The delete of an unseen message leaves only a text-less tombstone.
-    evs = _events(db, org)
+    evs = sorted(_events(db, org), key=lambda e: e.raw_ig_message_id)
     assert [(e.raw_ig_message_id, e.message_type) for e in evs] == [("m1", "story_reply"), ("m2", "deleted")]
     assert evs[1].text_encrypted is None
 

@@ -211,6 +211,14 @@ def process_instagram_dm_inbox_payload(db: Session, org_id: uuid.UUID, payload: 
             failed += 1
             logger.exception("instagram_dm ingest failed org=%s", org_id)
     db.commit()
+    # Name new threads ("Instagram user" otherwise). Best effort: never fails the delivery.
+    try:
+        from app.services.instagram_dm_profiles import enrich_missing_usernames
+
+        enrich_missing_usernames(db, org_id)
+    except Exception:
+        db.rollback()
+        logger.warning("instagram_dm profile enrichment failed org=%s", org_id)
     if failed:
         raise RuntimeError(f"{failed} of {len(events)} messages failed to ingest")
 

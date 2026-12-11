@@ -25,6 +25,7 @@ CONVERSATION_ADDS = [
     sa.Column("ad_id", sa.String(64), nullable=True),
     sa.Column("referral_ref", sa.String(255), nullable=True),
     sa.Column("referral", JSONB, nullable=True),
+    sa.Column("profile_checked_at", sa.DateTime(timezone=True), nullable=True),
 ]
 EVENT_ADDS = [
     sa.Column("sent_by", sa.String(16), nullable=True),
@@ -73,6 +74,7 @@ def upgrade() -> None:
         sa.Column("ig_thread_id", sa.String(128), nullable=False),
         sa.Column("ig_participant_id", sa.String(128), nullable=True),
         sa.Column("participant_username", sa.String(255), nullable=True),
+        sa.Column("profile_checked_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("first_message_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_message_at", sa.DateTime(timezone=True), nullable=True),
         # Last message FROM the lead: Meta's 24-hour automated-reply window runs from here.

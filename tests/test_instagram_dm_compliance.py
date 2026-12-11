@@ -302,3 +302,79 @@ def test_webhook_subscription_asks_for_messages_referrals_and_standby_only(monke
     meta.subscribe_page_to_messaging("page1", "ptok")
     _, kw = rec.calls[0]
     assert kw["data"]["subscribed_fields"] == "messages,messaging_referral,standby"
+
+
+# --- Lead usernames (Instagram User Profile API) -----------------------------------
+
+
+def _connect_ig_login(db, org):
+    from app.core.encryption import encrypt_token
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.add(OAuthToken(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM, account_id=IG,
+                      access_token=encrypt_token("tok"), scope="username:biz|login_type:instagram_login|subscribed:1"))
+    db.flush()
+
+
+@pg
+def test_new_thread_gets_the_lead_username_once(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _connect_ig_login(db, org)
+    calls = []
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(P, "_lookup", lambda lt, igsid, tok: calls.append((lt, igsid)) or "lead_one")
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})
+    (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
+    assert c.participant_username == "lead_one" and calls == [("instagram_login", LEAD)]
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m2", "again")]}]})
+    assert len(calls) == 1  # named threads are not looked up again
+
+
+@pg
+def test_failed_lookup_keeps_the_message_and_waits_a_day(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _connect_ig_login(db, org)
+    calls = []
+
+    def boom(lt, igsid, tok):
+        calls.append(igsid)
+        raise RuntimeError("graph down")
+
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(P, "_lookup", boom)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m2", "hi")]}]})
+    assert len(_events(db, org)) == 2 and len(calls) == 1
+    (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
+    assert c.participant_username is None and c.profile_checked_at is not None
+
+
+@pg
+def test_rate_limit_stops_lookups(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _connect_ig_login(db, org)
+    monkeypatch.setattr(P, "_allowed", lambda org_id: False)
+    monkeypatch.setattr(P, "_lookup", lambda *a: pytest.fail("looked up while rate limited"))
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})
+    (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
+    assert c.participant_username is None and c.profile_checked_at is None
+
+
+def test_lookup_uses_the_api_matching_the_connection(monkeypatch):
+    from app.services import instagram_dm_profiles as P
+    from app.services import instagram_login_client as ig_login
+    from app.services import meta_graph_client as meta
+
+    seen = []
+    monkeypatch.setattr(ig_login, "_get", lambda path, params: seen.append(("ig", path, params["fields"])) or {"username": "a"})
+    monkeypatch.setattr(meta, "_get", lambda path, params: seen.append(("fb", path, params["fields"])) or {"name": "B"})
+    assert P._lookup("instagram_login", "s1", "t") == "a"
+    assert P._lookup("facebook_login_for_business", "s2", "t") == "B"
+    assert seen == [("ig", "s1", "name,username"), ("fb", "s2", "name,username")]

@@ -23,6 +23,8 @@ class InstagramConversation(Base):
     ig_thread_id = Column(String(128), nullable=False)
     ig_participant_id = Column(String(128), nullable=True)
     participant_username = Column(String(255), nullable=True)
+    # Last profile lookup attempt; a failed lookup is not retried for a day.
+    profile_checked_at = Column(DateTime(timezone=True), nullable=True)
     first_message_at = Column(DateTime(timezone=True), nullable=True)
     last_message_at = Column(DateTime(timezone=True), nullable=True)
     # Last message from the lead; Meta's 24-hour automated-reply window runs from here.
