@@ -44,9 +44,12 @@ from urllib.parse import urlencode
 
 import httpx
 
+from app.services.meta_graph_client import INBOX_WEBHOOK_FIELDS
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 _GRAPH_BASE = "https://graph.instagram.com"
 _OAUTH_AUTHORIZE_BASE = "https://www.instagram.com/oauth/authorize"
@@ -121,21 +124,37 @@ def _log_usage_headers(resp: httpx.Response) -> None:
 
 
 def _request(method: str, url: str, *, params: Dict[str, Any]) -> Dict[str, Any]:
+    from app.services.meta_graph_client import BUC_THROTTLE_CODES, THROTTLE_CODES, _json
+
+    params = dict(params)
+    headers: Dict[str, str] = {}
+    # Token-exchange endpoints take the token being exchanged as a parameter.
+    is_exchange = url.rstrip("/").endswith(("/access_token", "/refresh_access_token"))
+    token = None if is_exchange else params.pop("access_token", None)
+    if token:
+        # Header, not query string: tokens never appear in URLs or access logs.
+        headers["Authorization"] = f"Bearer {token}"
     attempt = 0
     while True:
         try:
-            resp = httpx.request(method, url, params=params, timeout=20.0)
+            if method == "GET":
+                resp = httpx.request(method, url, params=params, headers=headers, timeout=20.0)
+            else:
+                resp = httpx.request(method, url, data=params, headers=headers, timeout=20.0)
         except httpx.HTTPError as e:
-            raise InstagramLoginError(f"Instagram Graph API request failed: {e}") from e
+            raise InstagramLoginError(f"Instagram Graph API request failed: {type(e).__name__}") from e
 
         _log_usage_headers(resp)
-        data = resp.json() if resp.content else {}
+        data = _json(resp)
+        code = (data.get("error") or {}).get("code") if isinstance(data.get("error"), dict) else None
+        if code in BUC_THROTTLE_CODES:
+            raise InstagramLoginError(
+                "Instagram rate limit reached for this account; try again later.",
+                raw=data,
+                status_code=resp.status_code,
+            )
 
-        if resp.status_code == 429 or (
-            isinstance(data, dict)
-            and isinstance(data.get("error"), dict)
-            and data["error"].get("code") in (4, 17, 32, 613)
-        ):
+        if resp.status_code == 429 or code in THROTTLE_CODES:
             if attempt >= _max_retries():
                 err = (data.get("error") or {}) if isinstance(data, dict) else {}
                 raise InstagramLoginError(
@@ -252,17 +271,7 @@ def subscribe_to_webhooks(ig_user_id: str, access_token: str) -> Dict[str, Any]:
     the IG-scoped account itself must be subscribed, once, using its own
     token, or Meta will never deliver DM webhook events for it.
     """
-    subscribed_fields = ",".join(
-        [
-            "messages",
-            "messaging_postbacks",
-            "messaging_optins",
-            "messaging_referral",
-            "messaging_seen",
-            "message_reactions",
-            "messaging_handover",
-        ]
-    )
+    subscribed_fields = ",".join(INBOX_WEBHOOK_FIELDS)
     url = f"{_GRAPH_BASE}/{ig_user_id}/subscribed_apps"
     return _request(
         "POST", url, params={"subscribed_fields": subscribed_fields, "access_token": access_token}

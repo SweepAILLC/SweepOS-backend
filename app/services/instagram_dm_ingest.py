@@ -118,6 +118,22 @@ def upsert_conversation(
     return convo
 
 
+def _wipe_deleted(db: Session, org_id: uuid.UUID, mid: str) -> None:
+    db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id, InstagramDmEvent.raw_ig_message_id == mid[:255]
+    ).update({"text_encrypted": None, "message_type": "deleted"}, synchronize_session=False)
+
+
+def _apply_edit(db: Session, org_id: uuid.UUID, mid: str, text: Any) -> None:
+    """A sender edited a message: keep only the latest text (an edit of a message we never saw is ignored)."""
+    enc = encrypt_token(text[:MAX_TEXT_CHARS]) if isinstance(text, str) and text else None
+    db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id,
+        InstagramDmEvent.raw_ig_message_id == mid[:255],
+        InstagramDmEvent.message_type != "deleted",
+    ).update({"text_encrypted": enc}, synchronize_session=False)
+
+
 def ingest_messaging_event(
     db: Session,
     org_id: uuid.UUID,
@@ -139,6 +155,11 @@ def ingest_messaging_event(
         return None
     sent_at = _ts(messaging_event)
 
+    edit = messaging_event.get("message_edit")
+    if isinstance(edit, dict) and edit.get("mid"):
+        _apply_edit(db, org_id, str(edit["mid"]), edit.get("text"))
+        return None
+
     message = messaging_event.get("message")
     message = message if isinstance(message, dict) else None
     referral = _clean_referral((message or {}).get("referral") or messaging_event.get("referral"))
@@ -151,7 +172,11 @@ def ingest_messaging_event(
             )
         return None  # read receipts, reactions, postbacks: not a message
     mid = message.get("mid")
-    if not mid or message.get("is_deleted") or message.get("is_unsupported"):
+    if mid and message.get("is_deleted"):
+        # The lead deleted it on Instagram: drop our copy of the text too.
+        _wipe_deleted(db, org_id, str(mid))
+        return None
+    if not mid or message.get("is_unsupported"):
         return None
 
     convo = upsert_conversation(

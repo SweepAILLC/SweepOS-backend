@@ -1,24 +1,34 @@
 """Meta webhook for Instagram DMs (object=instagram, field=messages).
 
 Set this one URL in the Meta dashboard (App → Webhooks → Instagram):
-  Callback URL: {BACKEND_PUBLIC_URL}/webhooks/instagram-dm   (fields: messages, messaging_referral)
+  Callback URL: {BACKEND_PUBLIC_URL}/webhooks/instagram-dm
+  Fields: messages, messaging_referral, standby
   Verify token: META_WEBHOOK_VERIFY_TOKEN (whatever you set in backend/.env)
+
+Meta's delivery rules this follows: answer 200 within 5 seconds, or Meta retries and,
+after an hour of failures, unsubscribes the account. Deliveries can repeat, arrive out
+of order and batch many events. So each verified entry is written to the durable
+webhook inbox (encrypted, idempotent), the request is answered at once, and the
+messages are ingested after the response; the worker retries anything that fails.
 
 One app-level callback, not per-org (unlike Fathom's per-org URL) — the org is
 resolved per event from the IG-scoped business account id in entry['id'].
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import uuid
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.encryption import decrypt_token, encrypt_token
 from app.db.session import SessionLocal
 from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.services import meta_graph_client as meta
@@ -27,7 +37,12 @@ from app.services.instagram_dm_ingest import ingest_messaging_event
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+# Meta batches up to 1,000 updates per delivery; a 413 would make it retry forever.
+_MAX_WEBHOOK_BODY_BYTES = 8 * 1024 * 1024
+PROVIDER = "instagram_dm"
+# entry keys that carry message events: `messaging` when we are the primary app,
+# `standby` when another app (SWEEP Setter / CloseLoop) holds the thread.
+_EVENT_KEYS = ("messaging", "standby")
 
 
 @router.get("/instagram-dm")
@@ -38,7 +53,8 @@ def verify_instagram_dm_webhook(
 ):
     """Meta's one-time GET handshake when you click "Verify and save" in the dashboard."""
     expected = (getattr(settings, "META_WEBHOOK_VERIFY_TOKEN", None) or "").strip()
-    if hub_mode == "subscribe" and expected and hub_verify_token == expected and hub_challenge:
+    token_ok = bool(expected) and hmac.compare_digest((hub_verify_token or "").encode(), expected.encode())
+    if hub_mode == "subscribe" and token_ok and hub_challenge:
         return Response(content=hub_challenge, media_type="text/plain")
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Webhook verification failed")
 
@@ -62,12 +78,40 @@ def _resolve_org_id(db: Session, ig_business_id: str) -> Optional[uuid.UUID]:
     return next(iter(org_ids))
 
 
-@router.post("/instagram-dm")
-async def receive_instagram_dm_webhook(request: Request):
-    raw_body = await request.body()
-    if len(raw_body) > _MAX_WEBHOOK_BODY_BYTES:
+async def _read_capped(request: Request) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > _MAX_WEBHOOK_BODY_BYTES:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Payload too large")
+    chunks: List[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > _MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Payload too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
+
+def _entry_events(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for key in _EVENT_KEYS:
+        items = entry.get(key)
+        if isinstance(items, list):
+            out.extend(e for e in items if isinstance(e, dict))
+    return out
+
+
+def _entry_event_id(ig_business_id: str, events: List[Dict[str, Any]]) -> str:
+    """Same entry redelivered gives the same id, so a Meta retry is one inbox row."""
+    digest = hashlib.sha256(json.dumps(events, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return f"{ig_business_id}:{digest[:48]}"
+
+
+@router.post("/instagram-dm")
+async def receive_instagram_dm_webhook(request: Request, background: BackgroundTasks):
+    raw_body = await _read_capped(request)
+
+    # Raw bytes as received: Meta signs its escaped-unicode payload, which is what arrives.
     signature = request.headers.get("x-hub-signature-256")
     if not meta.verify_webhook_signature(raw_body, signature):
         logger.warning("instagram_dm webhook signature mismatch")
@@ -78,56 +122,119 @@ async def receive_instagram_dm_webhook(request: Request):
     except Exception:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON")
 
-    if body.get("object") != "instagram":
-        # Not ours (Meta uses this same app-level callback shape for other products).
+    if not isinstance(body, dict) or body.get("object") != "instagram":
+        # Not ours: acknowledge so Meta does not keep retrying it.
         return {"ok": True, "skipped": True}
 
     entries = body.get("entry")
     if not isinstance(entries, list):
         return {"ok": True, "skipped": True, "reason": "no_entries"}
 
-    # DB work runs in the thread pool so a slow database never blocks the event loop.
-    processed, skipped_unresolved_org = await run_in_threadpool(_ingest_entries, entries)
-    if skipped_unresolved_org:
-        logger.warning(
-            "instagram_dm webhook: %d entries had no matching connected org", skipped_unresolved_org
-        )
-    return {"ok": True, "processed": processed, "unresolved_org": skipped_unresolved_org}
+    row_ids, unresolved = await run_in_threadpool(_record_entries, entries)
+    if unresolved:
+        logger.warning("instagram_dm webhook: %d entries had no matching connected org", unresolved)
+    if row_ids:
+        background.add_task(run_in_threadpool, _process_rows, row_ids)
+    return {"ok": True, "queued": len(row_ids), "unresolved_org": unresolved}
 
 
-def _ingest_entries(entries: list) -> tuple[int, int]:
+def _record_entries(entries: list) -> Tuple[List[uuid.UUID], int]:
+    """Write each entry to the durable inbox. Fails as a whole (500, Meta retries) if the DB is down."""
+    from app.services.inbound_webhook_inbox import record_inbound_event
+
     db = SessionLocal()
-    processed = 0
-    skipped_unresolved_org = 0
+    row_ids: List[uuid.UUID] = []
+    unresolved = 0
+    org_cache: Dict[str, Optional[uuid.UUID]] = {}
     try:
         for entry in entries:
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or not entry.get("id"):
                 continue
-            ig_business_id = entry.get("id")
-            messaging = entry.get("messaging")
-            if not ig_business_id or not isinstance(messaging, list):
+            ig_business_id = str(entry["id"])
+            events = _entry_events(entry)
+            if not events:
                 continue
-            org_id = _resolve_org_id(db, str(ig_business_id))
+            if ig_business_id not in org_cache:
+                org_cache[ig_business_id] = _resolve_org_id(db, ig_business_id)
+            org_id = org_cache[ig_business_id]
             if org_id is None:
-                skipped_unresolved_org += 1
+                unresolved += 1
                 continue
-            for messaging_event in messaging:
-                if not isinstance(messaging_event, dict):
-                    continue
-                # One savepoint per item: a bad item never undoes the rest of the delivery.
-                try:
-                    with db.begin_nested():
-                        result = ingest_messaging_event(db, org_id, str(ig_business_id), messaging_event)
-                    if result is not None:
-                        processed += 1
-                except Exception:
-                    logger.exception("instagram_dm webhook: ingest failed org=%s", org_id)
-        db.commit()
+            payload = {
+                "ig_business_id": ig_business_id,
+                # Message text is PII: the inbox row holds it encrypted only.
+                "enc": encrypt_token(json.dumps(events, separators=(",", ":"))),
+            }
+            row, is_new = record_inbound_event(
+                db,
+                org_id=org_id,
+                provider=PROVIDER,
+                event_id=_entry_event_id(ig_business_id, events),
+                event_type="messaging",
+                payload=payload,
+            )
+            if is_new or row.status != "done":
+                row_ids.append(row.id)
+    except HTTPException:
+        raise
     except Exception:
-        # 500 makes Meta retry the delivery; ingest is idempotent, so a retry is safe.
-        logger.exception("instagram_dm webhook: unhandled failure")
+        logger.exception("instagram_dm webhook: could not record delivery")
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Ingest failed")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not record delivery")
     finally:
         db.close()
-    return processed, skipped_unresolved_org
+    return row_ids, unresolved
+
+
+def process_instagram_dm_inbox_payload(db: Session, org_id: uuid.UUID, payload: Dict[str, Any]) -> None:
+    """Ingest one recorded entry. Used right after the response and by the worker's retry flush.
+
+    Each message gets its own savepoint; if any fail, the row raises after the rest are
+    saved, so the worker retries it (ingest is idempotent per message id).
+    """
+    ig_business_id = str(payload.get("ig_business_id") or "")
+    enc = payload.get("enc")
+    if not ig_business_id or not enc:
+        return
+    events = json.loads(decrypt_token(enc))
+    # Oldest first, since Meta does not guarantee delivery order.
+    events.sort(key=lambda e: e.get("timestamp") or 0)
+    failed = 0
+    for messaging_event in events:
+        try:
+            with db.begin_nested():
+                ingest_messaging_event(db, org_id, ig_business_id, messaging_event)
+        except Exception:
+            failed += 1
+            logger.exception("instagram_dm ingest failed org=%s", org_id)
+    db.commit()
+    if failed:
+        raise RuntimeError(f"{failed} of {len(events)} messages failed to ingest")
+
+
+def _process_rows(row_ids: List[uuid.UUID]) -> None:
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+    from app.services.inbound_webhook_inbox import process_recorded_event
+
+    db = SessionLocal()
+    try:
+        for row_id in row_ids:
+            row = (
+                db.query(InboundWebhookEvent)
+                .filter(InboundWebhookEvent.id == row_id, InboundWebhookEvent.provider == PROVIDER)
+                .with_for_update(skip_locked=True)
+                .first()
+            )
+            if row is None or row.status == "done":
+                db.rollback()
+                continue
+            if process_recorded_event(db, row, process_instagram_dm_inbox_payload):
+                # Processed: the encrypted copy is no longer needed.
+                row.payload = {"purged": True}
+                db.commit()
+    except Exception:
+        # The rows stay pending; the worker's inbox flush retries them.
+        logger.exception("instagram_dm webhook: post-response processing failed")
+        db.rollback()
+    finally:
+        db.close()

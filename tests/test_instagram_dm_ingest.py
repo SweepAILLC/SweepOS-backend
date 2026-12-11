@@ -54,12 +54,12 @@ def test_signature_accepts_only_a_matching_hmac(monkeypatch):
     assert not meta.verify_webhook_signature(body, "sha1=abc")
 
 
-def test_production_without_app_secret_rejects_every_delivery(monkeypatch):
+def test_without_app_secret_every_delivery_is_rejected_in_any_environment(monkeypatch):
     monkeypatch.setattr(settings, "META_APP_SECRET", None)
-    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
-    assert not meta.verify_webhook_signature(b"{}", None)
-    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
-    assert meta.verify_webhook_signature(b"{}", None)
+    for env in ("production", "development", ""):
+        monkeypatch.setattr(settings, "ENVIRONMENT", env)
+        assert not meta.verify_webhook_signature(b"{}", None)
+        assert not meta.verify_webhook_signature(b"{}", "sha256=" + "0" * 64)
 
 
 def _client():
@@ -257,7 +257,7 @@ def test_webhook_routes_by_account_and_drops_unknown_or_shared_accounts(monkeypa
         {"id": "SHARED", "messaging": [_msg("y1", recipient="SHARED")]},
     ]})
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "processed": 2, "unresolved_org": 2}
+    assert r.json() == {"ok": True, "queued": 1, "unresolved_org": 2}
     assert [e.raw_ig_message_id for e in _events(db, org)] == ["m1", "m2"]
 
 
@@ -274,10 +274,18 @@ def test_one_bad_item_does_not_lose_the_rest_of_the_delivery(monkeypatch, db):
         return real(db_, org_id, ig, item)
 
     monkeypatch.setattr(W, "ingest_messaging_event", flaky)
+    # The processor commits the good items before raising; here commit is a flush, so keep
+    # the inbox's rollback from undoing the test transaction (in prod it undoes nothing saved).
+    monkeypatch.setattr(db, "rollback", lambda: None)
     r = _post(monkeypatch, db, {"object": "instagram", "entry": [
         {"id": IG, "messaging": [_msg("m1"), _msg("boom"), _msg("m2", ts=1765400060000)]}]})
-    assert r.status_code == 200 and r.json()["processed"] == 2
+    assert r.status_code == 200 and r.json()["queued"] == 1
     assert [e.raw_ig_message_id for e in _events(db, org)] == ["m1", "m2"]
+    # The failed item keeps the inbox row pending, so the worker retries it.
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+
+    (row,) = db.query(InboundWebhookEvent).filter(InboundWebhookEvent.org_id == org.id).all()
+    assert row.status == "pending" and row.attempts == 1 and row.next_attempt_at is not None
 
 
 @pg

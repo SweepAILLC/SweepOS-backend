@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -22,6 +23,8 @@ import httpx
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+# httpx logs every request URL at INFO; keep it quiet so nothing Graph-related lands in logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 _GRAPH_BASE = "https://graph.facebook.com"
 
@@ -30,6 +33,27 @@ class MetaGraphError(Exception):
     def __init__(self, message: str, *, raw: Any = None):
         super().__init__(message)
         self.raw = raw
+
+
+class MetaRateLimitError(MetaGraphError):
+    """Meta throttled the call. `retry_after_seconds` is Meta's estimate when it gave one."""
+
+    def __init__(self, message: str, *, raw: Any = None, retry_after_seconds: Optional[float] = None):
+        super().__init__(message, raw=raw)
+        self.retry_after_seconds = retry_after_seconds
+
+
+# Short app/user throttles: worth one quick retry.
+THROTTLE_CODES = {4, 17, 32, 613}
+# Business Use Case limits (Instagram 80002, Messenger 80006, Page 80001, ...): access
+# comes back in minutes, so stop and report instead of retrying.
+BUC_THROTTLE_CODES = {80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009, 80014}
+_MAX_RETRY_SLEEP_SEC = 5.0
+
+# Webhook fields the inbox reads. `standby` carries the messages when another app
+# (the org's SWEEP Setter / CloseLoop) is the primary responder under Meta's
+# Handover Protocol; without it those orgs would see an empty inbox.
+INBOX_WEBHOOK_FIELDS = ("messages", "messaging_referral", "standby")
 
 
 def _graph_version() -> str:
@@ -50,33 +74,20 @@ def _require_app_credentials() -> tuple[str, str]:
 def build_oauth_dialog_url(*, redirect_uri: str, state: str) -> str:
     """Facebook Login for Business dialog URL. `state` carries the org_id.
 
-    Requests a broad permission set up front (not just DM messaging) so this
-    one connection can also cover future content-publishing/insights/comments
-    features — the intent being this eventually replaces the Composio-managed
-    Instagram connection in instagram.py, not just the DM tracking use case.
-    Meta's dialog silently drops any scope not added to the app's own
-    Permissions and features page, so this is safe to request as a superset.
+    Scopes cover DM reading, content/insights (replacing Composio) and the Page
+    subscription; nothing for sending, ads or commerce.
     """
     app_id, _ = _require_app_credentials()
+    # Only what the inbox and content sync use. App Review rejects permissions the
+    # app does not visibly use, and fewer grants mean less exposure if a token leaks.
     scopes = [
         "instagram_basic",
         "instagram_manage_messages",
+        "instagram_manage_insights",
         "pages_show_list",
-        "pages_messaging",
         "pages_manage_metadata",
         "pages_read_engagement",
         "business_management",
-        "ads_management",
-        "catalog_management",
-        "instagram_content_publishing",
-        "instagram_manage_comments",
-        "instagram_manage_insights",
-        "instagram_manage_events",
-        "instagram_manage_upcoming_events",
-        "instagram_shopping_tag_products",
-        "instagram_branded_content_brand",
-        "instagram_branded_content_creator",
-        "instagram_branded_content_ads_brand",
     ]
     params = {
         "client_id": app_id,
@@ -88,32 +99,93 @@ def build_oauth_dialog_url(*, redirect_uri: str, state: str) -> str:
     return f"https://www.facebook.com/{_graph_version()}/dialog/oauth?{urlencode(params)}"
 
 
-def _get(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    url = f"{_GRAPH_BASE}/{_graph_version()}/{path.lstrip('/')}"
+def appsecret_proof(access_token: str) -> Optional[str]:
+    """HMAC of the token with the app secret, so a leaked token alone cannot call Graph for us."""
+    secret = (getattr(settings, "META_APP_SECRET", None) or "").strip()
+    if not secret or not access_token:
+        return None
+    return hmac.new(secret.encode(), access_token.encode(), hashlib.sha256).hexdigest()
+
+
+def _json(resp: httpx.Response) -> Dict[str, Any]:
+    if not resp.content:
+        return {}
     try:
-        resp = httpx.get(url, params=params, timeout=20.0)
-    except httpx.HTTPError as e:
-        raise MetaGraphError(f"Meta Graph API request failed: {e}") from e
-    data = resp.json() if resp.content else {}
-    if resp.status_code >= 400:
-        err = data.get("error") if isinstance(data, dict) else None
-        msg = (err or {}).get("message") if isinstance(err, dict) else str(data)
-        raise MetaGraphError(f"Meta Graph API error: {msg}", raw=data)
-    return data
+        data = resp.json()
+    except ValueError:
+        # Meta occasionally answers with an HTML error page (5xx at the edge).
+        return {"error": {"message": f"non-JSON response (HTTP {resp.status_code})"}}
+    return data if isinstance(data, dict) else {"data": data}
+
+
+def _regain_seconds(resp: httpx.Response) -> Optional[float]:
+    """Minutes-to-regain from X-Business-Use-Case-Usage, as seconds."""
+    raw = resp.headers.get("x-business-use-case-usage")
+    if not raw:
+        return None
+    try:
+        import json
+
+        parsed = json.loads(raw)
+        mins = [
+            float(item.get("estimated_time_to_regain_access") or 0)
+            for items in (parsed.values() if isinstance(parsed, dict) else [])
+            for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict)
+        ]
+    except Exception:
+        return None
+    return max(mins) * 60 if mins else None
+
+
+def _request(method: str, path: str, params: Dict[str, Any], *, retries: int = 1) -> Dict[str, Any]:
+    url = f"{_GRAPH_BASE}/{_graph_version()}/{path.lstrip('/')}"
+    params = dict(params)
+    headers: Dict[str, str] = {}
+    token = params.pop("access_token", None)
+    if token:
+        # Token in the header, not the URL, so it never shows in proxy or access logs.
+        headers["Authorization"] = f"Bearer {token}"
+        proof = appsecret_proof(token)
+        if proof:
+            params["appsecret_proof"] = proof
+    attempt = 0
+    while True:
+        try:
+            if method == "GET":
+                resp = httpx.get(url, params=params, headers=headers, timeout=20.0)
+            else:
+                # Form body for writes: secrets and codes stay out of the URL.
+                resp = httpx.post(url, data=params, headers=headers, timeout=20.0)
+        except httpx.HTTPError as e:
+            raise MetaGraphError(f"Meta Graph API request failed: {type(e).__name__}") from e
+        data = _json(resp)
+        err = data.get("error") if isinstance(data.get("error"), dict) else None
+        code = err.get("code") if err else None
+        if code in BUC_THROTTLE_CODES:
+            raise MetaRateLimitError(
+                "Meta rate limit reached for this account; try again later.",
+                raw=data,
+                retry_after_seconds=_regain_seconds(resp),
+            )
+        if resp.status_code == 429 or code in THROTTLE_CODES:
+            if attempt >= retries:
+                raise MetaRateLimitError("Meta rate limit reached; try again later.", raw=data)
+            attempt += 1
+            time.sleep(min(_MAX_RETRY_SLEEP_SEC, 1.0 * attempt))
+            continue
+        if resp.status_code >= 400 or err:
+            msg = (err or {}).get("message") or f"HTTP {resp.status_code}"
+            raise MetaGraphError(f"Meta Graph API error: {msg}", raw=data)
+        return data
+
+
+def _get(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    return _request("GET", path, params)
 
 
 def _post(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    url = f"{_GRAPH_BASE}/{_graph_version()}/{path.lstrip('/')}"
-    try:
-        resp = httpx.post(url, params=params, timeout=20.0)
-    except httpx.HTTPError as e:
-        raise MetaGraphError(f"Meta Graph API request failed: {e}") from e
-    data = resp.json() if resp.content else {}
-    if resp.status_code >= 400:
-        err = data.get("error") if isinstance(data, dict) else None
-        msg = (err or {}).get("message") if isinstance(err, dict) else str(data)
-        raise MetaGraphError(f"Meta Graph API error: {msg}", raw=data)
-    return data
+    return _request("POST", path, params)
 
 
 def exchange_code_for_user_token(*, code: str, redirect_uri: str) -> str:
@@ -176,17 +248,7 @@ def subscribe_page_to_messaging(page_id: str, page_token: str) -> Dict[str, Any]
     Required once per Page before Meta will deliver any DM webhook events to
     the app's callback URL (configured separately in the Meta dashboard).
     """
-    subscribed_fields = ",".join(
-        [
-            "messages",
-            "messaging_postbacks",
-            "messaging_optins",
-            "messaging_referral",
-            "messaging_seen",
-            "message_reactions",
-            "messaging_handover",
-        ]
-    )
+    subscribed_fields = ",".join(INBOX_WEBHOOK_FIELDS)
     return _post(
         f"{page_id}/subscribed_apps",
         {"subscribed_fields": subscribed_fields, "access_token": page_token},
@@ -197,12 +259,10 @@ def verify_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -
     """Verify Meta's `X-Hub-Signature-256: sha256=<hmac>` header against the raw body."""
     app_secret = (getattr(settings, "META_APP_SECRET", None) or "").strip()
     if not app_secret:
-        # Production never accepts an unsigned delivery; local dev may run without the secret.
-        if (getattr(settings, "ENVIRONMENT", "") or "").lower() == "production":
-            logger.error("META_APP_SECRET unset in production: rejecting webhook")
-            return False
-        logger.warning("META_APP_SECRET unset: skipping webhook signature verification (dev only)")
-        return True
+        # Fail closed everywhere: ENVIRONMENT defaults to "development", so an
+        # environment check could silently accept unsigned deliveries in production.
+        logger.error("META_APP_SECRET unset: rejecting Instagram webhook delivery")
+        return False
     if not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
