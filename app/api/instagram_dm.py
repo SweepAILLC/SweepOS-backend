@@ -54,6 +54,8 @@ class StatusResponse(BaseModel):
     # False when subscribing the Page to webhooks failed at connect, or Meta later dropped
     # it (after an hour of failed deliveries); POST /resubscribe fixes it.
     webhook_subscribed: Optional[bool] = None
+    # True when the Instagram app id/secret are set, so "Connect with Instagram" can work.
+    instagram_login_available: bool = False
     message: Optional[str] = None
 
 
@@ -99,6 +101,12 @@ def _frontend_integrations_url(*, connected: bool = False, error: Optional[str] 
 
 def _configured() -> bool:
     return bool((settings.META_APP_ID or "").strip() and (settings.META_APP_SECRET or "").strip())
+
+
+def _instagram_login_configured() -> bool:
+    """Instagram Login needs the Instagram app id/secret from the Instagram API use case;
+    the Meta app id is a different app and its dialog would reject the login."""
+    return bool((settings.INSTAGRAM_APP_ID or "").strip() and (settings.INSTAGRAM_APP_SECRET or "").strip())
 
 
 def _ig_access_token_bootstrap_configured() -> bool:
@@ -161,6 +169,20 @@ def _subscribe(page_id: str, page_token: str) -> bool:
     except meta.MetaGraphError:
         # The connection is still stored; /status shows it and /resubscribe retries.
         logger.warning("instagram_dm: subscribing page to webhooks failed")
+        return False
+
+
+def _ig_login_scope_string(*, username: Optional[str], subscribed: bool) -> str:
+    return f"username:{username or ''}|login_type:instagram_login|subscribed:{'1' if subscribed else '0'}"
+
+
+def _subscribe_ig_login(ig_user_id: str, token: str) -> bool:
+    try:
+        ig_login.subscribe_to_webhooks(ig_user_id, token)
+        return True
+    except ig_login.InstagramLoginError as e:
+        # The connection is still stored; /status shows it and /resubscribe retries.
+        logger.warning("instagram_login: subscribing account to webhooks failed: %s", e)
         return False
 
 
@@ -306,10 +328,10 @@ def connect_instagram_login(
     This is the login path actually in use (see module docstring); /connect
     above is Facebook Login for Business, kept for a future rollout.
     """
-    if not _configured():
+    if not _instagram_login_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="META_APP_ID / META_APP_SECRET are not configured on the server.",
+            detail="INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET are not configured on the server.",
         )
     org_id = _org_id(current_user)
     url = ig_login.build_authorize_url(redirect_uri=_instagram_login_callback_url(), state=sign_oauth_state(org_id))
@@ -378,15 +400,10 @@ def instagram_login_callback(
             status_code=303,
         )
 
-    try:
-        ig_login.subscribe_to_webhooks(str(ig_user_id), token_to_store)
-    except ig_login.InstagramLoginError:
-        logger.exception("instagram_login callback: webhook subscribe failed org=%s ig_user_id=%s", org_id, ig_user_id)
-        # Continue — the connection is still useful to store; DMs just won't
-        # arrive via webhook until this is retried.
+    subscribed = _subscribe_ig_login(str(ig_user_id), token_to_store)
 
     existing = _get_dm_token(db, org_id)
-    scope = f"username:{username or ''}|login_type:instagram_login"
+    scope = _ig_login_scope_string(username=username, subscribed=subscribed)
     if existing:
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
@@ -413,12 +430,14 @@ def instagram_dm_status(
     current_user: User = Depends(get_current_user),
 ):
     org_id = _org_id(current_user)
-    configured = _configured() or _ig_access_token_bootstrap_configured()
+    ig_login_ok = _instagram_login_configured()
+    configured = _configured() or ig_login_ok or _ig_access_token_bootstrap_configured()
     token = _get_dm_token(db, org_id)
     if not token:
         return StatusResponse(
             connected=False,
             configured=configured,
+            instagram_login_available=ig_login_ok,
             message=None if configured else "No Meta credentials configured on the server.",
         )
     scope = _parse_scope(token.scope)
@@ -426,6 +445,7 @@ def instagram_dm_status(
     return StatusResponse(
         connected=True,
         configured=configured,
+        instagram_login_available=ig_login_ok,
         login_type=login_type,
         page_id=scope.get("page_id"),
         ig_business_id=token.account_id,
@@ -444,11 +464,16 @@ def resubscribe_instagram_dm(
     org_id = _org_id(current_user)
     token = _get_dm_token(db, org_id)
     scope = _parse_scope(token.scope if token else None)
-    if not token or not scope.get("page_id"):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No Facebook-connected Instagram account")
-    _rate_limit_graph_call(org_id)
-    subscribed = _subscribe(scope["page_id"], decrypt_token(token.access_token))
-    token.scope = _scope_string(page_id=scope["page_id"], username=scope.get("username"), subscribed=subscribed)
+    if token and scope.get("login_type") == "instagram_login" and token.account_id:
+        _rate_limit_graph_call(org_id)
+        subscribed = _subscribe_ig_login(token.account_id, decrypt_token(token.access_token))
+        token.scope = _ig_login_scope_string(username=scope.get("username"), subscribed=subscribed)
+    elif token and scope.get("page_id"):
+        _rate_limit_graph_call(org_id)
+        subscribed = _subscribe(scope["page_id"], decrypt_token(token.access_token))
+        token.scope = _scope_string(page_id=scope["page_id"], username=scope.get("username"), subscribed=subscribed)
+    else:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No connected Instagram account")
     db.commit()
     if not subscribed:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Meta refused the webhook subscription")
@@ -637,8 +662,14 @@ def disconnect_instagram_dm(
         .first()
     )
     if token:
-        page_id = _parse_scope(token.scope).get("page_id")
-        if page_id:
+        parsed = _parse_scope(token.scope)
+        page_id = parsed.get("page_id")
+        if parsed.get("login_type") == "instagram_login" and token.account_id:
+            try:
+                ig_login.unsubscribe_from_webhooks(token.account_id, decrypt_token(token.access_token))
+            except Exception:
+                logger.warning("instagram_dm disconnect: could not unsubscribe account")
+        elif page_id:
             # Best effort: stop Meta sending this Page's DMs to us at all.
             try:
                 meta.unsubscribe_page(page_id, decrypt_token(token.access_token))

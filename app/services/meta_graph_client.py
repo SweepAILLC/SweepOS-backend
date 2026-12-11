@@ -290,15 +290,31 @@ def page_subscription_fields(page_id: str, page_token: str) -> List[str]:
 
 
 def verify_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
-    """Verify Meta's `X-Hub-Signature-256: sha256=<hmac>` header against the raw body."""
-    app_secret = (getattr(settings, "META_APP_SECRET", None) or "").strip()
-    if not app_secret:
+    """Verify Meta's `X-Hub-Signature-256: sha256=<hmac>` header against the raw body.
+
+    Deliveries for accounts connected through Facebook Login for Business are signed
+    with the Meta app secret; those for Instagram Login connections are signed with
+    the Instagram app secret. Either configured secret is accepted.
+    """
+    secrets = [
+        s
+        for s in (
+            (getattr(settings, "META_APP_SECRET", None) or "").strip(),
+            (getattr(settings, "INSTAGRAM_APP_SECRET", None) or "").strip(),
+        )
+        if s
+    ]
+    if not secrets:
         # Fail closed everywhere: ENVIRONMENT defaults to "development", so an
         # environment check could silently accept unsigned deliveries in production.
-        logger.error("META_APP_SECRET unset: rejecting Instagram webhook delivery")
+        logger.error("META_APP_SECRET / INSTAGRAM_APP_SECRET unset: rejecting Instagram webhook delivery")
         return False
     if not signature_header or not signature_header.startswith("sha256="):
         return False
-    expected = hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
     provided = signature_header.split("=", 1)[1].strip()
-    return hmac.compare_digest(expected, provided)
+    matched = False
+    for secret in secrets:
+        expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+        # No early exit: the comparison takes the same time whichever secret matches.
+        matched = hmac.compare_digest(expected, provided) or matched
+    return matched

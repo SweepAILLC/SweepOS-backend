@@ -137,7 +137,7 @@ def _request(method: str, url: str, *, params: Dict[str, Any]) -> Dict[str, Any]
     attempt = 0
     while True:
         try:
-            if method == "GET":
+            if method in ("GET", "DELETE"):
                 resp = httpx.request(method, url, params=params, headers=headers, timeout=20.0)
             else:
                 resp = httpx.request(method, url, data=params, headers=headers, timeout=20.0)
@@ -276,6 +276,11 @@ def subscribe_to_webhooks(ig_user_id: str, access_token: str) -> Dict[str, Any]:
     return _request(
         "POST", url, params={"subscribed_fields": subscribed_fields, "access_token": access_token}
     )
+
+
+def unsubscribe_from_webhooks(ig_user_id: str, access_token: str) -> Dict[str, Any]:
+    """DELETE /{ig-user-id}/subscribed_apps: stop this account's webhooks reaching the app."""
+    return _request("DELETE", f"{_GRAPH_BASE}/{ig_user_id}/subscribed_apps", params={"access_token": access_token})
 
 
 def list_conversations(

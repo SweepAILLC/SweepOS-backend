@@ -131,3 +131,92 @@ def test_resubscribe_without_a_facebook_connection_is_404(db, fake_meta):
     with pytest.raises(api.HTTPException) as ei:
         api.resubscribe_instagram_dm(db=db, current_user=_user(org))
     assert ei.value.status_code == 404
+
+
+# --- Instagram Login (no Facebook Page) -------------------------------------------
+
+from app.services import instagram_login_client as ig_login  # noqa: E402
+
+
+@pytest.fixture
+def fake_ig_login(monkeypatch):
+    calls = {"subscribe": 0, "unsubscribe": 0}
+    state = {"subscribe_ok": True}
+
+    def subscribe(uid, tok):
+        calls["subscribe"] += 1
+        if not state["subscribe_ok"]:
+            raise ig_login.InstagramLoginError("refused")
+        return {"success": True}
+
+    def unsubscribe(uid, tok):
+        calls["unsubscribe"] += 1
+        return {"success": True}
+
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_ID", "ig_app")
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", "ig_secret")
+    monkeypatch.setattr(ig_login, "exchange_code_for_token", lambda code, redirect_uri: {"access_token": "short"})
+    monkeypatch.setattr(ig_login, "exchange_long_lived_token", lambda t: {"access_token": "long_ig", "expires_in": 5184000})
+    monkeypatch.setattr(ig_login, "get_profile", lambda t: {"user_id": "IG_LOGIN_1", "username": "kai"})
+    monkeypatch.setattr(ig_login, "subscribe_to_webhooks", subscribe)
+    monkeypatch.setattr(ig_login, "unsubscribe_from_webhooks", unsubscribe)
+    monkeypatch.setattr(api, "_rate_limit_graph_call", lambda org_id: None)
+    return SimpleNamespace(calls=calls, state=state)
+
+
+def _ig_callback(db, org):
+    return api.instagram_login_callback(db=db, code="c", state=sign_state(org.id), error=None, error_description=None)
+
+
+@pg
+def test_instagram_login_connects_without_a_page_and_subscribes_the_account(db, fake_ig_login):
+    from app.core.encryption import decrypt_token
+
+    org = _org(db, None)
+    r = _ig_callback(db, org)
+    assert "instagram_dm=connected" in r.headers["location"]
+    tok = api._get_dm_token(db, org.id)
+    assert tok.account_id == "IG_LOGIN_1" and decrypt_token(tok.access_token) == "long_ig"
+    st = api.instagram_dm_status(db=db, current_user=_user(org))
+    assert st.login_type == "instagram_login" and st.webhook_subscribed is True
+    assert st.ig_username == "kai" and st.instagram_login_available is True
+
+
+@pg
+def test_instagram_login_failed_subscription_shows_and_resubscribe_fixes_it(db, fake_ig_login):
+    org = _org(db, None)
+    fake_ig_login.state["subscribe_ok"] = False
+    _ig_callback(db, org)
+    assert api.instagram_dm_status(db=db, current_user=_user(org)).webhook_subscribed is False
+    fake_ig_login.state["subscribe_ok"] = True
+    assert api.resubscribe_instagram_dm(db=db, current_user=_user(org)).webhook_subscribed is True
+
+
+@pg
+def test_instagram_login_disconnect_unsubscribes_the_account(db, fake_ig_login):
+    org = _org(db, None)
+    _ig_callback(db, org)
+    api.disconnect_instagram_dm(db=db, current_user=_user(org))
+    assert fake_ig_login.calls["unsubscribe"] == 1 and api._get_dm_token(db, org.id) is None
+
+
+def test_instagram_login_connect_needs_the_instagram_app_credentials(monkeypatch):
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_ID", None)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)
+    with pytest.raises(api.HTTPException) as ei:
+        api.connect_instagram_login(current_user=SimpleNamespace(org_id=uuid.uuid4(), selected_org_id=None))
+    assert ei.value.status_code == 503
+
+
+def test_webhook_signed_with_the_instagram_app_secret_is_accepted(monkeypatch):
+    import hashlib
+    import hmac as _hmac
+
+    monkeypatch.setattr(settings, "META_APP_SECRET", "meta_secret")
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", "ig_secret")
+    body = b'{"object":"instagram"}'
+    for secret in ("meta_secret", "ig_secret"):
+        sig = "sha256=" + _hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        assert meta.verify_webhook_signature(body, sig)
+    bad = "sha256=" + _hmac.new(b"other", body, hashlib.sha256).hexdigest()
+    assert not meta.verify_webhook_signature(body, bad)
