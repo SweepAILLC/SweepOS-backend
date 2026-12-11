@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -180,6 +181,58 @@ def _note(text: Optional[str]) -> str:
 
 def _facts_by_id(sections: List[F.Section]) -> Dict[str, F.Fact]:
     return {f.id: f for s in sections for f in s.facts}
+
+
+_ID_RE = re.compile(r"\b[KLMPARS]\d{1,3}\b")
+_ID_PAREN_RE = re.compile(r"\s*\((?:see\s+|facts?\s+)?[KLMPARS]\d{1,3}(?:(?:,\s*|\s+and\s+|\s*/\s*)[KLMPARS]\d{1,3})*\)")
+_ID_FIELDS = {"facts", "fact", "derived_from", "sops", "sop", "action"}
+
+
+def _fact_name(f: Optional[F.Fact]) -> str:
+    """What a reader calls the thing a fact id stands for."""
+    if f is None:
+        return "this"
+    d = f.data or {}
+    if f.kind == "lead":
+        return d.get("name") or "this lead"
+    if f.kind == "kpi":
+        return d.get("label") or "this KPI"
+    if f.kind == "angle":
+        return f"\"{d['name']}\"" if d.get("name") else "this angle"
+    if f.kind == "post":
+        return "your top post" if d.get("role") == "top" else "that post"
+    if f.kind == "task":
+        return f"\"{d['title']}\"" if d.get("title") else "this roadmap task"
+    if f.kind == "sop":
+        return f"the \"{d['title']}\" SOP" if d.get("title") else "the SOP"
+    if f.kind in ("ad_totals", "ad_alert"):
+        return "your ads"
+    return "your roadmap" if f.kind in ("pacing", "week_targets", "week_focus") else "this"
+
+
+def humanize_ids(output: Optional[Dict[str, Any]], facts: Dict[str, F.Fact]) -> Optional[Dict[str, Any]]:
+    """The model refers to leads and other facts by id (L1, K3) so it never handles contact
+    details. Readers get names: a bare list of ids in brackets is dropped, any other id is
+    replaced by what it stands for. Id fields themselves are left alone."""
+    if not output:
+        return output
+
+    def text(v: str) -> str:
+        v = _ID_PAREN_RE.sub("", v)
+        return _ID_RE.sub(lambda m: _fact_name(facts.get(m.group(0))), v)
+
+    def walk(v: Any, key: Optional[str] = None) -> Any:
+        if key in _ID_FIELDS:
+            return v
+        if isinstance(v, str):
+            return text(v)
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x, k) for k, x in v.items()}
+        return v
+
+    return walk(output)
 
 
 def _sop_links(sop_ids: List[str], facts: Dict[str, F.Fact]) -> str:
@@ -384,6 +437,7 @@ def render(org_name: str, period: F.Period, sections: List[F.Section], output: O
            *, ai_attempted: bool, cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
     by = {s.key: s for s in sections}
     facts = _facts_by_id(sections)
+    output = humanize_ids(output, facts)
     window = F.fmt_range(period.start, period.end)
     name = " ".join((org_name or "your business").split())
     n_actions = len((output or {}).get("action_items") or [])

@@ -335,3 +335,23 @@ def test_daily_leads_email_waits_on_the_report_day(db, mail):
     _notification(db, org, _client(db, org), date(2026, 12, 6))
     assert _flush_one_org(db, org.id, NOW) is False and not mail.sent  # Monday: the weekly report covers it
     assert _flush_one_org(db, org.id, NOW + timedelta(days=1)) is True and len(mail.sent) == 1
+
+
+def test_fact_ids_become_names_for_the_reader():
+    facts = {f.id: f for s in _sections() for f in s.facts}
+    out = R.humanize_ids({"action_items": [{"title": "Call L1 today", "detail": "Behind on Cash <b> (K1, R1). Use S1.",
+                                            "facts": ["L1", "K1"], "sops": ["S1"]}],
+                          "leads": [{"fact": "L1", "reason": "Went cold (see L1)"}]}, facts)
+    a = out["action_items"][0]
+    assert a["title"] == "Call Zelda <Rivera> today"
+    assert a["detail"] == 'Behind on Cash <b>. Use the "How to <VSL>" SOP.'
+    assert a["facts"] == ["L1", "K1"] and a["sops"] == ["S1"]  # id fields untouched
+    assert out["leads"][0] == {"fact": "L1", "reason": "Went cold"}
+    assert R.humanize_ids(None, facts) is None
+
+
+def test_rendered_report_never_shows_raw_ids(monkeypatch):
+    out = {"action_items": [{"title": "Re-engage L1 and K9", "detail": "L1 went cold (L1).", "facts": ["L1"], "sops": []}],
+           "leads": [], "ads": [], "roadmap": [], "content": {"double_down": [], "new_angles": [], "avoid": []}}
+    _, body = R.render("Acme", PERIOD, _sections(), out, ai_attempted=True, cfg=R.DEFAULTS)
+    assert "Re-engage Zelda &lt;Rivera&gt; and this" in body and "L1" not in body and "K9" not in body
