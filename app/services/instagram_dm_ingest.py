@@ -1,0 +1,242 @@
+"""Turn one Instagram Messaging webhook `messaging` item into DB rows.
+
+Writes instagram_conversations / instagram_dm_events only. Safe to replay: both inserts are
+ON CONFLICT DO NOTHING (thread on org + thread id, message on org + Meta message id), so a
+webhook retry or a gap-fill read never double-counts and never rolls back other rows of the
+same delivery.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.core.encryption import encrypt_token
+from app.models.instagram_conversation import InstagramConversation
+from app.models.instagram_dm_event import InstagramDmEvent
+
+logger = logging.getLogger(__name__)
+
+MAX_TEXT_CHARS = 4000  # Meta caps a DM at 1000 characters; anything longer is not a real DM.
+_REFERRAL_KEYS = ("source", "type", "ref", "ad_id")
+
+
+def _message_type(message: Dict[str, Any]) -> str:
+    if (message.get("reply_to") or {}).get("story"):
+        return "story_reply"
+    if message.get("text"):
+        return "text"
+    if message.get("attachments"):
+        return "media"
+    return "unknown"
+
+
+def _clean_referral(raw: Any) -> Optional[Dict[str, Any]]:
+    """Keep only the fields that say where a thread came from. No names or photos."""
+    if not isinstance(raw, dict):
+        return None
+    out = {k: str(raw[k])[:255] for k in _REFERRAL_KEYS if raw.get(k) not in (None, "")}
+    ctx = raw.get("ads_context_data")
+    title = ctx.get("ad_title") if isinstance(ctx, dict) else None
+    if title:
+        out["ad_title"] = str(title)[:255]
+    return out or None
+
+
+def _source_type(referral: Optional[Dict[str, Any]], message: Optional[Dict[str, Any]]) -> str:
+    if referral:
+        if referral.get("ad_id") or (referral.get("source") or "").upper() == "ADS":
+            return "ad"
+        if referral.get("ref"):
+            return "link"
+    if message and (message.get("reply_to") or {}).get("story"):
+        return "story"
+    return "dm"
+
+
+def _ts(messaging_event: Dict[str, Any]) -> datetime:
+    ts_ms = messaging_event.get("timestamp")
+    try:
+        return datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(timezone.utc)
+
+
+def upsert_conversation(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    participant_id: str,
+    sent_at: datetime,
+    inbound: bool,
+    referral: Optional[Dict[str, Any]],
+    source_type: str,
+) -> InstagramConversation:
+    """Create the thread if new (first touch decides its source), else widen its time range."""
+    db.execute(
+        pg_insert(InstagramConversation.__table__)
+        .values(
+            id=uuid.uuid4(),
+            org_id=org_id,
+            ig_thread_id=participant_id,
+            ig_participant_id=participant_id,
+            first_message_at=sent_at,
+            last_message_at=sent_at,
+            last_inbound_at=sent_at if inbound else None,
+            source_type=source_type,
+            ad_id=(referral or {}).get("ad_id"),
+            referral_ref=(referral or {}).get("ref"),
+            referral=referral,
+        )
+        .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
+    )
+    convo = (
+        db.query(InstagramConversation)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == participant_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    if convo.first_message_at is None or sent_at < convo.first_message_at:
+        convo.first_message_at = sent_at
+    if convo.last_message_at is None or sent_at > convo.last_message_at:
+        convo.last_message_at = sent_at
+    if inbound and (convo.last_inbound_at is None or sent_at > convo.last_inbound_at):
+        convo.last_inbound_at = sent_at
+    # A thread first seen as a plain DM keeps a later ad or link referral: Meta sends the
+    # referral with (or just before) the first message it caused.
+    if referral and not convo.referral:
+        convo.referral = referral
+        convo.ad_id = referral.get("ad_id")
+        convo.referral_ref = referral.get("ref")
+        convo.source_type = source_type
+    db.flush()
+    return convo
+
+
+def _wipe_deleted(
+    db: Session, org_id: uuid.UUID, mid: str, *, participant_id: str, outbound: bool, sent_at: datetime
+) -> None:
+    updated = db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id, InstagramDmEvent.raw_ig_message_id == mid[:255]
+    ).update({"text_encrypted": None, "message_type": "deleted"}, synchronize_session=False)
+    if updated:
+        return
+    # Meta does not guarantee order: the delete can arrive before the message. Leave a
+    # tombstone under the same message id so the late original is dropped on arrival.
+    # A thread created here has no times yet, so the inbox hides it until a real message lands.
+    db.execute(
+        pg_insert(InstagramConversation.__table__)
+        .values(id=uuid.uuid4(), org_id=org_id, ig_thread_id=participant_id, ig_participant_id=participant_id)
+        .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
+    )
+    convo_id = db.execute(
+        select(InstagramConversation.id).where(
+            InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == participant_id
+        )
+    ).scalar_one()
+    db.execute(
+        pg_insert(InstagramDmEvent.__table__)
+        .values(
+            id=uuid.uuid4(),
+            org_id=org_id,
+            conversation_id=convo_id,
+            direction="outbound" if outbound else "inbound",
+            sent_by="business" if outbound else "lead",
+            sent_at=sent_at,
+            message_type="deleted",
+            text_encrypted=None,
+            raw_ig_message_id=mid[:255],
+        )
+        .on_conflict_do_nothing(index_elements=["org_id", "raw_ig_message_id"])
+    )
+
+
+def _apply_edit(db: Session, org_id: uuid.UUID, mid: str, text: Any) -> None:
+    """A sender edited a message: keep only the latest text (an edit of a message we never saw is ignored)."""
+    enc = encrypt_token(text[:MAX_TEXT_CHARS]) if isinstance(text, str) and text else None
+    db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id,
+        InstagramDmEvent.raw_ig_message_id == mid[:255],
+        InstagramDmEvent.message_type != "deleted",
+    ).update({"text_encrypted": enc}, synchronize_session=False)
+
+
+def ingest_messaging_event(
+    db: Session,
+    org_id: uuid.UUID,
+    ig_business_id: str,
+    messaging_event: Dict[str, Any],
+) -> Optional[InstagramDmEvent]:
+    """`messaging_event` is one item of body['entry'][i]['messaging'].
+
+    Returns the new event row, or None for a duplicate or for an item that is not a message
+    (a standalone referral still records the thread's source).
+    """
+    sender_id = str((messaging_event.get("sender") or {}).get("id") or "")
+    recipient_id = str((messaging_event.get("recipient") or {}).get("id") or "")
+    if not sender_id or not recipient_id:
+        return None
+    outbound = sender_id == ig_business_id
+    participant_id = recipient_id if outbound else sender_id
+    if participant_id == ig_business_id:
+        return None
+    sent_at = _ts(messaging_event)
+
+    edit = messaging_event.get("message_edit")
+    if isinstance(edit, dict) and edit.get("mid"):
+        _apply_edit(db, org_id, str(edit["mid"]), edit.get("text"))
+        return None
+
+    message = messaging_event.get("message")
+    message = message if isinstance(message, dict) else None
+    referral = _clean_referral((message or {}).get("referral") or messaging_event.get("referral"))
+
+    if message is None:
+        if referral and not outbound:
+            upsert_conversation(
+                db, org_id, participant_id=participant_id, sent_at=sent_at, inbound=False,
+                referral=referral, source_type=_source_type(referral, None),
+            )
+        return None  # read receipts, reactions, postbacks: not a message
+    mid = message.get("mid")
+    if mid and message.get("is_deleted"):
+        # The lead deleted it on Instagram: drop our copy of the text too.
+        _wipe_deleted(db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at)
+        return None
+    if not mid or message.get("is_unsupported"):
+        return None
+
+    convo = upsert_conversation(
+        db, org_id, participant_id=participant_id, sent_at=sent_at, inbound=not outbound,
+        referral=referral, source_type=_source_type(referral, message),
+    )
+    text = message.get("text")
+    text_encrypted = encrypt_token(text[:MAX_TEXT_CHARS]) if isinstance(text, str) and text else None
+
+    event_id = uuid.uuid4()
+    result = db.execute(
+        pg_insert(InstagramDmEvent.__table__)
+        .values(
+            id=event_id,
+            org_id=org_id,
+            conversation_id=convo.id,
+            direction="outbound" if outbound else "inbound",
+            sent_by="business" if outbound else "lead",
+            sent_at=sent_at,
+            message_type=_message_type(message),
+            text_encrypted=text_encrypted,
+            raw_ig_message_id=str(mid)[:255],
+        )
+        .on_conflict_do_nothing(index_elements=["org_id", "raw_ig_message_id"])
+        .returning(InstagramDmEvent.__table__.c.id)
+    )
+    if result.first() is None:
+        logger.info("instagram_dm ingest: duplicate message org=%s", org_id)
+        return None
+    return db.get(InstagramDmEvent, event_id)

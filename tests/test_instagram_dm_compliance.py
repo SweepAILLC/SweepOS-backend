@@ -1,0 +1,303 @@
+"""Meta platform rules for the Instagram DM webhook and Graph clients.
+
+Each test names the rule it checks (Meta webhook and rate-limit docs, read 2026-12-11):
+answer fast and durably, tolerate repeats and reordering, read `standby` under the
+Handover Protocol, honour deletes and edits, keep DM text encrypted, verify signatures
+over the raw (escaped-unicode) body, back off on throttling, keep tokens out of URLs.
+"""
+import hashlib
+import hmac
+import json
+import time
+
+import httpx
+import pytest
+
+from app.api import instagram_dm_webhooks as W
+from app.core.config import settings
+from app.services import instagram_login_client as igl
+from app.services import meta_graph_client as meta
+from tests.test_instagram_dm_ingest import (  # noqa: F401  (fixtures)
+    IG,
+    LEAD,
+    SECRET,
+    _client,
+    _encryption_key,
+    _events,
+    _msg,
+    _org,
+    _post,
+    _sign,
+    db,
+    pg,
+)
+
+
+def _inbox_rows(db, org):
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+
+    return db.query(InboundWebhookEvent).filter(InboundWebhookEvent.org_id == org.id).all()
+
+
+# ----- delivery: durable, idempotent, order-independent ---------------------------------------
+
+
+@pg
+def test_redelivered_entry_is_one_inbox_row_and_no_duplicate_messages(monkeypatch, db):
+    org = _org(db)
+    body = {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1"), _msg("m2", ts=1765400060000)]}]}
+    assert _post(monkeypatch, db, body).json()["queued"] == 1
+    assert _post(monkeypatch, db, body).json()["queued"] == 0
+    assert [e.raw_ig_message_id for e in _events(db, org)] == ["m1", "m2"]
+    (row,) = _inbox_rows(db, org)
+    assert row.status == "done" and row.payload == {"purged": True}
+
+
+@pg
+def test_inbox_row_never_holds_plaintext_message_text(monkeypatch, db):
+    org = _org(db)
+    monkeypatch.setattr(W, "_process_rows", lambda ids: None)  # look before it is ingested
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "my phone is 555 0100")]}]})
+    (row,) = _inbox_rows(db, org)
+    assert "555" not in json.dumps(row.payload) and set(row.payload) == {"ig_business_id", "enc"}
+
+
+@pg
+def test_worker_flush_ingests_a_row_left_pending(monkeypatch, db):
+    from app.services.inbound_webhook_inbox import flush_due_inbound_webhooks
+
+    org = _org(db)
+    monkeypatch.setattr(W, "_process_rows", lambda ids: None)  # e.g. the process died after the 200
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1")]}]})
+    assert _events(db, org) == []
+    assert flush_due_inbound_webhooks(db) >= 1
+    assert [e.raw_ig_message_id for e in _events(db, org)] == ["m1"]
+    (row,) = _inbox_rows(db, org)
+    assert row.status == "done" and row.payload == {"purged": True}
+
+
+@pg
+def test_out_of_order_delivery_keeps_the_latest_times(monkeypatch, db):
+    from app.models.instagram_conversation import InstagramConversation
+
+    org = _org(db)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m2", "second", ts=1765400600000)]}]})
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "first", ts=1765400000000)]}]})
+    (c,) = db.query(InstagramConversation).filter(InstagramConversation.org_id == org.id).all()
+    assert int(c.last_message_at.timestamp() * 1000) == 1765400600000
+    assert int(c.first_message_at.timestamp() * 1000) == 1765400000000
+
+
+@pg
+def test_business_echo_arriving_before_the_lead_message_files_under_the_lead(monkeypatch, db):
+    org = _org(db)
+    echo = _msg("m2", "hey!", sender=IG, recipient=LEAD, ts=1765400060000, is_echo=True)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [echo, _msg("m1")]}]})
+    evs = _events(db, org)
+    assert [e.direction for e in evs] == ["inbound", "outbound"]
+    assert len({e.conversation_id for e in evs}) == 1
+
+
+@pg
+def test_large_batch_is_recorded_quickly_as_one_row(monkeypatch, db):
+    """Meta's 5-second deadline: recording a 1,000-message delivery must be far below it."""
+    org = _org(db)
+    items = [_msg(f"bulk{i}", ts=1765400000000 + i) for i in range(1000)]
+    monkeypatch.setattr(W, "SessionLocal", lambda: db)
+    t0 = time.monotonic()
+    row_ids, unresolved = W._record_entries([{"id": IG, "messaging": items}])
+    assert time.monotonic() - t0 < 2.0
+    assert len(row_ids) == 1 and unresolved == 0
+    assert len(_inbox_rows(db, org)) == 1
+
+
+@pg
+def test_recording_failure_returns_500_so_meta_retries(monkeypatch, db):
+    _org(db)
+    from app.services import inbound_webhook_inbox as inbox
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(inbox, "record_inbound_event", boom)
+    r = _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1")]}]})
+    assert r.status_code == 500
+
+
+def test_oversized_body_is_refused_before_reading_or_db(monkeypatch):
+    monkeypatch.setattr(settings, "META_APP_SECRET", SECRET)
+    monkeypatch.setattr(W, "SessionLocal", lambda: pytest.fail("no DB for an oversized body"))
+    r = _client().post(
+        "/webhooks/instagram-dm",
+        content=b"{}",
+        headers={"content-length": str(W._MAX_WEBHOOK_BODY_BYTES + 1), "x-hub-signature-256": "sha256=0"},
+    )
+    assert r.status_code == 413
+
+
+# ----- Handover Protocol, deletes and edits ----------------------------------------------------
+
+
+@pg
+def test_standby_events_are_ingested_when_another_app_is_primary(monkeypatch, db):
+    org = _org(db)
+    r = _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "standby": [_msg("s1", "price?")]}]})
+    assert r.json()["queued"] == 1
+    assert [e.raw_ig_message_id for e in _events(db, org)] == ["s1"]
+
+
+@pg
+def test_a_deleted_message_loses_its_stored_text(monkeypatch, db):
+    org = _org(db)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "oops my email")]}]})
+    deleted = {"sender": {"id": LEAD}, "recipient": {"id": IG}, "timestamp": 1765400100000,
+               "message": {"mid": "m1", "is_deleted": True}}
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [deleted]}]})
+    (e,) = _events(db, org)
+    assert e.text_encrypted is None and e.message_type == "deleted"
+
+
+@pg
+def test_a_delete_that_arrives_before_its_message_still_wins(monkeypatch, db):
+    from app.api import instagram_inbox as I
+    from tests.test_instagram_inbox import _client as inbox_client
+
+    org = _org(db)
+    deleted = {"sender": {"id": LEAD}, "recipient": {"id": IG}, "timestamp": 1765400100000,
+               "message": {"mid": "m1", "is_deleted": True}}
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [deleted]}]})
+    # Until a real message lands, the inbox does not show a ghost thread.
+    assert inbox_client(db, org.id).get("/instagram-dm/inbox/threads").json()["total"] == 0
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "my address is 1 Main St")]}]})
+    (e,) = _events(db, org)
+    assert e.text_encrypted is None and e.message_type == "deleted"
+    assert I  # module imported for the inbox client
+
+
+@pg
+def test_an_edited_message_keeps_only_the_latest_text(monkeypatch, db):
+    from app.core.encryption import decrypt_token
+
+    org = _org(db)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "tmrw 3pm")]}]})
+    edit = {"sender": {"id": LEAD}, "recipient": {"id": IG}, "timestamp": 1765400100000,
+            "message_edit": {"mid": "m1", "text": "tmrw 4pm", "num_edit": 1}}
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [edit]}]})
+    (e,) = _events(db, org)
+    assert decrypt_token(e.text_encrypted) == "tmrw 4pm"
+
+
+# ----- signature over the raw, escaped-unicode body -------------------------------------------
+
+
+@pg
+def test_signature_is_checked_on_the_escaped_unicode_body_meta_sends(monkeypatch, db):
+    from app.core.encryption import decrypt_token
+
+    org = _org(db)
+    body = json.dumps({"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("u1", "café äöå 👋")]}]})
+    assert "\\u00e9" in body  # what Meta sends: escaped, lowercase hex
+    raw = body.encode()
+    monkeypatch.setattr(settings, "META_APP_SECRET", SECRET)
+    monkeypatch.setattr(W, "SessionLocal", lambda: db)
+    r = _client().post("/webhooks/instagram-dm", content=raw, headers={"x-hub-signature-256": _sign(raw)})
+    assert r.status_code == 200
+    (e,) = _events(db, org)
+    assert decrypt_token(e.text_encrypted) == "café äöå 👋"
+    # A signature over the decoded bytes must not pass.
+    unescaped = json.dumps(json.loads(body), ensure_ascii=False).encode()
+    bad = _client().post("/webhooks/instagram-dm", content=raw, headers={"x-hub-signature-256": _sign(unescaped)})
+    assert bad.status_code == 401
+
+
+# ----- Graph clients: throttling, tokens, scopes ----------------------------------------------
+
+
+class _Recorder:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, url, **kw):
+        self.calls.append((url, kw))
+        return self.responses.pop(0)
+
+
+def _resp(status, body, headers=None):
+    content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return httpx.Response(status, content=content, headers=headers or {}, request=httpx.Request("GET", "https://x"))
+
+
+def test_business_use_case_limit_stops_at_once_with_meta_wait_estimate(monkeypatch):
+    usage = json.dumps({"1": [{"call_count": 100, "estimated_time_to_regain_access": 7}]})
+    rec = _Recorder([_resp(400, {"error": {"code": 80002, "message": "too many"}}, {"x-business-use-case-usage": usage})])
+    monkeypatch.setattr(meta.httpx, "get", rec)
+    monkeypatch.setattr(meta.time, "sleep", lambda s: pytest.fail("must not sleep on a BUC limit"))
+    with pytest.raises(meta.MetaRateLimitError) as ei:
+        meta._get("me", {"access_token": "tok"})
+    assert ei.value.retry_after_seconds == 420 and len(rec.calls) == 1
+
+
+def test_app_throttle_retries_once_then_reports(monkeypatch):
+    rec = _Recorder([_resp(400, {"error": {"code": 4}}), _resp(400, {"error": {"code": 4}})])
+    slept = []
+    monkeypatch.setattr(meta.httpx, "get", rec)
+    monkeypatch.setattr(meta.time, "sleep", slept.append)
+    with pytest.raises(meta.MetaRateLimitError):
+        meta._get("me", {"access_token": "tok"})
+    assert len(rec.calls) == 2 and slept and max(slept) <= 5
+
+
+def test_non_json_error_page_is_a_clean_error(monkeypatch):
+    monkeypatch.setattr(meta.httpx, "get", _Recorder([_resp(502, b"<html>Bad Gateway</html>")]))
+    with pytest.raises(meta.MetaGraphError) as ei:
+        meta._get("me", {"access_token": "tok"})
+    assert "502" in str(ei.value)
+
+
+def test_token_goes_in_header_with_appsecret_proof_never_in_the_url(monkeypatch):
+    monkeypatch.setattr(settings, "META_APP_SECRET", "s3cret")
+    rec = _Recorder([_resp(200, {"id": "1"})])
+    monkeypatch.setattr(meta.httpx, "get", rec)
+    meta._get("me", {"access_token": "tok123", "fields": "id"})
+    url, kw = rec.calls[0]
+    assert "tok123" not in url and "tok123" not in json.dumps(kw["params"])
+    assert kw["headers"]["Authorization"] == "Bearer tok123"
+    assert kw["params"]["appsecret_proof"] == hmac.new(b"s3cret", b"tok123", hashlib.sha256).hexdigest()
+
+
+def test_instagram_login_client_keeps_tokens_out_of_urls_and_stops_on_buc(monkeypatch):
+    calls = []
+
+    def fake(method, url, **kw):
+        calls.append((method, url, kw))
+        return _resp(400, {"error": {"code": 80002}})
+
+    monkeypatch.setattr(igl.httpx, "request", fake)
+    monkeypatch.setattr(igl.time, "sleep", lambda s: pytest.fail("no sleep on BUC"))
+    with pytest.raises(igl.InstagramLoginError):
+        igl.get_profile("tok999")
+    _, url, kw = calls[0]
+    assert "tok999" not in url and "tok999" not in json.dumps(kw.get("params") or {})
+    assert kw["headers"]["Authorization"] == "Bearer tok999"
+
+
+def test_oauth_asks_only_for_permissions_the_product_uses(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    monkeypatch.setattr(settings, "META_APP_ID", "1")
+    monkeypatch.setattr(settings, "META_APP_SECRET", "s")
+    url = meta.build_oauth_dialog_url(redirect_uri="https://x/cb", state="st")
+    scopes = set(parse_qs(urlparse(url).query)["scope"][0].split(","))
+    assert "instagram_manage_messages" in scopes
+    for unused in ("ads_management", "catalog_management", "pages_messaging", "instagram_content_publishing",
+                   "instagram_shopping_tag_products", "instagram_branded_content_brand"):
+        assert unused not in scopes
+
+
+def test_webhook_subscription_asks_for_messages_referrals_and_standby_only(monkeypatch):
+    rec = _Recorder([_resp(200, {"success": True})])
+    monkeypatch.setattr(meta.httpx, "post", rec)
+    meta.subscribe_page_to_messaging("page1", "ptok")
+    _, kw = rec.calls[0]
+    assert kw["data"]["subscribed_fields"] == "messages,messaging_referral,standby"

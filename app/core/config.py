@@ -153,6 +153,18 @@ class Settings(BaseSettings):
     # Login app too — see META_ADS_APP_ID below for the Ads-specific override).
     META_APP_ID: Optional[str] = None
     META_APP_SECRET: Optional[str] = None
+    # Instagram DMs through the same Sweep Meta app (docs/integrations/INSTAGRAM_DM_SETUP.md).
+    # Any string you choose; Meta echoes it on the webhook GET handshake.
+    META_WEBHOOK_VERIFY_TOKEN: Optional[str] = None
+    META_GRAPH_API_VERSION: str = "v26.0"
+    # Read once by POST /instagram-dm/bootstrap-from-env to seed the encrypted row; never in the request path.
+    INSTAGRAM_ACCESS_TOKEN: Optional[str] = None
+    # Self-imposed per-org ceiling on Graph calls, below Meta's own limits.
+    INSTAGRAM_DM_GRAPH_RATE_LIMIT_PER_MINUTE: int = 30
+    INSTAGRAM_DM_GRAPH_MAX_RETRIES: int = 2
+    # Instagram Login (graph.instagram.com) has its own app id/secret; falls back to META_APP_ID/SECRET.
+    INSTAGRAM_APP_ID: Optional[str] = None
+    INSTAGRAM_APP_SECRET: Optional[str] = None
 
     # Meta Ads Performance Intel — direct Graph/Marketing API (no Composio).
     # Falls back to META_APP_ID/SECRET above if unset — same app for now;
