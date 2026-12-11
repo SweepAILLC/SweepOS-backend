@@ -7,7 +7,9 @@ and backoff. Settings live next to the funnel-lead ones in
 organizations.notification_settings["pipeline_followups"].
 
 Cadence: once a day, the first worker pass at or after `send_hour` in the
-org's timezone. Follow-ups are a to-do list, not a real-time alert.
+org's timezone, except on the weekly org report's day (org_report.py): that
+email lists the week's follow-ups with contact details instead. Follow-ups are
+a to-do list, not a real-time alert.
 """
 from __future__ import annotations
 
@@ -182,6 +184,10 @@ def _flush_one_org(db: Session, org_id: uuid.UUID, now: datetime) -> bool:
     stored = (org.notification_settings or {}).get(SETTINGS_KEY) or {}
     if local_now.hour < cfg["send_hour"] or stored.get(_LAST_SENT_KEY) == local_now.date().isoformat():
         return False
+    from app.services.org_report import is_report_day
+
+    if is_report_day(org, now):
+        return False  # the weekly report lists this week's follow-ups; the rest go out tomorrow
 
     rows = (
         db.query(PipelineNotification)

@@ -194,7 +194,7 @@ def test_flush_sends_contacts_and_stamps_rows(db, monkeypatch):
     monkeypatch.setattr(onboarding_email, "send_onboarding_email", lambda to, s, b: sent.append((to, s, b)) or True)
     monkeypatch.setattr(db, "commit", db.flush)
 
-    now = datetime.utcnow().replace(hour=12)
+    now = datetime(2026, 12, 10, 12)  # a Thursday: not the weekly report's day (Monday)
     assert _flush_one_org(db, org.id, now) is True
     assert len(sent) == 1
     to, subject, body = sent[0]
