@@ -486,3 +486,111 @@ def test_ads_alerts_only_for_live_fresh_entities(db, monkeypatch):
     assert 'creative fatigue on campaign "VSL 1": CPR up 40% over 7 days' in alerts[0].text
     assert "700 EUR" in s.facts[0].text
     assert "2 older ads alerts left out" in s.horizon.note and "No comparison yet" in s.horizon.note
+
+
+# ----- Roadmap and SOPs (stubbed view) ----------------------------------------------------
+
+
+def _task(title, done=False, rid=None, rtitle=None, due=None):
+    return {"id": uuid.uuid4(), "title": title, "description": None, "completed": done, "due_date": due,
+            "resource_doc_id": rid, "resource": {"resource_id": rid, "title": rtitle} if rid else None}
+
+
+def _week(start, tasks, focus="", targets=None, actuals=None):
+    return {"week_start": start, "week_end": start + timedelta(days=6), "focus": focus, "tasks": tasks,
+            "targets": targets or {}, "actuals": actuals or {}}
+
+
+@pytest.fixture()
+def roadmap_env(monkeypatch):
+    from app.services import client_roadmap_view as v
+
+    env = {"access": True, "roadmap": object(), "visible": {"sop-vsl", "sop-kpi"},
+           "start": date(2026, 10, 5), "end": date(2027, 4, 4), "weeks": {}, "pacing": {}}
+    monkeypatch.setattr(F, "has_matrix_access", lambda db, org_id: env["access"])
+    monkeypatch.setattr(v, "get_roadmap", lambda db, org_id, published_only: env["roadmap"] if published_only else None)
+    monkeypatch.setattr(v, "doc_is_visible", lambda db, org_id, rid: rid in env["visible"])
+
+    def view(db, roadmap, week=None, today=None, **kw):
+        ws = week or date(2026, 12, 7)
+        wk = env["weeks"].get(ws) or _week(ws, [])
+        return {"roadmap": {"start_date": env["start"], "end_date": env["end"], "title": "Scale to 30k",
+                            "target_monthly_revenue_cents": 3_000_000},
+                "pacing": env["pacing"], "week": wk}
+
+    monkeypatch.setattr(v, "build_view", view)
+    return env
+
+
+TODAY = date(2026, 12, 10)
+
+
+def test_roadmap_hidden_for_non_consulting_or_unpublished(roadmap_env):
+    roadmap_env["access"] = False
+    assert F.roadmap_section(None, ORG, org_today=TODAY).status == F.UNAVAILABLE
+    roadmap_env["access"], roadmap_env["roadmap"] = True, None
+    assert F.roadmap_section(None, ORG, org_today=TODAY).status == F.UNAVAILABLE
+
+
+def test_roadmap_ended(roadmap_env):
+    roadmap_env["end"] = date(2026, 11, 30)
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert s.status == F.INSUFFICIENT and "ended on Nov 30, 2026" in s.reason
+
+
+def test_sop_only_when_attached_and_visible(roadmap_env):
+    roadmap_env["pacing"] = {"status": "on_track", "reason": "$9,000 collected vs $8,500 planned to date.", "run_rate_cents": 900000}
+    roadmap_env["weeks"][date(2026, 12, 7)] = _week(date(2026, 12, 7), [
+        _task("Script your VSL", rid="sop-vsl", rtitle="How To Create a VSL", due=date(2026, 12, 9)),
+        _task("Record the VSL", rid="sop-vsl", rtitle="How To Create a VSL"),  # same SOP: one link
+        _task("Post daily", rid="sop-locked", rtitle="Locked SOP"),  # not visible to the org
+        _task("Done already", done=True, rid="sop-kpi"),
+        _task("No SOP task"),
+    ], focus="Script and record your VSL.")
+    roadmap_env["weeks"][date(2026, 11, 30)] = _week(date(2026, 11, 30), [
+        _task("Review KPIs", rid="sop-kpi", rtitle="KPI Review"), _task("Finished", done=True)],
+        targets={"revenue_cents": 200000, "closes": 1}, actuals={"revenue_cents": 50000, "closes": 0})
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert s.status == F.OK
+    kinds = [f.kind for f in s.facts]
+    assert kinds == ["pacing", "week_targets", "week_focus", "task", "task", "task", "task", "task", "sop", "sop"]
+    pacing, targets = s.facts[0], s.facts[1]
+    assert "on track" in pacing.text and "Last 30 days $9,000 vs $30,000 monthly target" in pacing.text
+    assert "cash collected $500 of $2,000, closes 0 of 1" in targets.text and "Nov 30 to Dec 6" in targets.text
+    tasks = [f for f in s.facts if f.kind == "task"]
+    assert [t.data["title"] for t in tasks] == ["Script your VSL", "Record the VSL", "Post daily", "No SOP task", "Review KPIs"]
+    assert tasks[0].data["sop"] == tasks[1].data["sop"] == "S1" and "(due Dec 9)" in tasks[0].text
+    assert tasks[2].data["sop"] is None and "SOP" not in tasks[2].text  # locked doc never linked
+    assert tasks[4].data["when"] == "unfinished from last week" and tasks[4].data["sop"] == "S2"
+    sops = [f for f in s.facts if f.kind == "sop"]
+    assert [(x.id, x.data["resource_id"], x.data["task_fact"]) for x in sops] == [
+        ("S1", "sop-vsl", tasks[0].id), ("S2", "sop-kpi", tasks[4].id)]
+
+
+def test_roadmap_without_attached_sops_has_no_sop_facts(roadmap_env):
+    roadmap_env["weeks"][date(2026, 12, 7)] = _week(date(2026, 12, 7), [_task("Call 10 leads")])
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert not [f for f in s.facts if f.kind == "sop"]
+
+
+def test_roadmap_first_week_has_no_previous_week(roadmap_env):
+    roadmap_env["start"] = date(2026, 12, 7)
+    roadmap_env["weeks"][date(2026, 11, 30)] = _week(date(2026, 11, 30), [_task("Should not appear")])
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert all("Should not appear" not in f.text for f in s.facts)
+
+
+def test_roadmap_not_started_and_empty(roadmap_env):
+    roadmap_env["start"] = date(2027, 1, 4)
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert s.facts[0].text == "Roadmap starts Jan 4, 2027."
+    roadmap_env["start"] = date(2026, 10, 5)
+    s = F.roadmap_section(None, ORG, org_today=TODAY)
+    assert s.status == F.INSUFFICIENT and "Nothing on the roadmap" in s.reason
+
+
+def test_roadmap_task_caps(roadmap_env):
+    roadmap_env["weeks"][date(2026, 12, 7)] = _week(date(2026, 12, 7), [_task(f"t{i}") for i in range(9)])
+    roadmap_env["weeks"][date(2026, 11, 30)] = _week(date(2026, 11, 30), [_task(f"old{i}") for i in range(9)])
+    tasks = [f for f in F.roadmap_section(None, ORG, org_today=TODAY).facts if f.kind == "task"]
+    assert len(tasks) == F.ROADMAP_TASKS_MAX + F.ROADMAP_CARRIED_MAX

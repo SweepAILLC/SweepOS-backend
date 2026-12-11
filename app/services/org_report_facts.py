@@ -757,3 +757,113 @@ def ads_section(db: Session, org_id: uuid.UUID, period: Period, *, now=None) -> 
         extra_note = f"{stale_open} older ads alert{'s' if stale_open != 1 else ''} left out: the ad did not spend this week or the alert has not been re-checked in {ADS_ALERT_FRESH_DAYS} days."
         horizon.note = f"{horizon.note} {extra_note}" if horizon.note else extra_note
     return Section("ads", OK, horizon=horizon, facts=facts, extra={"link_path": "/?tab=content_studio&sub=ads"})
+
+
+# ----- Roadmap and SOPs (consulting) ------------------------------------------------------
+
+ROADMAP_TASKS_MAX = 5
+ROADMAP_CARRIED_MAX = 3
+_TARGET_LABELS = (
+    ("revenue_cents", "cash collected"), ("closes", "closes"), ("calls_booked", "calls booked"),
+    ("calls_taken", "calls taken"), ("leads", "leads"), ("posts", "posts"),
+)
+
+
+def _fmt_target(key: str, v: Optional[float]) -> str:
+    if v is None:
+        return "-"
+    if key == "revenue_cents":
+        return f"${float(v) / 100:,.0f}"
+    return f"{float(v):,.0f}" if float(v).is_integer() else f"{float(v):,.1f}"
+
+
+def roadmap_section(db: Session, org_id: uuid.UUID, *, org_today: date) -> Section:
+    """Published roadmap only (what the org itself sees): pacing, last week's targets vs
+    actuals, this week's open tasks plus last week's unfinished ones. A SOP becomes a fact
+    only when one of those tasks has it attached and the org can open it."""
+    from app.services.client_roadmap_view import build_view, doc_is_visible, get_roadmap
+
+    if not has_matrix_access(db, org_id):  # same consulting rule as the roadmap tab
+        return Section("roadmap", UNAVAILABLE)
+    try:
+        roadmap = get_roadmap(db, org_id, published_only=True)
+        if roadmap is None:
+            return Section("roadmap", UNAVAILABLE)
+        view = build_view(db, roadmap, today=org_today)
+        cur_week = view["week"]
+        prev_start = cur_week["week_start"] - timedelta(days=7)
+        prev = None
+        if prev_start >= view["roadmap"]["start_date"]:
+            prev = build_view(db, roadmap, week=prev_start, today=org_today)["week"]
+            if prev["week_start"] != prev_start:
+                prev = None
+    except Exception:
+        LOG.exception("org report: roadmap facts failed for org %s", org_id)
+        _safe_rollback(db)
+        return Section("roadmap", INSUFFICIENT, reason="The roadmap could not be loaded this week.")
+
+    rm_info = view["roadmap"]
+    start, end = rm_info["start_date"], rm_info["end_date"]
+    extra = {"link_path": "/?tab=roadmap", "title": rm_info.get("title")}
+    horizon = Horizon(start=start.isoformat(), end=end.isoformat())
+    if org_today > end:
+        return Section("roadmap", INSUFFICIENT, horizon=horizon, extra=extra,
+                       reason=f"Your roadmap ended on {fmt_day(end)}, {end.year}. Ask your coach about the next phase.")
+
+    ids = Ids("R")
+    facts: List[Fact] = []
+    pacing = view.get("pacing") or {}
+    if org_today < start:
+        facts.append(Fact(ids.next(), "pacing", f"Roadmap starts {fmt_day(start)}, {start.year}.", {"status": "not_started"}))
+    elif pacing.get("status") and pacing.get("reason"):
+        text = f"Roadmap pacing: {str(pacing['status']).replace('_', ' ')}. {pacing['reason']}"
+        if pacing.get("run_rate_cents") is not None and rm_info.get("target_monthly_revenue_cents"):
+            text += (f" Last 30 days {_fmt_target('revenue_cents', pacing['run_rate_cents'])} vs "
+                     f"{_fmt_target('revenue_cents', rm_info['target_monthly_revenue_cents'])} monthly target.")
+        facts.append(Fact(ids.next(), "pacing", text, {"status": pacing.get("status"), "ratio": pacing.get("ratio")}))
+
+    if prev is not None:
+        pairs = []
+        for key, label in _TARGET_LABELS:
+            t = (prev.get("targets") or {}).get(key)
+            a = (prev.get("actuals") or {}).get(key)
+            if t is not None and a is not None:
+                pairs.append(f"{label} {_fmt_target(key, a)} of {_fmt_target(key, t)}")
+        if pairs:
+            span = fmt_range(prev["week_start"], prev["week_end"])
+            facts.append(Fact(ids.next(), "week_targets", f"Last roadmap week ({span}) actual vs target: " + ", ".join(pairs),
+                              {"week_start": prev["week_start"].isoformat()}))
+
+    if cur_week.get("focus"):
+        facts.append(Fact(ids.next(), "week_focus",
+                          f"This week's roadmap focus ({fmt_range(cur_week['week_start'], cur_week['week_end'])}): "
+                          f"{_clip(cur_week['focus'], 200)}", {}))
+
+    open_now = [t for t in cur_week.get("tasks") or [] if not t.get("completed")][:ROADMAP_TASKS_MAX]
+    carried = [t for t in (prev or {}).get("tasks") or [] if not t.get("completed")][:ROADMAP_CARRIED_MAX]
+    sop_ids = Ids("S")
+    sops: Dict[str, Fact] = {}
+    for when, tasks in (("this week", open_now), ("unfinished from last week", carried)):
+        for t in tasks:
+            fid = ids.next()
+            text = f"Roadmap task ({when}): {_clip(t.get('title'), 120)}"
+            if t.get("description"):
+                text += f" - {_clip(t['description'], 160)}"
+            if t.get("due_date"):
+                text += f" (due {fmt_day(t['due_date'])})"
+            data = {"task_id": str(t.get("id")), "title": t.get("title"), "when": when, "sop": None}
+            res = t.get("resource") or {}
+            rid = res.get("resource_id") or t.get("resource_doc_id")
+            if rid and doc_is_visible(db, org_id, rid):
+                if rid not in sops:
+                    sid = sop_ids.next()
+                    sops[rid] = Fact(sid, "sop", f"SOP \"{_clip(res.get('title') or rid, 100)}\" (attached to {fid})",
+                                     {"resource_id": rid, "title": res.get("title") or rid, "task_fact": fid})
+                data["sop"] = sops[rid].id
+                text += f"; SOP {sops[rid].id} attached"
+            facts.append(Fact(fid, "task", text, data))
+    facts.extend(sops.values())
+    if not facts:
+        return Section("roadmap", INSUFFICIENT, horizon=horizon, extra=extra,
+                       reason="Nothing on the roadmap for this week yet.")
+    return Section("roadmap", OK, horizon=horizon, facts=facts, extra=extra)
