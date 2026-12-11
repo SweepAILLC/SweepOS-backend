@@ -86,7 +86,15 @@ def _email_worthy(row: PipelineNotification, high_priority_only: bool) -> bool:
     return not high_priority_only or row.priority == "high"
 
 
-def render_digest(rows: Sequence[PipelineNotification], org_name: str) -> Tuple[str, str]:
+def render_digest(
+    rows: Sequence[PipelineNotification],
+    org_name: str,
+    contacts: Optional[Dict[uuid.UUID, Any]] = None,
+) -> Tuple[str, str]:
+    """contacts: client_id -> LeadContact (lead_contact.load_contacts), shown under each card."""
+    from app.services.lead_contact import contact_links_html
+
+    contacts = contacts or {}
     n = len(rows)
     subject = f"{n} pipeline follow-up{'s' if n != 1 else ''} for today — {org_name}"
     frontend = (getattr(settings, "FRONTEND_URL", None) or "http://localhost:3003").rstrip("/")
@@ -100,10 +108,14 @@ def render_digest(rows: Sequence[PipelineNotification], org_name: str) -> Tuple[
             else ""
         )
         score = f" · score {r.lead_score}" if r.lead_score is not None else ""
+        contact_html = contact_links_html(contacts.get(r.client_id)) if r.client_id else ""
+        contact_line = (
+            f"<div style='font-size:13px;margin-top:4px;'>{contact_html}</div>" if contact_html else ""
+        )
         items.append(
             "<tr>"
             f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{badge}"
-            f"<a href='{html.escape(link)}'>{html.escape(r.title)}</a></td>"
+            f"<a href='{html.escape(link)}'>{html.escape(r.title)}</a>{contact_line}</td>"
             f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;color:#6b7280;'>"
             f"{html.escape(_KIND_LABEL.get(r.kind, r.kind))}{score}</td>"
             "</tr>"
@@ -199,7 +211,11 @@ def _flush_one_org(db: Session, org_id: uuid.UUID, now: datetime) -> bool:
         LOG.info("pipeline digest skipped for org %s: %s", org_id, "no recipients" if not recipients else "no BREVO_API_KEY")
         return False
 
-    subject, body = render_digest(keep, org.name or "your organization")
+    from app.services.lead_contact import load_contacts
+
+    ordered_keep = sorted(keep, key=lambda r: (r.priority != "high", r.created_at or datetime.min))
+    contacts = load_contacts(db, org_id, [r.client_id for r in ordered_keep[:DIGEST_ROW_CAP]])
+    subject, body = render_digest(keep, org.name or "your organization", contacts)
     ok_any = False
     for addr in recipients:
         try:
@@ -239,7 +255,15 @@ def send_test_digest(db: Session, org: Organization) -> Dict[str, Any]:
         PipelineNotification(client_id=uuid.uuid4(), kind=K.WENT_COLD, priority="high", lead_score=78,
                              title="Sample Lead went cold", created_at=now),
     ]
-    subject, body = render_digest(sample, org.name or "your organization")
+    from app.services.lead_contact import LeadContact
+
+    contacts = {
+        sample[1].client_id: LeadContact(
+            client_id=sample[1].client_id, name="Sample Lead", email="sample.lead@example.com",
+            phone="+15555550123", instagram="sample.lead",
+        )
+    }
+    subject, body = render_digest(sample, org.name or "your organization", contacts)
     sent = [a for a in recipients if send_onboarding_email(a, "[Test] " + subject, body)]
     return {
         "success": bool(sent),
