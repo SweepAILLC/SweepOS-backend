@@ -1,0 +1,40 @@
+"""One row per Instagram DM thread (Instagram DMs are 1:1, so the thread is the other participant)."""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import Column, DateTime, ForeignKey, String
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+
+from app.db.session import Base
+
+
+class InstagramConversation(Base):
+    __tablename__ = "instagram_conversations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    ig_thread_id = Column(String(128), nullable=False)
+    ig_participant_id = Column(String(128), nullable=True)
+    participant_username = Column(String(255), nullable=True)
+    first_message_at = Column(DateTime(timezone=True), nullable=True)
+    last_message_at = Column(DateTime(timezone=True), nullable=True)
+    # Last message from the lead; Meta's 24-hour automated-reply window runs from here.
+    last_inbound_at = Column(DateTime(timezone=True), nullable=True)
+    # What opened the thread: "ad" (click-to-DM), "link" (ig.me ref), "story", or "dm".
+    source_type = Column(String(16), nullable=True)
+    ad_id = Column(String(64), nullable=True)
+    referral_ref = Column(String(255), nullable=True)
+    referral = Column(JSONB, nullable=True)
+    assigned_rep_user_id = Column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

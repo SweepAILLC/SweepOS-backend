@@ -26,6 +26,10 @@ class OAuthProvider(str, enum.Enum):
     # the encrypted dashboard subdomain, account_id the display host. See
     # docs/integrations/CLOSELOOP.md.
     CLOSELOOP = "closeloop"
+    # Sweep Meta app token for Instagram DMs and (later) content. account_id is the
+    # Instagram business account id that webhooks are routed by.
+    # See docs/integrations/INSTAGRAM_DM_SETUP.md.
+    INSTAGRAM_DM = "instagram_dm"
 
 
 class OAuthToken(Base):
