@@ -51,6 +51,9 @@ class StatusResponse(BaseModel):
     ig_business_id: Optional[str] = None
     ig_username: Optional[str] = None
     token_expires_at: Optional[datetime] = None
+    # False when subscribing the Page to webhooks failed at connect, or Meta later dropped
+    # it (after an hour of failed deliveries); POST /resubscribe fixes it.
+    webhook_subscribed: Optional[bool] = None
     message: Optional[str] = None
 
 
@@ -142,6 +145,23 @@ def _owned_by_other_org(db: Session, org_id: uuid.UUID, ig_account_id: str) -> b
         .first()
         is not None
     )
+
+
+def _scope_string(*, page_id: str, username: Optional[str], subscribed: bool) -> str:
+    return (
+        f"login_type:facebook_login_for_business|page_id:{page_id}|username:{username or ''}"
+        f"|subscribed:{'1' if subscribed else '0'}"
+    )
+
+
+def _subscribe(page_id: str, page_token: str) -> bool:
+    try:
+        meta.subscribe_page_to_messaging(page_id, page_token)
+        return True
+    except meta.MetaGraphError:
+        # The connection is still stored; /status shows it and /resubscribe retries.
+        logger.warning("instagram_dm: subscribing page to webhooks failed")
+        return False
 
 
 def _rate_limit_graph_call(org_id: uuid.UUID) -> None:
@@ -244,19 +264,14 @@ def instagram_dm_callback(
             status_code=303,
         )
 
-    try:
-        meta.subscribe_page_to_messaging(page_id, page_token)
-    except meta.MetaGraphError:
-        logger.exception("instagram_dm callback: subscribe_apps failed page=%s", page_id)
-        # Continue — the connection is still useful to store; messages just won't
-        # arrive until the subscription is retried (surfaced in /status).
+    subscribed = _subscribe(page_id, page_token)
 
     existing = (
         db.query(OAuthToken)
         .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
         .first()
     )
-    scope = f"page_id:{page_id}|username:{ig_username or ''}"
+    scope = _scope_string(page_id=page_id, username=ig_username, subscribed=subscribed)
     if existing:
         existing.account_id = ig_business_id
         existing.access_token = encrypt_token(page_token)
@@ -409,7 +424,28 @@ def instagram_dm_status(
         ig_business_id=token.account_id,
         ig_username=scope.get("username"),
         token_expires_at=token.expires_at,
+        webhook_subscribed=(scope.get("subscribed") == "1") if "subscribed" in scope else None,
     )
+
+
+@router.post("/resubscribe", response_model=StatusResponse)
+def resubscribe_instagram_dm(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin_or_owner),
+):
+    """Subscribe the connected Page to webhooks again (Meta drops it after an hour of failed deliveries)."""
+    org_id = _org_id(current_user)
+    token = _get_dm_token(db, org_id)
+    scope = _parse_scope(token.scope if token else None)
+    if not token or not scope.get("page_id"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No Facebook-connected Instagram account")
+    _rate_limit_graph_call(org_id)
+    subscribed = _subscribe(scope["page_id"], decrypt_token(token.access_token))
+    token.scope = _scope_string(page_id=scope["page_id"], username=scope.get("username"), subscribed=subscribed)
+    db.commit()
+    if not subscribed:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Meta refused the webhook subscription")
+    return instagram_dm_status(db=db, current_user=current_user)
 
 
 @router.post("/bootstrap-from-env", response_model=BootstrapResponse)
@@ -594,6 +630,13 @@ def disconnect_instagram_dm(
         .first()
     )
     if token:
+        page_id = _parse_scope(token.scope).get("page_id")
+        if page_id:
+            # Best effort: stop Meta sending this Page's DMs to us at all.
+            try:
+                meta.unsubscribe_page(page_id, decrypt_token(token.access_token))
+            except Exception:
+                logger.warning("instagram_dm disconnect: could not unsubscribe page")
         db.delete(token)
         db.commit()
     return {"ok": True, "connected": False}

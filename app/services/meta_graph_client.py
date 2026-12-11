@@ -72,12 +72,29 @@ def _require_app_credentials() -> tuple[str, str]:
 
 
 def build_oauth_dialog_url(*, redirect_uri: str, state: str) -> str:
+    """Facebook Login for Business dialog. With META_IG_LOGIN_CONFIG_ID set (required by
+    this app type), the configuration decides the permissions; scopes are the fallback."""
+    app_id, _ = _require_app_credentials()
+    config_id = (getattr(settings, "META_IG_LOGIN_CONFIG_ID", None) or "").strip()
+    if config_id:
+        params = {
+            "client_id": app_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "config_id": config_id,
+            "response_type": "code",
+            "override_default_response_type": "true",
+        }
+        return f"https://www.facebook.com/{_graph_version()}/dialog/oauth?{urlencode(params)}"
+    return _scoped_dialog_url(app_id=app_id, redirect_uri=redirect_uri, state=state)
+
+
+def _scoped_dialog_url(*, app_id: str, redirect_uri: str, state: str) -> str:
     """Facebook Login for Business dialog URL. `state` carries the org_id.
 
     Scopes cover DM reading, content/insights (replacing Composio) and the Page
     subscription; nothing for sending, ads or commerce.
     """
-    app_id, _ = _require_app_credentials()
     # Only what the inbox and content sync use. App Review rejects permissions the
     # app does not visibly use, and fewer grants mean less exposure if a token leaks.
     scopes = [
@@ -154,6 +171,8 @@ def _request(method: str, path: str, params: Dict[str, Any], *, retries: int = 1
         try:
             if method == "GET":
                 resp = httpx.get(url, params=params, headers=headers, timeout=20.0)
+            elif method == "DELETE":
+                resp = httpx.delete(url, params=params, headers=headers, timeout=20.0)
             else:
                 # Form body for writes: secrets and codes stay out of the URL.
                 resp = httpx.post(url, data=params, headers=headers, timeout=20.0)
@@ -253,6 +272,21 @@ def subscribe_page_to_messaging(page_id: str, page_token: str) -> Dict[str, Any]
         f"{page_id}/subscribed_apps",
         {"subscribed_fields": subscribed_fields, "access_token": page_token},
     )
+
+
+def unsubscribe_page(page_id: str, page_token: str) -> Dict[str, Any]:
+    """Stop this Page's webhooks reaching the app (used on disconnect)."""
+    return _request("DELETE", f"{page_id}/subscribed_apps", {"access_token": page_token})
+
+
+def page_subscription_fields(page_id: str, page_token: str) -> List[str]:
+    """Fields this app is subscribed to on the Page; empty if Meta dropped the subscription."""
+    data = _get(f"{page_id}/subscribed_apps", {"access_token": page_token})
+    app_id = (getattr(settings, "META_APP_ID", None) or "").strip()
+    for app in data.get("data") or []:
+        if isinstance(app, dict) and str(app.get("id")) == app_id:
+            return [f for f in (app.get("subscribed_fields") or []) if isinstance(f, str)]
+    return []
 
 
 def verify_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:

@@ -156,6 +156,10 @@ class Settings(BaseSettings):
     # Instagram DMs through the same Sweep Meta app (docs/integrations/INSTAGRAM_DM_SETUP.md).
     # Any string you choose; Meta echoes it on the webhook GET handshake.
     META_WEBHOOK_VERIFY_TOKEN: Optional[str] = None
+    # Facebook Login for Business configuration for the Instagram inbox (App Dashboard ->
+    # Facebook Login for Business -> Configurations, "Instagram API (Unified Login)").
+    # This product rejects a login dialog without a config_id.
+    META_IG_LOGIN_CONFIG_ID: Optional[str] = None
     META_GRAPH_API_VERSION: str = "v26.0"
     # Read once by POST /instagram-dm/bootstrap-from-env to seed the encrypted row; never in the request path.
     INSTAGRAM_ACCESS_TOKEN: Optional[str] = None

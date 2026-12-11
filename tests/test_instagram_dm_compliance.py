@@ -287,6 +287,7 @@ def test_oauth_asks_only_for_permissions_the_product_uses(monkeypatch):
 
     monkeypatch.setattr(settings, "META_APP_ID", "1")
     monkeypatch.setattr(settings, "META_APP_SECRET", "s")
+    monkeypatch.setattr(settings, "META_IG_LOGIN_CONFIG_ID", None)  # scoped fallback
     url = meta.build_oauth_dialog_url(redirect_uri="https://x/cb", state="st")
     scopes = set(parse_qs(urlparse(url).query)["scope"][0].split(","))
     assert "instagram_manage_messages" in scopes
