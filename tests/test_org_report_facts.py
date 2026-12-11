@@ -245,6 +245,8 @@ def test_quiet_high_score_leads_and_pins(db):
     assert str(high_quiet.id) in got and str(pinned.id) in got and str(dead.id) not in got
     assert all("gone quiet" in f.text for f in s.facts)
     assert len(got) == 3  # 99, 85 and the pinned 20; not the active one, not the pinned-low one
+    pinned_text = next(f.text for f in s.facts if f.data["client_id"] == str(pinned.id))
+    assert "pinned high priority by the team (lead score 20)" in pinned_text and "(low)" not in pinned_text
 
 
 @pg

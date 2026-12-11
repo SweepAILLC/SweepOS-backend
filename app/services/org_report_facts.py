@@ -377,7 +377,12 @@ def leads_section(db: Session, org_id: uuid.UUID, period: Period, *, now=None) -
     for _, c, e in ordered:
         state = _state(c.lifecycle_state)
         bits = [state.replace("_", " ")]
-        if c.lead_score is not None:
+        pin = (c.lead_priority_override or "").strip().lower()
+        if pin in ("high", "low"):
+            # The team's pin wins over the computed band, as on the pipeline board.
+            bits.append(f"pinned {pin} priority by the team"
+                        + (f" (lead score {c.lead_score})" if c.lead_score is not None else ""))
+        elif c.lead_score is not None:
             bits.append(f"lead score {c.lead_score}" + (f" ({c.lead_score_band})" if c.lead_score_band else ""))
         quiet = _days_ago(c.last_activity_at, now)
         if quiet is not None:
