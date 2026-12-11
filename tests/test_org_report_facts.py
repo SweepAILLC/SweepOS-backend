@@ -135,3 +135,147 @@ def test_fact_ids_are_unique_and_prefixed():
     cards = [_card(f"k{i}", i + 1) for i in range(5)]
     s = F.kpi_section(None, ORG, PERIOD, snapshot_fn=_fn(_snap(7, cards, [{"severity": "watch", "message": "m"}]), _snap(0, [])))
     assert [f.id for f in s.facts] == [f"K{i}" for i in range(1, 7)]
+
+
+# ----- Leads (Postgres) -------------------------------------------------------------------
+
+import os  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+
+import pytest  # noqa: E402
+
+PG_URL = os.environ.get("TEST_POSTGRES_URL")
+pg = pytest.mark.skipif(not PG_URL, reason="TEST_POSTGRES_URL not set")
+
+
+@pytest.fixture()
+def db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    engine = create_engine(PG_URL)
+    conn = engine.connect()
+    outer = conn.begin()
+    session = Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
+    try:
+        yield session
+    finally:
+        session.close()
+        outer.rollback()
+        conn.close()
+        engine.dispose()
+
+
+def _org(db, **kw):
+    from app.models.organization import Organization
+
+    o = Organization(id=uuid.uuid4(), name=f"rf-{uuid.uuid4().hex[:6]}", timezone="UTC", **kw)
+    db.add(o)
+    db.flush()
+    return o
+
+
+NOW = datetime(2026, 12, 10, 12, 0)
+
+
+def _lead(db, org, state="cold_lead", score=None, band=None, pin=None, idle_days=10, **kw):
+    from app.models.client import Client
+
+    c = Client(id=uuid.uuid4(), org_id=org.id, first_name=kw.pop("first_name", "Ana"), last_name="Rivera",
+               email=kw.pop("email", f"{uuid.uuid4().hex[:6]}@lead.test"), phone=kw.pop("phone", "+1 555 555 0100"),
+               instagram=kw.pop("instagram", "@ana.r"), lifecycle_state=state, lead_score=score,
+               lead_score_band=band, lead_priority_override=pin,
+               last_activity_at=NOW - timedelta(days=idle_days), meta={}, **kw)
+    db.add(c)
+    db.flush()
+    return c
+
+
+def _event(db, org, client, kind="went_cold", day=date(2026, 12, 5), priority="high", **kw):
+    from app.models.pipeline_notification import PipelineNotification
+
+    e = PipelineNotification(org_id=org.id, client_id=client.id, kind=kind, priority=priority,
+                             title="t", transition_date=day, **kw)
+    db.add(e)
+    db.flush()
+    return e
+
+
+@pg
+def test_leads_events_in_window_and_still_due(db):
+    org = _org(db)
+    due = _lead(db, org, "cold_lead", score=40)
+    moved_on = _lead(db, org, "booked", score=60)  # went cold, then rebooked: not due
+    old = _lead(db, org, "cold_lead")
+    snoozed = _lead(db, org, "cold_lead")
+    _event(db, org, due)
+    _event(db, org, moved_on)
+    _event(db, org, old, day=date(2026, 11, 20))  # before the period
+    _event(db, org, snoozed, snoozed_until=NOW + timedelta(days=1))
+    s = F.leads_section(db, org.id, PERIOD, now=NOW)
+    assert s.status == F.OK
+    assert [f.data["client_id"] for f in s.facts] == [str(due.id)]
+    assert "went cold on Dec 5" in s.facts[0].text
+
+
+@pg
+def test_leads_text_carries_no_contact_details(db):
+    org = _org(db)
+    c = _lead(db, org, "cold_lead", score=72, band="high", first_name="Zelda", email="zelda@lead.test",
+              phone="+1 555 555 0199", instagram="zelda.ig")
+    _event(db, org, c)
+    f = F.leads_section(db, org.id, PERIOD, now=NOW).facts[0]
+    for secret in ("Zelda", "Rivera", "zelda@lead.test", "5550199", "zelda.ig"):
+        assert secret not in f.text
+    assert f.data["email"] == "zelda@lead.test" and f.data["phone"] == "+15555550199"
+    assert f.data["instagram"] == "zelda.ig" and f.data["name"] == "Zelda Rivera"
+
+
+@pg
+def test_quiet_high_score_leads_and_pins(db):
+    org = _org(db)
+    high_quiet = _lead(db, org, "engaged", score=85, band="high", idle_days=5)
+    _lead(db, org, "engaged", score=90, band="high", idle_days=1)  # active: no nudge needed
+    _lead(db, org, "engaged", score=95, band="high", pin="low", idle_days=9)  # pinned low
+    pinned = _lead(db, org, "no_show", score=20, band="low", pin="HIGH", idle_days=9)
+    _lead(db, org, "engaged", score=99, band="high", idle_days=9)
+    dead = _lead(db, org, "dead", score=99, band="high", idle_days=9)
+    s = F.leads_section(db, org.id, PERIOD, now=NOW)
+    got = [f.data["client_id"] for f in s.facts]
+    assert str(high_quiet.id) in got and str(pinned.id) in got and str(dead.id) not in got
+    assert all("gone quiet" in f.text for f in s.facts)
+    assert len(got) == 3  # 99, 85 and the pinned 20; not the active one, not the pinned-low one
+
+
+@pg
+def test_events_rank_before_quiet_leads_and_cap(db):
+    org = _org(db)
+    for i in range(8):
+        _event(db, org, _lead(db, org, "cold_lead", score=i), priority="high" if i % 2 else "normal")
+    for i in range(6):
+        _lead(db, org, "engaged", score=80 + i, band="high")
+    s = F.leads_section(db, org.id, PERIOD, now=NOW)
+    assert len(s.facts) == F.LEADS_MAX and "more in the pipeline board" in s.horizon.note
+    kinds = [f.data["event"] for f in s.facts]
+    assert kinds[:8] == ["went_cold"] * 8 and kinds[8:] == [None, None]
+    high_first = [f.data["lead_score"] for f in s.facts[:4]]
+    assert high_first == [7, 5, 3, 1]  # high-priority events, best score first
+
+
+@pg
+def test_leads_are_org_scoped(db):
+    a, b = _org(db), _org(db)
+    theirs = _lead(db, b, "cold_lead")
+    _event(db, b, theirs)
+    _lead(db, b, "engaged", score=90, band="high")
+    s = F.leads_section(db, a.id, PERIOD, now=NOW)
+    assert s.status == F.INSUFFICIENT and "No leads need a follow-up" in s.reason
+
+
+@pg
+def test_lead_without_contact_details(db):
+    org = _org(db)
+    c = _lead(db, org, "cold_lead", email=None, phone="n/a", instagram="https://evil.com/x")
+    _event(db, org, c)
+    f = F.leads_section(db, org.id, PERIOD, now=NOW).facts[0]
+    assert (f.data["email"], f.data["phone"], f.data["instagram"]) == (None, None, None)

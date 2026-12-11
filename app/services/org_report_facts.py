@@ -266,3 +266,153 @@ def kpi_section(
             f"(needs {KPI_BASELINE_MIN_DAYS})."
         )
     return Section("kpis", OK, horizon=horizon, facts=facts, extra=extra)
+
+
+# ----- Leads ------------------------------------------------------------------------------
+
+LEADS_MAX = 10
+LEADS_SCORED_MAX = 6  # high-score leads gone quiet, on top of this week's follow-up events
+LEADS_QUIET_DAYS = 3  # a high-score lead active in the last 3 days does not need a nudge
+
+_KIND_EVENT = {
+    "went_cold": "went cold",
+    "no_show_reengaged": "missed a call and needs a rebook",
+    "entered_offboarding": "is entering offboarding",
+}
+# A follow-up event is stale once the client has moved on (rebooked, closed, dead).
+_KIND_STILL_DUE = {
+    "went_cold": {"cold_lead", "engaged"},
+    "no_show_reengaged": {"no_show", "engaged", "cold_lead"},
+    "entered_offboarding": {"offboarding"},
+}
+_OPEN_LEAD_STATES = ("engaged", "no_show")
+
+
+def _state(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").lower()
+
+
+def _days_ago(ts, now) -> Optional[int]:
+    if ts is None:
+        return None
+    return max(0, (now - ts.replace(tzinfo=None)).days)
+
+
+def leads_section(db: Session, org_id: uuid.UUID, period: Period, *, now=None) -> Section:
+    """This week's follow-up events plus high-score leads gone quiet; contacts kept out of text."""
+    from datetime import datetime
+
+    from sqlalchemy import func, or_
+
+    from app.models.client import Client
+    from app.models.pipeline_notification import NotificationCategory, PipelineNotification
+    from app.services.lead_contact import load_contacts
+
+    now = now or datetime.utcnow()
+    try:
+        events = (
+            db.query(PipelineNotification)
+            .filter(
+                PipelineNotification.org_id == org_id,
+                PipelineNotification.category == NotificationCategory.PIPELINE,
+                PipelineNotification.client_id.isnot(None),
+                PipelineNotification.transition_date >= period.start,
+                PipelineNotification.transition_date <= period.end,
+            )
+            .order_by(PipelineNotification.transition_date.desc())
+            .limit(200)
+            .all()
+        )
+        quiet_before = now - timedelta(days=LEADS_QUIET_DAYS)
+        scored = (
+            db.query(Client)
+            .filter(
+                Client.org_id == org_id,
+                Client.lifecycle_state.in_(_OPEN_LEAD_STATES),
+                (Client.last_activity_at.is_(None)) | (Client.last_activity_at < quiet_before),
+                # A pin wins over the band, both ways (lead_score.is_high_priority).
+                or_(
+                    func.lower(Client.lead_priority_override) == "high",
+                    (Client.lead_score_band == "high")
+                    & (func.coalesce(func.lower(Client.lead_priority_override), "") != "low"),
+                ),
+            )
+            .order_by(Client.lead_score.desc().nullslast())
+            .limit(LEADS_SCORED_MAX * 2)
+            .all()
+        )
+        ids = {e.client_id for e in events} | {c.id for c in scored}
+        clients = {
+            c.id: c for c in db.query(Client).filter(Client.org_id == org_id, Client.id.in_(ids)).all()
+        } if ids else {}
+        contacts = load_contacts(db, org_id, ids)
+    except Exception:
+        LOG.exception("org report: leads query failed for org %s", org_id)
+        _safe_rollback(db)
+        return Section("leads", INSUFFICIENT, reason="Leads could not be loaded this week.")
+
+    def snoozed(e) -> bool:
+        return e.snoozed_until is not None and e.snoozed_until > now
+
+    # (sort key, client, event or None)
+    picked: Dict[uuid.UUID, tuple] = {}
+    for e in events:
+        c = clients.get(e.client_id)
+        if c is None or e.client_id in picked or snoozed(e):
+            continue
+        if _state(c.lifecycle_state) not in _KIND_STILL_DUE.get(e.kind, set()):
+            continue  # moved on since: rebooked, closed or dead
+        high = e.priority == "high"
+        picked[c.id] = ((0 if high else 1, -(c.lead_score or 0)), c, e)
+    n_scored = 0
+    for c in scored:
+        if c.id in picked or n_scored >= LEADS_SCORED_MAX:
+            continue
+        picked[c.id] = ((2, -(c.lead_score or 0)), c, None)
+        n_scored += 1
+
+    ordered = sorted(picked.values(), key=lambda t: t[0])[:LEADS_MAX]
+    ids_gen = Ids("L")
+    facts: List[Fact] = []
+    for _, c, e in ordered:
+        state = _state(c.lifecycle_state)
+        bits = [state.replace("_", " ")]
+        if c.lead_score is not None:
+            bits.append(f"lead score {c.lead_score}" + (f" ({c.lead_score_band})" if c.lead_score_band else ""))
+        quiet = _days_ago(c.last_activity_at, now)
+        if quiet is not None:
+            bits.append(f"last activity {quiet} day{'s' if quiet != 1 else ''} ago")
+        if c.source_channel:
+            bits.append(f"source {c.source_channel}")
+        factors = [
+            str(f.get("label")) for f in (c.lead_score_factors or [])
+            if isinstance(f, dict) and f.get("label") and (f.get("points") or 0) > 0
+            # Recency factors were true when scored, not now; the real last activity is above.
+            and f.get("key") not in ("recency", "stale")
+        ][:3]
+        if factors:
+            bits.append("signals: " + "; ".join(factors))
+        fid = ids_gen.next()
+        why = f"{_KIND_EVENT.get(e.kind, e.kind)} on {fmt_day(e.transition_date)}" if e else "high-score lead gone quiet"
+        contact = contacts.get(c.id)
+        facts.append(Fact(fid, "lead", f"{fid}: {why}; " + ", ".join(bits), {
+            "client_id": str(c.id),
+            "name": contact.name if contact else "Unnamed lead",
+            "email": contact.email if contact else None,
+            "phone": contact.phone if contact else None,
+            "instagram": contact.instagram if contact else None,
+            "event": e.kind if e else None,
+            "state": state,
+            "lead_score": c.lead_score,
+            "why": why,
+        }))
+
+    horizon = Horizon(start=period.start.isoformat(), end=period.end.isoformat(), samples=len(facts))
+    if not facts:
+        return Section("leads", INSUFFICIENT, horizon=horizon,
+                       reason="No leads need a follow-up this week: nothing went cold, no missed calls, "
+                              "and no high-score lead has gone quiet.")
+    more = len(picked) - len(facts)
+    if more > 0:
+        horizon.note = f"{more} more in the pipeline board."
+    return Section("leads", OK, horizon=horizon, facts=facts)
