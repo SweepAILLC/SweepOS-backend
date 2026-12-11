@@ -610,3 +610,150 @@ def content_section(db: Session, org_id: uuid.UUID, *, now=None) -> Section:
         LOG.exception("org report: content facts failed for org %s", org_id)
         _safe_rollback(db)
         return Section("content", INSUFFICIENT, reason="Content data could not be loaded this week.")
+
+
+# ----- Ads --------------------------------------------------------------------------------
+
+ADS_MIN_SPEND_DAYS = 5  # of the 7 period days; below this the week is too thin to act on
+ADS_BASELINE_MIN_DAYS = 7
+ADS_MAX_ALERTS = 6
+ADS_ALERT_FRESH_DAYS = 2  # an alert must have been re-evaluated this recently
+_ALERT_SEV = {"critical": 0, "warn": 1, "info": 2}
+
+
+def _money(cents: Optional[float], currency: Optional[str]) -> str:
+    if cents is None:
+        return "-"
+    amount = float(cents) / 100.0
+    cur = (currency or "USD").upper()
+    return f"${amount:,.0f}" if cur == "USD" else f"{amount:,.0f} {cur}"
+
+
+def _ad_totals(db: Session, org_id: uuid.UUID, start: date, end: date) -> Dict[str, Any]:
+    """Account totals from campaign-level rows (one level only, so nothing is counted twice)."""
+    from sqlalchemy import func
+
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
+
+    row = db.query(
+        func.coalesce(func.sum(I.spend_cents), 0),
+        func.coalesce(func.sum(I.results), 0),
+        func.coalesce(func.sum(I.impressions), 0),
+        func.coalesce(func.sum(I.clicks), 0),
+        func.count(func.distinct(I.date)).filter(I.spend_cents > 0),
+    ).filter(I.org_id == org_id, I.level == "campaign", I.date >= start, I.date <= end).one()
+    spend, results, impressions, clicks, spend_days = (int(x or 0) for x in row)
+    return {
+        "spend_cents": spend, "results": results, "impressions": impressions, "clicks": clicks,
+        "spend_days": spend_days,
+        "cpr_cents": round(spend / results) if results else None,
+        "cpm_cents": round(spend / impressions * 1000) if impressions else None,
+        "ctr_pct": round(clicks / impressions * 100, 2) if impressions else None,
+    }
+
+
+def ads_section(db: Session, org_id: uuid.UUID, period: Period, *, now=None) -> Section:
+    from datetime import datetime, timezone
+
+    from sqlalchemy import func
+
+    from app.models.meta_ad_account import MetaAdAccount
+    from app.models.meta_ad_alert import MetaAdAlert
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
+
+    now = now or datetime.utcnow()
+    try:
+        account = db.query(MetaAdAccount).filter(MetaAdAccount.org_id == org_id).first()
+        if account is None or not marketing_intel_enabled(db, org_id):
+            return Section("ads", UNAVAILABLE)
+        cur = _ad_totals(db, org_id, period.start, period.end)
+        base = _ad_totals(db, org_id, period.baseline_start, period.baseline_end)
+        last_spend = db.query(func.max(I.date)).filter(
+            I.org_id == org_id, I.level == "campaign", I.spend_cents > 0
+        ).scalar()
+    except Exception:
+        LOG.exception("org report: ads facts failed for org %s", org_id)
+        _safe_rollback(db)
+        return Section("ads", INSUFFICIENT, reason="Ads data could not be loaded this week.")
+
+    window = fmt_range(period.start, period.end)
+    horizon = Horizon(start=period.start.isoformat(), end=period.end.isoformat(), days_with_data=cur["spend_days"])
+    currency = account.currency
+    if cur["spend_days"] < ADS_MIN_SPEND_DAYS:
+        if cur["spend_days"] == 0:
+            reason = f"No ad spend {window}"
+            reason += f" (last spend {fmt_day(last_spend)})." if last_spend else "."
+        else:
+            reason = (f"Ads spent on {cur['spend_days']} of {PERIOD_DAYS} days ({window}); "
+                      f"ads advice needs {ADS_MIN_SPEND_DAYS}.")
+        synced = account.last_synced_at
+        if synced is not None:
+            age = (now.replace(tzinfo=timezone.utc) - synced).days if synced.tzinfo else (now - synced).days
+            if age >= 2:
+                reason += f" Ads last synced {age} days ago; check the Meta connection."
+        return Section("ads", INSUFFICIENT, horizon=horizon, reason=reason)
+
+    ids = Ids("A")
+    facts: List[Fact] = []
+    compare = base["spend_days"] >= ADS_BASELINE_MIN_DAYS
+    text = (f"Ad spend {_money(cur['spend_cents'], currency)} ({window}, {cur['spend_days']} days with spend), "
+            f"{cur['results']} results")
+    if cur["cpr_cents"] is not None:
+        text += f", cost per result {_money(cur['cpr_cents'], currency)}"
+    if cur["ctr_pct"] is not None:
+        text += f", CTR {cur['ctr_pct']:.2f}%"
+    if cur["cpm_cents"] is not None:
+        text += f", CPM {_money(cur['cpm_cents'], currency)}"
+    if compare:
+        text += (f"; prior 4 weeks per week: spend {_money(base['spend_cents'] / BASELINE_WEEKS, currency)}, "
+                 f"{base['results'] / BASELINE_WEEKS:.1f} results")
+        if base["cpr_cents"] is not None:
+            text += f", cost per result {_money(base['cpr_cents'], currency)}"
+    facts.append(Fact(ids.next(), "ad_totals", text, {"current": cur, "baseline": base if compare else None,
+                                                       "currency": currency}))
+
+    # Alerts only about entities that delivered this period and were re-checked recently;
+    # an open alert on an ad that stopped spending weeks ago is history, not advice.
+    try:
+        spent = {
+            (lvl, eid) for lvl, eid in db.query(I.level, I.entity_id).filter(
+                I.org_id == org_id, I.date >= period.start, I.date <= period.end, I.spend_cents > 0
+            ).distinct()
+        }
+        fresh_after = now - timedelta(days=ADS_ALERT_FRESH_DAYS)
+        alerts = db.query(MetaAdAlert).filter(
+            MetaAdAlert.org_id == org_id, MetaAdAlert.status.in_(("open", "acknowledged"))
+        ).all()
+    except Exception:
+        LOG.exception("org report: ads alerts failed for org %s", org_id)
+        _safe_rollback(db)
+        alerts, spent, fresh_after = [], set(), now
+
+    def fresh(a) -> bool:
+        t = a.last_evaluated_at
+        if t is None:
+            return False
+        return (t.replace(tzinfo=None) if t.tzinfo else t) >= fresh_after
+
+    live = [a for a in alerts if (a.level, a.entity_id) in spent and fresh(a)]
+    live.sort(key=lambda a: (0 if a.status == "open" else 1, _ALERT_SEV.get(a.severity, 9)))
+    for a in live[:ADS_MAX_ALERTS]:
+        snap = a.metrics_snapshot or {}
+        name = _clip(snap.get("entity_name") or a.entity_id, 80)
+        evidence = _clip(snap.get("evidence"), 160)
+        t = f"Ads signal [{a.severity}] {a.alert_type.replace('_', ' ')} on {a.level} \"{name}\""
+        if evidence:
+            t += f": {evidence}"
+        t += f". Recommended: {_clip(a.recommended_action, 280)}"
+        facts.append(Fact(ids.next(), "ad_alert", t, {
+            "alert_id": str(a.id), "alert_type": a.alert_type, "severity": a.severity, "level": a.level,
+            "entity_name": name, "playbook": snap.get("playbook"),
+        }))
+    if not compare:
+        horizon.note = (f"No comparison yet: the prior 4 weeks have {base['spend_days']} days of spend "
+                        f"(needs {ADS_BASELINE_MIN_DAYS}).")
+    stale_open = len(alerts) - len(live)
+    if stale_open:
+        extra_note = f"{stale_open} older ads alert{'s' if stale_open != 1 else ''} left out: the ad did not spend this week or the alert has not been re-checked in {ADS_ALERT_FRESH_DAYS} days."
+        horizon.note = f"{horizon.note} {extra_note}" if horizon.note else extra_note
+    return Section("ads", OK, horizon=horizon, facts=facts, extra={"link_path": "/?tab=content_studio&sub=ads"})

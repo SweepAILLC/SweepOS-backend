@@ -393,3 +393,96 @@ def test_organic_reasons_name_last_post_or_ask_to_connect(db, monkeypatch):
     db.flush()
     s = F.content_section(db, org.id, now=NOW)
     assert "0 Instagram posts in the last 28 days" in s.reason and "Aug 13, 2026" in s.reason
+
+
+# ----- Ads (Postgres) ---------------------------------------------------------------------
+
+
+def _ads_org(db, monkeypatch, currency=None, synced=None):
+    from app.models.meta_ad_account import MetaAdAccount
+
+    monkeypatch.setattr(F, "marketing_intel_enabled", lambda db, org_id: True)
+    org = _org(db)
+    db.add(MetaAdAccount(org_id=org.id, meta_ad_account_id="act_1", currency=currency, last_synced_at=synced or NOW))
+    db.flush()
+    return org
+
+
+def _spend(db, org, day, cents, results=1, level="campaign", entity="c1", impressions=1000, clicks=20):
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily
+
+    db.add(MetaAdInsightDaily(org_id=org.id, level=level, entity_id=entity, date=day, spend_cents=cents,
+                              results=results, impressions=impressions, clicks=clicks))
+    db.flush()
+
+
+def _alert(db, org, entity="c1", level="campaign", evaluated=NOW, status="open", severity="critical", kind="creative_fatigue"):
+    from app.models.meta_ad_alert import MetaAdAlert
+
+    db.add(MetaAdAlert(org_id=org.id, level=level, entity_id=entity, alert_type=kind, severity=severity,
+                       status=status, recommended_action="Refresh the ads taking the spend.",
+                       metrics_snapshot={"entity_name": "VSL 1", "evidence": "CPR up 40% over 7 days"},
+                       last_evaluated_at=evaluated))
+    db.flush()
+
+
+@pg
+def test_ads_hidden_without_account_or_marketing_intel(db, monkeypatch):
+    org = _org(db)
+    monkeypatch.setattr(F, "marketing_intel_enabled", lambda db, org_id: True)
+    assert F.ads_section(db, org.id, PERIOD, now=NOW).status == F.UNAVAILABLE
+    org2 = _ads_org(db, monkeypatch)
+    monkeypatch.setattr(F, "marketing_intel_enabled", lambda db, org_id: False)
+    assert F.ads_section(db, org2.id, PERIOD, now=NOW).status == F.UNAVAILABLE
+
+
+@pg
+def test_ads_no_spend_names_last_spend_and_stale_sync(db, monkeypatch):
+    org = _ads_org(db, monkeypatch, synced=NOW - timedelta(days=4))
+    _spend(db, org, date(2026, 12, 1), 5000)
+    s = F.ads_section(db, org.id, PERIOD, now=NOW)
+    assert s.status == F.INSUFFICIENT
+    assert "No ad spend Dec 3 to Dec 9 (last spend Dec 1)." in s.reason and "last synced 4 days ago" in s.reason
+
+
+@pg
+def test_ads_few_spend_days_is_insufficient(db, monkeypatch):
+    org = _ads_org(db, monkeypatch)
+    for d in (3, 4, 5, 6):
+        _spend(db, org, date(2026, 12, d), 5000)
+    s = F.ads_section(db, org.id, PERIOD, now=NOW)
+    assert s.status == F.INSUFFICIENT and "4 of 7 days" in s.reason and s.horizon.days_with_data == 4
+
+
+@pg
+def test_ads_totals_count_one_level_and_compare(db, monkeypatch):
+    org = _ads_org(db, monkeypatch)
+    for d in range(3, 10):
+        _spend(db, org, date(2026, 12, d), 10000, results=2)
+        _spend(db, org, date(2026, 12, d), 10000, results=2, level="adset", entity="s1")  # not double counted
+    for d in range(5, 33):
+        _spend(db, org, date(2026, 11, 5) + timedelta(days=d - 5), 5000, results=1)
+    s = F.ads_section(db, org.id, PERIOD, now=NOW)
+    assert s.status == F.OK
+    t = s.facts[0]
+    assert t.data["current"]["spend_cents"] == 70000 and t.data["current"]["results"] == 14
+    assert "Ad spend $700" in t.text and "cost per result $50" in t.text and "CTR 2.00%" in t.text
+    assert "prior 4 weeks per week: spend $350, 7.0 results" in t.text
+    assert s.horizon.note is None
+
+
+@pg
+def test_ads_alerts_only_for_live_fresh_entities(db, monkeypatch):
+    org = _ads_org(db, monkeypatch, currency="EUR")
+    for d in range(3, 10):
+        _spend(db, org, date(2026, 12, d), 10000)
+    _alert(db, org)  # live, fresh: kept
+    _alert(db, org, entity="c-paused")  # entity did not spend: dropped
+    _alert(db, org, evaluated=NOW - timedelta(days=20), kind="pullback_watch")  # stale: dropped
+    _alert(db, org, status="resolved", kind="scale_ready")  # resolved: never loaded
+    s = F.ads_section(db, org.id, PERIOD, now=NOW)
+    alerts = [f for f in s.facts if f.kind == "ad_alert"]
+    assert [a.data["alert_type"] for a in alerts] == ["creative_fatigue"]
+    assert 'creative fatigue on campaign "VSL 1": CPR up 40% over 7 days' in alerts[0].text
+    assert "700 EUR" in s.facts[0].text
+    assert "2 older ads alerts left out" in s.horizon.note and "No comparison yet" in s.horizon.note
