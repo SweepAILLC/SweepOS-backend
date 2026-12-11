@@ -355,3 +355,23 @@ def test_rendered_report_never_shows_raw_ids(monkeypatch):
            "leads": [], "ads": [], "roadmap": [], "content": {"double_down": [], "new_angles": [], "avoid": []}}
     _, body = R.render("Acme", PERIOD, _sections(), out, ai_attempted=True, cfg=R.DEFAULTS)
     assert "Re-engage Zelda &lt;Rivera&gt; and this" in body and "L1" not in body and "K9" not in body
+
+
+# ----- sender ------------------------------------------------------------------------------
+
+
+def test_reports_send_through_the_global_onboarding_brevo_sender(monkeypatch):
+    """Scheduled and test reports must go out from the same global Brevo account and sender
+    as onboarding invites (BREVO_API_KEY + SUDO_ADMIN_EMAIL), never an org's own Brevo."""
+    import app.services.onboarding_email as onboarding_email
+
+    calls = []
+
+    def fake_send(to_email, subject, html, *a, **k):
+        calls.append((to_email, subject))
+        return to_email != "fails@example.com"
+
+    monkeypatch.setattr(onboarding_email, "send_onboarding_email", fake_send)
+    sent = R.send_html("Weekly report", "<p>hi</p>", ["a@example.com", "fails@example.com"])
+    assert sent == 1
+    assert calls == [("a@example.com", "Weekly report"), ("fails@example.com", "Weekly report")]
