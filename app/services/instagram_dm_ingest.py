@@ -7,10 +7,11 @@ same delivery.
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -26,14 +27,53 @@ MAX_TEXT_CHARS = 4000  # Meta caps a DM at 1000 characters; anything longer is n
 _REFERRAL_KEYS = ("source", "type", "ref", "ad_id")
 
 
+# Attachment types Meta sends that the inbox shows as their own kind.
+ATTACHMENT_TYPES = {
+    "image", "video", "audio", "file", "share", "story_mention", "ig_reel", "reel", "ig_post", "fallback", "like_heart",
+}
+MAX_ATTACHMENTS = 10
+
+
+def _attachments(message: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Type, CDN link and title of each attachment (and of the story a lead replied to)."""
+    out: List[Dict[str, str]] = []
+    raw = message.get("attachments")
+    for a in raw if isinstance(raw, list) else []:
+        if not isinstance(a, dict):
+            continue
+        payload = a.get("payload") if isinstance(a.get("payload"), dict) else {}
+        kind = str(a.get("type") or "file")[:32]
+        item: Dict[str, str] = {"type": kind if kind in ATTACHMENT_TYPES else "file"}
+        url = payload.get("url")
+        if isinstance(url, str) and url.startswith("https://"):
+            item["url"] = url[:2048]
+        title = payload.get("title") or a.get("title")
+        if isinstance(title, str) and title.strip():
+            item["title"] = title.strip()[:200]
+        out.append(item)
+        if len(out) >= MAX_ATTACHMENTS:
+            break
+    story = (message.get("reply_to") or {}).get("story")
+    if isinstance(story, dict) and isinstance(story.get("url"), str) and story["url"].startswith("https://"):
+        out.append({"type": "story", "url": story["url"][:2048]})
+    return out
+
+
 def _message_type(message: Dict[str, Any]) -> str:
     if (message.get("reply_to") or {}).get("story"):
         return "story_reply"
     if message.get("text"):
         return "text"
+    kinds = [a["type"] for a in _attachments(message)]
+    if kinds:
+        return kinds[0] if kinds[0] != "file" or len(kinds) == 1 else "media"
     if message.get("attachments"):
         return "media"
     return "unknown"
+
+
+def encrypt_attachments(items: List[Dict[str, str]]) -> Optional[str]:
+    return encrypt_token(json.dumps(items)) if items else None
 
 
 def _clean_referral(raw: Any) -> Optional[Dict[str, Any]]:
@@ -231,6 +271,7 @@ def ingest_messaging_event(
             sent_at=sent_at,
             message_type=_message_type(message),
             text_encrypted=text_encrypted,
+            attachments_encrypted=encrypt_attachments(_attachments(message)),
             raw_ig_message_id=str(mid)[:255],
         )
         .on_conflict_do_nothing(index_elements=["org_id", "raw_ig_message_id"])

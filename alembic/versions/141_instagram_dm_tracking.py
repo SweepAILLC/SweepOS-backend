@@ -32,6 +32,7 @@ CONVERSATION_ADDS = [
 EVENT_ADDS = [
     sa.Column("sent_by", sa.String(16), nullable=True),
     sa.Column("text_encrypted", sa.Text(), nullable=True),
+    sa.Column("attachments_encrypted", sa.Text(), nullable=True),
 ]
 
 
@@ -120,6 +121,8 @@ def upgrade() -> None:
         sa.Column("message_type", sa.String(32), nullable=True),
         # Message text, Fernet-encrypted with ENCRYPTION_KEY. Never logged.
         sa.Column("text_encrypted", sa.Text(), nullable=True),
+        # Attachment types and Meta CDN links (JSON list), Fernet-encrypted. Files are not copied.
+        sa.Column("attachments_encrypted", sa.Text(), nullable=True),
         # Meta's message id: idempotency key, so webhook retries and gap-fill reads never double-count.
         sa.Column("raw_ig_message_id", sa.String(255), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),

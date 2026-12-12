@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
@@ -29,6 +29,7 @@ from app.models.instagram_conversation import InstagramConversation
 from app.models.instagram_dm_event import InstagramDmEvent
 from app.models.user import User
 from app.services import instagram_dm_pipeline as pipeline
+from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ FILTERS = {"all", "awaiting_reply", "ads"}
 # Message-text search decrypts this many of the org's newest messages (text is encrypted at rest).
 TEXT_SEARCH_SCAN = 2000
 SENDS_PER_MINUTE = 30
+MEDIA_PER_MINUTE = 120
 
 
 def _org_id(user: User) -> uuid.UUID:
@@ -76,6 +78,7 @@ class ThreadSummary(BaseModel):
     last_message_at: Optional[datetime] = None
     last_inbound_at: Optional[datetime] = None
     last_direction: Optional[str] = None
+    last_message_type: Optional[str] = None
     last_message_preview: Optional[str] = None
     message_count: int = 0
     awaiting_reply: bool = False
@@ -95,6 +98,12 @@ class ThreadListResponse(BaseModel):
     offset: int
 
 
+class Attachment(BaseModel):
+    index: int
+    type: str
+    title: Optional[str] = None
+
+
 class Message(BaseModel):
     id: str
     direction: str
@@ -102,6 +111,7 @@ class Message(BaseModel):
     sent_at: datetime
     message_type: Optional[str] = None
     text: Optional[str] = None
+    attachments: List[Attachment] = []
 
 
 class ThreadDetailResponse(BaseModel):
@@ -147,6 +157,7 @@ def _summary(
         last_message_at=_aware(conv.last_message_at),
         last_inbound_at=last_inbound,
         last_direction=direction,
+        last_message_type=last_event.message_type if last_event else None,
         last_message_preview=_preview(last_event),
         message_count=count,
         awaiting_reply=direction == "inbound",
@@ -302,17 +313,7 @@ def get_thread(
     now = datetime.now(timezone.utc)
     return ThreadDetailResponse(
         thread=_summary(conv, events[-1] if events else None, int(count), now, _client_state(db, org_id, conv)),
-        messages=[
-            Message(
-                id=str(e.id),
-                direction=e.direction,
-                sent_by=e.sent_by,
-                sent_at=_aware(e.sent_at),
-                message_type=e.message_type,
-                text=_plain_text(e.text_encrypted),
-            )
-            for e in events
-        ],
+        messages=[_message(e) for e in events],
     )
 
 
@@ -340,6 +341,48 @@ def _message(e: InstagramDmEvent) -> Message:
         sent_at=_aware(e.sent_at),
         message_type=e.message_type,
         text=_plain_text(e.text_encrypted),
+        attachments=[Attachment(**a) for a in media.public_attachments(e)],
+    )
+
+
+@router.get("/threads/{thread_id}/messages/{message_id}/media/{index}")
+def get_media(
+    thread_id: uuid.UUID,
+    message_id: uuid.UUID,
+    index: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Stream one attachment from Meta's CDN. Nothing is stored; links are refreshed when they expire."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    event = (
+        db.query(InstagramDmEvent)
+        .filter(
+            InstagramDmEvent.id == message_id,
+            InstagramDmEvent.org_id == org_id,
+            InstagramDmEvent.conversation_id == conv.id,
+        )
+        .first()
+    )
+    if event is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    check_sliding_window(f"ig_dm_media_{org_id}", MEDIA_PER_MINUTE, 60, endpoint_name="instagram_dm_media")
+    try:
+        body, ctype = media.fetch_attachment(db, org_id, event, index)
+    except media.MediaError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    # SVG can carry script: never served inline.
+    inline = ctype.startswith(media.INLINE_PREFIXES) and "svg" not in ctype
+    return Response(
+        content=body,
+        media_type=ctype if inline else "application/octet-stream",
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline" if inline else 'attachment; filename="instagram-attachment"',
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
     )
 
 

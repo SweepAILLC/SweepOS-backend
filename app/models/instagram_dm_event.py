@@ -42,6 +42,8 @@ class InstagramDmEvent(Base):
     message_type = Column(String(32), nullable=True)
     # Fernet-encrypted with ENCRYPTION_KEY (app.core.encryption). Never logged or returned raw.
     text_encrypted = Column(Text, nullable=True)
+    # JSON list of {type, url?, title?}: Meta CDN links (they expire), Fernet-encrypted. Files are not copied.
+    attachments_encrypted = Column(Text, nullable=True)
     raw_ig_message_id = Column(String(255), nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

@@ -1,0 +1,189 @@
+"""Photos, videos and voice notes in Instagram DMs, streamed from Meta's CDN.
+
+Sweep does not keep copies. Ingest stores each attachment's type and Meta CDN link
+(encrypted); the inbox fetches the file through the backend when someone opens the thread.
+Meta's links are signed and expire: on a 403/404/410 the message is read again from the
+Graph API for a fresh link.
+
+Only Meta hosts are fetched (no SSRF through a forged link), redirects are checked against
+the same list, and files are capped in size.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.core.encryption import decrypt_token
+from app.models.instagram_dm_event import InstagramDmEvent
+from app.services import instagram_login_client as ig_login
+from app.services import meta_graph_client as meta
+from app.services.instagram_dm_ingest import encrypt_attachments
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_HOST_SUFFIXES = (".fbcdn.net", ".cdninstagram.com", ".fbsbx.com")
+ALLOWED_HOSTS = {"lookaside.fbsbx.com", "lookaside.instagram.com"}
+MAX_BYTES = 25 * 1024 * 1024
+MAX_REDIRECTS = 3
+EXPIRED_STATUSES = {403, 404, 410}
+# Content types served inline; anything else is a download.
+INLINE_PREFIXES = ("image/", "video/", "audio/")
+
+
+class MediaError(Exception):
+    def __init__(self, message: str, *, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class MediaExpired(Exception):
+    pass
+
+
+def allowed_url(url: Optional[str]) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        return False
+    if port not in (None, 443):
+        return False
+    return host in ALLOWED_HOSTS or host.endswith(ALLOWED_HOST_SUFFIXES)
+
+
+def read_attachments(event: InstagramDmEvent) -> List[Dict[str, str]]:
+    if not event.attachments_encrypted:
+        return []
+    try:
+        items = json.loads(decrypt_token(event.attachments_encrypted))
+    except Exception:
+        logger.warning("instagram_dm media: could not read attachments event=%s", event.id)
+        return []
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
+def is_legacy_media(event: InstagramDmEvent) -> bool:
+    """A media message stored before attachment links were kept."""
+    return not event.attachments_encrypted and event.message_type == "media"
+
+
+def public_attachments(event: InstagramDmEvent) -> List[Dict[str, Any]]:
+    """What the inbox may see: type and title per attachment, never the CDN link."""
+    items = read_attachments(event)
+    if not items and is_legacy_media(event):
+        return [{"index": 0, "type": "file", "title": None}]
+    return [{"index": i, "type": a.get("type") or "file", "title": a.get("title")} for i, a in enumerate(items)]
+
+
+def download(url: str) -> Tuple[bytes, str]:
+    """Fetch one Meta CDN file: (bytes, content type). Raises MediaExpired or MediaError."""
+    for _ in range(MAX_REDIRECTS + 1):
+        if not allowed_url(url):
+            raise MediaError("This attachment is not hosted by Instagram.", status_code=422)
+        try:
+            with httpx.stream("GET", url, timeout=20.0, follow_redirects=False) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    url = urljoin(url, resp.headers.get("location", ""))
+                    continue
+                if resp.status_code in EXPIRED_STATUSES:
+                    raise MediaExpired()
+                if resp.status_code >= 400:
+                    raise MediaError("Instagram did not return the attachment.")
+                declared = resp.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > MAX_BYTES:
+                    raise MediaError("Attachment is too large to show here.", status_code=413)
+                chunks: List[bytes] = []
+                size = 0
+                for chunk in resp.iter_bytes():
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise MediaError("Attachment is too large to show here.", status_code=413)
+                    chunks.append(chunk)
+                ctype = (resp.headers.get("content-type") or "application/octet-stream").split(";")[0].strip().lower()
+                return b"".join(chunks), ctype
+        except httpx.HTTPError as e:
+            raise MediaError("Could not reach Instagram for the attachment.") from e
+    raise MediaError("Too many redirects for the attachment.")
+
+
+def _first_url(node: Any) -> Optional[str]:
+    """First Meta CDN link in a Graph API attachment object, wherever Meta put it."""
+    if isinstance(node, str):
+        return node if allowed_url(node) else None
+    if isinstance(node, dict):
+        for key in ("url", "file_url", "image_data", "video_data", "audio_data", "payload", "preview_url"):
+            if key in node:
+                found = _first_url(node[key])
+                if found:
+                    return found
+        for value in node.values():
+            found = _first_url(value)
+            if found:
+                return found
+    if isinstance(node, list):
+        for value in node:
+            found = _first_url(value)
+            if found:
+                return found
+    return None
+
+
+def fresh_urls(login_type: str, token: str, mid: str) -> List[Optional[str]]:
+    """Ask the Graph API for the message again; one link per attachment, in order."""
+    params = {"fields": "attachments", "access_token": token}
+    try:
+        if login_type == "instagram_login":
+            data = ig_login._get(f"{ig_login._graph_version()}/{mid}", params)
+        else:
+            data = meta._get(mid, params)
+    except (ig_login.InstagramLoginError, meta.MetaGraphError) as e:
+        logger.warning("instagram_dm media: refresh failed: %s", type(e).__name__)
+        return []
+    raw = data.get("attachments") if isinstance(data, dict) else None
+    items = raw.get("data") if isinstance(raw, dict) else raw
+    return [_first_url(i) for i in items] if isinstance(items, list) else []
+
+
+def fetch_attachment(db: Session, org_id: uuid.UUID, event: InstagramDmEvent, index: int) -> Tuple[bytes, str]:
+    from app.services.instagram_dm_send import SendError, _connection
+
+    items = read_attachments(event)
+    legacy = not items and is_legacy_media(event)
+    if not legacy and (index < 0 or index >= len(items)):
+        raise MediaError("Attachment not found.", status_code=404)
+    url = items[index].get("url") if items else None
+    if url:
+        try:
+            return download(url)
+        except MediaExpired:
+            pass
+    # Link expired (or never sent): read the message again for a fresh one.
+    try:
+        login_type, token, _scope, _account = _connection(db, org_id)
+    except SendError as e:
+        raise MediaError(str(e), status_code=409) from e
+    urls = fresh_urls(login_type, token, event.raw_ig_message_id)
+    new_url = urls[index] if 0 <= index < len(urls) else None
+    if not new_url:
+        raise MediaError("This attachment is no longer available from Instagram.", status_code=410)
+    if legacy:
+        # Stored before attachment links were kept: record what the Graph API returned.
+        items = [{"type": "file", **({"url": u} if u else {})} for u in urls]
+    items[index]["url"] = new_url
+    event.attachments_encrypted = encrypt_attachments(items)
+    db.commit()
+    try:
+        return download(new_url)
+    except MediaExpired as e:
+        raise MediaError("This attachment is no longer available from Instagram.", status_code=410) from e
