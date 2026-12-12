@@ -44,6 +44,8 @@ class InstagramDmEvent(Base):
     text_encrypted = Column(Text, nullable=True)
     # JSON list of {type, url?, title?}: Meta CDN links (they expire), Fernet-encrypted. Files are not copied.
     attachments_encrypted = Column(Text, nullable=True)
+    # Voice note transcript (Whisper), Fernet-encrypted. Made only when someone asks for it.
+    transcript_encrypted = Column(Text, nullable=True)
     raw_ig_message_id = Column(String(255), nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

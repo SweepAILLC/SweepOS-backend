@@ -45,6 +45,8 @@ FILTERS = {"all", "awaiting_reply", "ads"}
 TEXT_SEARCH_SCAN = 2000
 SENDS_PER_MINUTE = 30
 MEDIA_PER_MINUTE = 120
+TRANSCRIPTS_PER_MINUTE = 20
+TRANSCRIPTS_PER_DAY = 300
 
 
 def _org_id(user: User) -> uuid.UUID:
@@ -113,6 +115,8 @@ class Message(BaseModel):
     message_type: Optional[str] = None
     text: Optional[str] = None
     attachments: List[Attachment] = []
+    # Voice note transcript, once someone has asked for it.
+    transcript: Optional[str] = None
 
 
 class ThreadDetailResponse(BaseModel):
@@ -175,19 +179,24 @@ def _text_match_ids(db: Session, org_id: uuid.UUID, q: str) -> List[uuid.UUID]:
     """Threads whose recent messages contain q. Decrypts in memory; nothing is logged."""
     needle = q.lower()
     rows = (
-        db.query(InstagramDmEvent.conversation_id, InstagramDmEvent.text_encrypted)
-        .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.text_encrypted.isnot(None))
+        db.query(InstagramDmEvent.conversation_id, InstagramDmEvent.text_encrypted, InstagramDmEvent.transcript_encrypted)
+        .filter(
+            InstagramDmEvent.org_id == org_id,
+            or_(InstagramDmEvent.text_encrypted.isnot(None), InstagramDmEvent.transcript_encrypted.isnot(None)),
+        )
         .order_by(InstagramDmEvent.sent_at.desc())
         .limit(TEXT_SEARCH_SCAN)
         .all()
     )
     hits = set()
-    for cid, enc in rows:
+    for cid, enc, transcript_enc in rows:
         if cid in hits:
             continue
-        text = _plain_text(enc)
-        if text and needle in text.lower():
-            hits.add(cid)
+        for value in (enc, transcript_enc):
+            text = _plain_text(value)
+            if text and needle in text.lower():
+                hits.add(cid)
+                break
     return list(hits)
 
 
@@ -200,6 +209,22 @@ def _get_conv(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID) -> Instagram
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv
+
+
+def _get_event(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID, message_id: uuid.UUID) -> InstagramDmEvent:
+    conv = _get_conv(db, org_id, thread_id)
+    event = (
+        db.query(InstagramDmEvent)
+        .filter(
+            InstagramDmEvent.id == message_id,
+            InstagramDmEvent.org_id == org_id,
+            InstagramDmEvent.conversation_id == conv.id,
+        )
+        .first()
+    )
+    if event is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return event
 
 
 def _client_state(db: Session, org_id: uuid.UUID, conv: InstagramConversation):
@@ -344,7 +369,36 @@ def _message(e: InstagramDmEvent) -> Message:
         message_type=e.message_type,
         text=_plain_text(e.text_encrypted),
         attachments=[Attachment(**a) for a in media.public_attachments(e)],
+        transcript=media.read_transcript(e),
     )
+
+
+class TranscriptResponse(BaseModel):
+    transcript: str
+
+
+@router.post("/threads/{thread_id}/messages/{message_id}/transcript", response_model=TranscriptResponse)
+def transcribe_message(
+    thread_id: uuid.UUID,
+    message_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Transcribe a voice note with Whisper (once; later calls return the stored text)."""
+    org_id = _org_id(current_user)
+    event = _get_event(db, org_id, thread_id, message_id)
+    existing = media.read_transcript(event)
+    if existing is not None:
+        return TranscriptResponse(transcript=existing)
+    check_sliding_window(f"ig_dm_transcribe_{org_id}", TRANSCRIPTS_PER_MINUTE, 60, endpoint_name="instagram_dm_transcribe")
+    check_sliding_window(
+        f"ig_dm_transcribe_day_{org_id}", TRANSCRIPTS_PER_DAY, 86400, endpoint_name="instagram_dm_transcribe_day"
+    )
+    try:
+        text = media.transcribe_voice_note(db, org_id, event)
+    except media.MediaError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return TranscriptResponse(transcript=text)
 
 
 @router.get("/threads/{thread_id}/messages/{message_id}/media/{index}")
@@ -357,18 +411,7 @@ def get_media(
 ):
     """Stream one attachment from Meta's CDN. Nothing is stored; links are refreshed when they expire."""
     org_id = _org_id(current_user)
-    conv = _get_conv(db, org_id, thread_id)
-    event = (
-        db.query(InstagramDmEvent)
-        .filter(
-            InstagramDmEvent.id == message_id,
-            InstagramDmEvent.org_id == org_id,
-            InstagramDmEvent.conversation_id == conv.id,
-        )
-        .first()
-    )
-    if event is None:
-        raise HTTPException(status_code=404, detail="Message not found")
+    event = _get_event(db, org_id, thread_id, message_id)
     check_sliding_window(f"ig_dm_media_{org_id}", MEDIA_PER_MINUTE, 60, endpoint_name="instagram_dm_media")
     try:
         body, ctype = media.fetch_attachment(db, org_id, event, index)

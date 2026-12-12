@@ -195,7 +195,11 @@ def _wipe_deleted(
 ) -> None:
     updated = db.query(InstagramDmEvent).filter(
         InstagramDmEvent.org_id == org_id, InstagramDmEvent.raw_ig_message_id == mid[:255]
-    ).update({"text_encrypted": None, "message_type": "deleted"}, synchronize_session=False)
+    ).update(
+        # The lead deleted it: drop the text, attachment links and any transcript.
+        {"text_encrypted": None, "attachments_encrypted": None, "transcript_encrypted": None, "message_type": "deleted"},
+        synchronize_session=False,
+    )
     if updated:
         return
     # Meta does not guarantee order: the delete can arrive before the message. Leave a

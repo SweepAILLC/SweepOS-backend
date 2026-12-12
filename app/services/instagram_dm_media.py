@@ -246,3 +246,61 @@ def fetch_attachment(db: Session, org_id: uuid.UUID, event: InstagramDmEvent, in
         return download(new_url)
     except MediaExpired as e:
         raise MediaError("This attachment is no longer available from Instagram.", status_code=410) from e
+
+
+# --- Voice note transcripts -------------------------------------------------------------
+
+VOICE_TYPES = {"audio"}
+TRANSCRIPT_FEATURE = "instagram_dm_voice_transcript"
+_EXT = {"audio/mp4": "m4a", "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/wav": "wav", "audio/webm": "webm",
+        "video/mp4": "mp4", "audio/aac": "m4a", "audio/x-m4a": "m4a"}
+
+
+def read_transcript(event: InstagramDmEvent) -> Optional[str]:
+    if not event.transcript_encrypted:
+        return None
+    try:
+        return decrypt_token(event.transcript_encrypted)
+    except Exception:
+        logger.warning("instagram_dm transcript: could not decrypt event=%s", event.id)
+        return None
+
+
+def voice_index(event: InstagramDmEvent) -> Optional[int]:
+    for i, a in enumerate(read_attachments(event)):
+        if a.get("type") in VOICE_TYPES:
+            return i
+    return None
+
+
+def transcribe_voice_note(db: Session, org_id: uuid.UUID, event: InstagramDmEvent) -> str:
+    """Whisper transcript of the message's voice note, made once and stored encrypted.
+
+    Usage and cost go to llm_usage_event (feature instagram_dm_voice_transcript). The text
+    is never logged.
+    """
+    from app.core.encryption import encrypt_token
+    from app.services.instagram_transcript_service import TranscriptUnavailableError, _whisper_transcribe
+
+    existing = read_transcript(event)
+    if existing is not None:
+        return existing
+    index = voice_index(event)
+    if index is None:
+        raise MediaError("This message has no voice note.", status_code=422)
+    body, ctype = fetch_attachment(db, org_id, event, index)
+    if not ctype.startswith(("audio/", "video/")):
+        raise MediaError("This attachment is not audio.", status_code=422)
+    try:
+        text = _whisper_transcribe(
+            body, f"voice-note.{_EXT.get(ctype, 'mp4')}", org_id, feature=TRANSCRIPT_FEATURE
+        )
+    except TranscriptUnavailableError as e:
+        raise MediaError("Transcription is not set up for this workspace.", status_code=503) from e
+    except httpx.HTTPError as e:
+        logger.warning("instagram_dm transcript: whisper failed org=%s: %s", org_id, type(e).__name__)
+        raise MediaError("Could not transcribe the voice note. Try again in a moment.") from e
+    event.transcript_encrypted = encrypt_token(text)
+    db.commit()
+    logger.info("instagram_dm transcript: stored org=%s event=%s chars=%d", org_id, event.id, len(text))
+    return text

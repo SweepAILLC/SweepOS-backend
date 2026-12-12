@@ -220,3 +220,81 @@ def test_oversized_file_is_refused(monkeypatch):
     with pytest.raises(M.MediaError) as e:
         M.download(CDN)
     assert e.value.status_code == 413
+
+
+def _voice(db, org, mid="vn1"):
+    ingest(db, org.id, IG, _media_msg(mid, [{"type": "audio", "payload": {"url": CDN}}]))
+    db.commit()
+    return _open(db, org)
+
+
+@pg
+def test_voice_note_is_transcribed_once_logged_and_searchable(monkeypatch, db):
+    from app.services import instagram_transcript_service as T
+
+    org = _org(db)
+    c, t, msgs = _voice(db, org)
+    assert msgs[0]["transcript"] is None
+    calls = []
+    monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
+    monkeypatch.setattr(M, "download", lambda url: (b"\x00\x00\x00 ftypM4A", "audio/mp4"))
+
+    def whisper(body, filename, org_id, *, feature):
+        calls.append((filename, org_id, feature))
+        return "can we hop on a call thursday"
+
+    monkeypatch.setattr(T, "_whisper_transcribe", whisper)
+    url = f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/transcript"
+    assert c.post(url).json() == {"transcript": "can we hop on a call thursday"}
+    assert c.post(url).json() == {"transcript": "can we hop on a call thursday"}
+    assert calls == [("voice-note.m4a", org.id, "instagram_dm_voice_transcript")]
+    ev = _events(db, org)[0]
+    assert "thursday" not in ev.transcript_encrypted  # encrypted at rest
+    assert c.get(f"/inbox/threads/{t['id']}").json()["messages"][0]["transcript"] == "can we hop on a call thursday"
+    assert [x["id"] for x in c.get("/inbox/threads", params={"q": "Thursday"}).json()["items"]] == [t["id"]]
+
+
+@pg
+def test_transcribe_refuses_non_voice_and_other_orgs(monkeypatch, db):
+    org = _org(db)
+    other = _org(db, "17841400000000666")
+    ingest(db, org.id, IG, _media_msg("im1", [{"type": "image", "payload": {"url": CDN}}]))
+    db.commit()
+    c, t, msgs = _open(db, org)
+    monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
+    url = f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/transcript"
+    assert c.post(url).status_code == 422
+    assert _client(db, other.id).post(url).status_code == 404
+
+
+@pg
+def test_whisper_not_configured_is_a_clear_503(monkeypatch, db):
+    from app.core.config import settings
+
+    org = _org(db)
+    c, t, msgs = _voice(db, org, "vn2")
+    monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
+    monkeypatch.setattr(M, "download", lambda url: (b"x", "audio/mp4"))
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+    r = c.post(f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/transcript")
+    assert r.status_code == 503
+    assert _events(db, org)[0].transcript_encrypted is None
+
+
+@pg
+def test_deleted_voice_note_loses_link_and_transcript(db):
+    from app.core.encryption import encrypt_token
+
+    org = _org(db)
+    _voice(db, org, "vn3")
+    ev = _events(db, org)[0]
+    ev.transcript_encrypted = encrypt_token("secret plans")
+    db.commit()
+    gone = _msg("vn3", None, sender=LEAD, ts=int(time.time() * 1000), is_deleted=True)
+    gone["message"].pop("text")
+    ingest(db, org.id, IG, gone)
+    db.commit()
+    db.expire_all()
+    ev = _events(db, org)[0]
+    assert ev.message_type == "deleted"
+    assert ev.attachments_encrypted is None and ev.transcript_encrypted is None
