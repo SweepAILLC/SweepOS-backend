@@ -289,6 +289,28 @@ def page_subscription_fields(page_id: str, page_token: str) -> List[str]:
     return []
 
 
+def webhook_signature_source(raw_body: bytes, signature_header: Optional[str]) -> Optional[str]:
+    """Which route signed this delivery: "facebook" (Meta app secret), "instagram"
+    (Instagram app secret), "any" (both secrets are the same), or None (invalid).
+
+    An account subscribed through both Facebook Login and Instagram Login gets every
+    message twice, with differently encoded message ids; the route tells them apart.
+    """
+    meta_secret = (getattr(settings, "META_APP_SECRET", None) or "").strip()
+    ig_secret = (getattr(settings, "INSTAGRAM_APP_SECRET", None) or "").strip()
+    if not verify_webhook_signature(raw_body, signature_header):
+        return None
+    if not meta_secret or not ig_secret or meta_secret == ig_secret:
+        # One secret signs both routes (Instagram Login falls back to the Meta secret).
+        return "any"
+    provided = signature_header.split("=", 1)[1].strip()  # verified above
+    if meta_secret and hmac.compare_digest(
+        hmac.new(meta_secret.encode(), raw_body, hashlib.sha256).hexdigest(), provided
+    ):
+        return "facebook"
+    return "instagram"
+
+
 def verify_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
     """Verify Meta's `X-Hub-Signature-256: sha256=<hmac>` header against the raw body.
 

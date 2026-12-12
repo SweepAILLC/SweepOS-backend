@@ -307,6 +307,53 @@ def test_webhook_subscription_asks_for_messages_referrals_and_standby_only(monke
 # --- Lead usernames (Instagram User Profile API) -----------------------------------
 
 
+def _post_signed_with(monkeypatch, db, body_obj, secret):
+    import hashlib
+    import hmac as _hmac
+    import json as _json
+
+    from tests.test_instagram_dm_ingest import SECRET, _client
+
+    monkeypatch.setattr(settings, "META_APP_SECRET", SECRET)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", "ig_secret")
+    monkeypatch.setattr(W, "SessionLocal", lambda: db)
+    body = _json.dumps(body_obj).encode()
+    sig = "sha256=" + _hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return _client().post("/webhooks/instagram-dm", content=body, headers={"x-hub-signature-256": sig})
+
+
+@pg
+def test_same_message_through_both_routes_is_stored_once(monkeypatch, db):
+    """An account subscribed through Facebook Login and Instagram Login gets each message twice,
+    with differently encoded ids. Only the route the org connected through is kept."""
+    from app.services import instagram_dm_profiles as P
+    from tests.test_instagram_dm_ingest import SECRET
+
+    monkeypatch.setattr(P, "enrich_missing_usernames", lambda *a, **k: 0)
+    org = _org(db)
+    _connect_ig_login(db, org)
+    fb_copy = {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("new_ig_dm_item_m1", "hi")]}]}
+    ig_copy = {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("ig_dm_item_m1", "hi")]}]}
+    assert _post_signed_with(monkeypatch, db, fb_copy, SECRET).json()["queued"] == 0
+    assert _post_signed_with(monkeypatch, db, ig_copy, "ig_secret").json()["queued"] == 1
+    assert [e.raw_ig_message_id for e in _events(db, org)] == ["ig_dm_item_m1"]
+
+
+def test_signature_source_names_the_route(monkeypatch):
+    import hashlib
+    import hmac as _hmac
+
+    monkeypatch.setattr(settings, "META_APP_SECRET", "m")
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", "i")
+    body = b"{}"
+    sig = lambda k: "sha256=" + _hmac.new(k.encode(), body, hashlib.sha256).hexdigest()
+    assert meta.webhook_signature_source(body, sig("m")) == "facebook"
+    assert meta.webhook_signature_source(body, sig("i")) == "instagram"
+    assert meta.webhook_signature_source(body, sig("x")) is None
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", "m")
+    assert meta.webhook_signature_source(body, sig("m")) == "any"
+
+
 def _connect_ig_login(db, org):
     from app.core.encryption import encrypt_token
     from app.models.oauth_token import OAuthProvider, OAuthToken
@@ -323,6 +370,7 @@ def test_new_thread_gets_the_lead_username_once(monkeypatch, db):
 
     org = _org(db)
     _connect_ig_login(db, org)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)  # one secret: either route accepted
     calls = []
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(P, "_lookup", lambda lt, igsid, tok: calls.append((lt, igsid)) or "lead_one")
@@ -339,6 +387,7 @@ def test_failed_lookup_keeps_the_message_and_waits_a_day(monkeypatch, db):
 
     org = _org(db)
     _connect_ig_login(db, org)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)
     calls = []
 
     def boom(lt, igsid, tok):
@@ -360,6 +409,7 @@ def test_rate_limit_stops_lookups(monkeypatch, db):
 
     org = _org(db)
     _connect_ig_login(db, org)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)
     monkeypatch.setattr(P, "_allowed", lambda org_id: False)
     monkeypatch.setattr(P, "_lookup", lambda *a: pytest.fail("looked up while rate limited"))
     _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})

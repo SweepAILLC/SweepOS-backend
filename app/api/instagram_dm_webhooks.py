@@ -59,23 +59,29 @@ def verify_instagram_dm_webhook(
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Webhook verification failed")
 
 
-def _resolve_org_id(db: Session, ig_business_id: str) -> Optional[uuid.UUID]:
-    """The org that connected this Instagram account. Ambiguous or unknown: None (dropped)."""
-    org_ids = {
-        t.org_id
-        for t in db.query(OAuthToken.org_id)
+def _resolve_org(db: Session, ig_business_id: str) -> Optional[Tuple[uuid.UUID, str]]:
+    """The org that connected this Instagram account, and the route it connected through
+    ("instagram" for Instagram Login, else "facebook"). Ambiguous or unknown: None."""
+    rows = (
+        db.query(OAuthToken.org_id, OAuthToken.scope)
         .filter(
             OAuthToken.provider == OAuthProvider.INSTAGRAM_DM,
             OAuthToken.account_id == ig_business_id,
         )
         .limit(2)
         .all()
-    }
-    if len(org_ids) != 1:
-        if org_ids:
+    )
+    if len({r.org_id for r in rows}) != 1:
+        if rows:
             logger.error("instagram_dm webhook: account connected to several orgs, event dropped")
         return None
-    return next(iter(org_ids))
+    route = "instagram" if "login_type:instagram_login" in (rows[0].scope or "") else "facebook"
+    return rows[0].org_id, route
+
+
+def _resolve_org_id(db: Session, ig_business_id: str) -> Optional[uuid.UUID]:
+    resolved = _resolve_org(db, ig_business_id)
+    return resolved[0] if resolved else None
 
 
 async def _read_capped(request: Request) -> bytes:
@@ -113,7 +119,8 @@ async def receive_instagram_dm_webhook(request: Request, background: BackgroundT
 
     # Raw bytes as received: Meta signs its escaped-unicode payload, which is what arrives.
     signature = request.headers.get("x-hub-signature-256")
-    if not meta.verify_webhook_signature(raw_body, signature):
+    source = meta.webhook_signature_source(raw_body, signature)
+    if source is None:
         logger.warning("instagram_dm webhook signature mismatch")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
 
@@ -130,7 +137,7 @@ async def receive_instagram_dm_webhook(request: Request, background: BackgroundT
     if not isinstance(entries, list):
         return {"ok": True, "skipped": True, "reason": "no_entries"}
 
-    row_ids, unresolved = await run_in_threadpool(_record_entries, entries)
+    row_ids, unresolved = await run_in_threadpool(_record_entries, entries, source)
     if unresolved:
         logger.warning("instagram_dm webhook: %d entries had no matching connected org", unresolved)
     if row_ids:
@@ -138,14 +145,18 @@ async def receive_instagram_dm_webhook(request: Request, background: BackgroundT
     return {"ok": True, "queued": len(row_ids), "unresolved_org": unresolved}
 
 
-def _record_entries(entries: list) -> Tuple[List[uuid.UUID], int]:
-    """Write each entry to the durable inbox. Fails as a whole (500, Meta retries) if the DB is down."""
+def _record_entries(entries: list, source: Optional[str] = None) -> Tuple[List[uuid.UUID], int]:
+    """Write each entry to the durable inbox. Fails as a whole (500, Meta retries) if the DB is down.
+
+    `source` is the route that signed the delivery. An entry from the other route than the
+    one the org connected through is a duplicate copy of the same message and is skipped.
+    """
     from app.services.inbound_webhook_inbox import record_inbound_event
 
     db = SessionLocal()
     row_ids: List[uuid.UUID] = []
     unresolved = 0
-    org_cache: Dict[str, Optional[uuid.UUID]] = {}
+    org_cache: Dict[str, Optional[Tuple[uuid.UUID, str]]] = {}
     try:
         for entry in entries:
             if not isinstance(entry, dict) or not entry.get("id"):
@@ -155,8 +166,11 @@ def _record_entries(entries: list) -> Tuple[List[uuid.UUID], int]:
             if not events:
                 continue
             if ig_business_id not in org_cache:
-                org_cache[ig_business_id] = _resolve_org_id(db, ig_business_id)
-            org_id = org_cache[ig_business_id]
+                org_cache[ig_business_id] = _resolve_org(db, ig_business_id)
+            resolved = org_cache[ig_business_id]
+            org_id = resolved[0] if resolved else None
+            if resolved and source in ("facebook", "instagram") and source != resolved[1]:
+                continue  # the copy delivered through the route this org did not connect with
             if org_id is None:
                 unresolved += 1
                 # Account id only (a business id, not message content): shows which
