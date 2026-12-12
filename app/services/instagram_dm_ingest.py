@@ -30,7 +30,33 @@ _REFERRAL_KEYS = ("source", "type", "ref", "ad_id")
 # Attachment types Meta sends that the inbox shows as their own kind.
 ATTACHMENT_TYPES = {
     "image", "video", "audio", "file", "share", "story_mention", "ig_reel", "reel", "ig_post", "fallback", "like_heart",
+    "template",
 }
+
+
+def https_link(value: Any) -> Optional[str]:
+    return value[:2048] if isinstance(value, str) and value.startswith("https://") else None
+
+
+def template_item(node: Dict[str, Any]) -> Dict[str, str]:
+    """A link card (generic template): its title and first button link. Nothing is fetched from the link."""
+    generic = node.get("generic") if isinstance(node.get("generic"), dict) else node
+    elements = generic.get("elements") if isinstance(generic.get("elements"), list) else [generic]
+    first = elements[0] if elements and isinstance(elements[0], dict) else {}
+    item: Dict[str, str] = {"type": "template"}
+    title = first.get("title")
+    if isinstance(title, str) and title.strip():
+        item["title"] = title.strip()[:200]
+    for key in ("buttons", "cta"):
+        for b in first.get(key) or []:
+            link = https_link((b or {}).get("url")) if isinstance(b, dict) else None
+            if link:
+                item["link"] = link
+                return item
+    link = https_link((first.get("default_action") or {}).get("url")) if isinstance(first.get("default_action"), dict) else None
+    if link:
+        item["link"] = link
+    return item
 MAX_ATTACHMENTS = 10
 
 
@@ -43,6 +69,11 @@ def _attachments(message: Dict[str, Any]) -> List[Dict[str, str]]:
             continue
         payload = a.get("payload") if isinstance(a.get("payload"), dict) else {}
         kind = str(a.get("type") or "file")[:32]
+        if kind == "template":
+            out.append(template_item(payload))
+            if len(out) >= MAX_ATTACHMENTS:
+                break
+            continue
         item: Dict[str, str] = {"type": kind if kind in ATTACHMENT_TYPES else "file"}
         url = payload.get("url")
         if isinstance(url, str) and url.startswith("https://"):

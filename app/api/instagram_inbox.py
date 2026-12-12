@@ -102,6 +102,7 @@ class Attachment(BaseModel):
     index: int
     type: str
     title: Optional[str] = None
+    link: Optional[str] = None
 
 
 class Message(BaseModel):
@@ -304,6 +305,7 @@ def get_thread(
         .all()
     )
     events.reverse()
+    media.backfill_legacy(db, org_id, events)
     count = (
         db.query(func.count(InstagramDmEvent.id))
         .filter(InstagramDmEvent.conversation_id == conv.id, InstagramDmEvent.org_id == org_id)

@@ -36,7 +36,7 @@ def test_voice_note_is_stored_encrypted_and_listed_without_its_link(monkeypatch,
     assert "lookaside" not in ev.attachments_encrypted  # encrypted at rest
     c, t, msgs = _open(db, org)
     assert t["last_message_type"] == "audio"
-    assert msgs[0]["attachments"] == [{"index": 0, "type": "audio", "title": None}]
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "audio", "title": None, "link": None}]
     assert "lookaside" not in str(msgs)
 
     monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
@@ -94,21 +94,70 @@ def test_expired_link_is_refreshed_from_the_graph_api(monkeypatch, db):
     assert c.get(f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/media/0").status_code == 410
 
 
-@pg
-def test_media_saved_before_links_were_kept_is_fetched_by_message_id(monkeypatch, db):
+def _legacy(db, org, mid):
     from app.models.instagram_dm_event import InstagramDmEvent
 
-    org = _org(db)
-    ingest(db, org.id, IG, _media_msg("old1", [{"type": "image", "payload": {"url": CDN}}]))
+    ingest(db, org.id, IG, _media_msg(mid, [{"type": "image", "payload": {"url": CDN}}]))
     db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org.id).update(
         {"attachments_encrypted": None, "message_type": "media"})
     db.commit()
+
+
+@pg
+def test_media_saved_before_links_were_kept_is_filled_in_when_the_thread_opens(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _legacy(db, org, "old1")
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(M, "graph_items", lambda lt, tok, mid: [{"type": "image", "url": CDN}])
     c, t, msgs = _open(db, org)
-    assert msgs[0]["attachments"] == [{"index": 0, "type": "file", "title": None}]
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "image", "title": None, "link": None}]
+    assert msgs[0]["message_type"] == "image"
     monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
-    monkeypatch.setattr(M, "fresh_urls", lambda *a: [CDN])
     monkeypatch.setattr(M, "download", lambda url: (b"img", "image/png"))
     assert c.get(f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/media/0").status_code == 200
+
+
+@pg
+def test_unreadable_legacy_media_is_not_asked_for_again(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _legacy(db, org, "old2")
+    calls = []
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(M, "graph_items", lambda *a: calls.append(1) or None)
+    _, t, msgs = _open(db, org)
+    assert msgs[0]["message_type"] == "unavailable" and msgs[0]["attachments"] == []
+    _open(db, org)
+    assert calls == [1]
+
+
+@pg
+def test_link_cards_show_title_and_link_but_never_fetch_it(db):
+    org = _org(db)
+    ingest(db, org.id, IG, _media_msg("t1", [{"type": "template", "payload": {"generic": {"elements": [
+        {"title": "Book a call", "buttons": [{"type": "web_url", "url": "https://cal.com/coach", "title": "Book"}]}
+    ]}}}]))
+    db.commit()
+    _, _, msgs = _open(db, org)
+    assert msgs[0]["message_type"] == "template"
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "template", "title": "Book a call", "link": "https://cal.com/coach"}]
+
+
+def test_graph_generic_template_and_media_kinds(monkeypatch):
+    data = {"attachments": {"data": [
+        {"generic_template": {"title": "Offer", "cta": [{"title": "Go", "url": "https://example.com/o", "type": "web_url"}]}},
+        {"image_data": {"url": "https://scontent.cdninstagram.com/a.jpg"}},
+        {"audio_data": {"url": "https://cdn.fbsbx.com/v.mp4"}},
+    ]}}
+    monkeypatch.setattr(M.ig_login, "_get", lambda path, params: data)
+    assert M.graph_items("instagram_login", "tok", "mid") == [
+        {"type": "template", "title": "Offer", "link": "https://example.com/o"},
+        {"type": "image", "url": "https://scontent.cdninstagram.com/a.jpg"},
+        {"type": "audio", "url": "https://cdn.fbsbx.com/v.mp4"},
+    ]
 
 
 @pg

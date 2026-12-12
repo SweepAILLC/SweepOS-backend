@@ -23,7 +23,7 @@ from app.core.encryption import decrypt_token
 from app.models.instagram_dm_event import InstagramDmEvent
 from app.services import instagram_login_client as ig_login
 from app.services import meta_graph_client as meta
-from app.services.instagram_dm_ingest import encrypt_attachments
+from app.services.instagram_dm_ingest import encrypt_attachments, template_item
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,10 @@ def read_attachments(event: InstagramDmEvent) -> List[Dict[str, str]]:
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
+# Legacy media messages looked up per thread view (one Graph call each).
+BACKFILL_PER_VIEW = 10
+
+
 def is_legacy_media(event: InstagramDmEvent) -> bool:
     """A media message stored before attachment links were kept."""
     return not event.attachments_encrypted and event.message_type == "media"
@@ -82,8 +86,17 @@ def public_attachments(event: InstagramDmEvent) -> List[Dict[str, Any]]:
     """What the inbox may see: type and title per attachment, never the CDN link."""
     items = read_attachments(event)
     if not items and is_legacy_media(event):
-        return [{"index": 0, "type": "file", "title": None}]
-    return [{"index": i, "type": a.get("type") or "file", "title": a.get("title")} for i, a in enumerate(items)]
+        return [{"index": 0, "type": "file", "title": None, "link": None}]
+    return [
+        {
+            "index": i,
+            "type": a.get("type") or "file",
+            "title": a.get("title"),
+            # Only link cards expose a link; CDN file links stay server-side.
+            "link": a.get("link") if a.get("type") == "template" else None,
+        }
+        for i, a in enumerate(items)
+    ]
 
 
 def download(url: str) -> Tuple[bytes, str]:
@@ -139,8 +152,8 @@ def _first_url(node: Any) -> Optional[str]:
     return None
 
 
-def fresh_urls(login_type: str, token: str, mid: str) -> List[Optional[str]]:
-    """Ask the Graph API for the message again; one link per attachment, in order."""
+def graph_items(login_type: str, token: str, mid: str) -> Optional[List[Dict[str, str]]]:
+    """The message's attachments as the Graph API returns them now (None if it could not be read)."""
     params = {"fields": "attachments", "access_token": token}
     try:
         if login_type == "instagram_login":
@@ -148,11 +161,57 @@ def fresh_urls(login_type: str, token: str, mid: str) -> List[Optional[str]]:
         else:
             data = meta._get(mid, params)
     except (ig_login.InstagramLoginError, meta.MetaGraphError) as e:
-        logger.warning("instagram_dm media: refresh failed: %s", type(e).__name__)
-        return []
+        logger.warning("instagram_dm media: graph read failed: %s", type(e).__name__)
+        return None
     raw = data.get("attachments") if isinstance(data, dict) else None
-    items = raw.get("data") if isinstance(raw, dict) else raw
-    return [_first_url(i) for i in items] if isinstance(items, list) else []
+    nodes = raw.get("data") if isinstance(raw, dict) else raw
+    out: List[Dict[str, str]] = []
+    for node in nodes if isinstance(nodes, list) else []:
+        if not isinstance(node, dict):
+            continue
+        if isinstance(node.get("generic_template"), dict):
+            out.append(template_item(node["generic_template"]))
+            continue
+        kind = (
+            "image" if "image_data" in node else "video" if "video_data" in node
+            else "audio" if "audio_data" in node else "file"
+        )
+        item = {"type": kind}
+        url = _first_url(node)
+        if url:
+            item["url"] = url
+        out.append(item)
+    return out
+
+
+def fresh_urls(login_type: str, token: str, mid: str) -> List[Optional[str]]:
+    """One fresh CDN link per attachment, in order."""
+    return [i.get("url") for i in graph_items(login_type, token, mid) or []]
+
+
+def backfill_legacy(db: Session, org_id: uuid.UUID, events: List[InstagramDmEvent]) -> None:
+    """Fill in attachments for media stored before links were kept. Best effort, bounded."""
+    from app.services.instagram_dm_profiles import _allowed
+    from app.services.instagram_dm_send import SendError, _connection
+
+    legacy = [e for e in events if is_legacy_media(e)][:BACKFILL_PER_VIEW]
+    if not legacy:
+        return
+    try:
+        login_type, token, _scope, _account = _connection(db, org_id)
+    except SendError:
+        return
+    for event in legacy:
+        if not _allowed(org_id):
+            break
+        items = graph_items(login_type, token, event.raw_ig_message_id)
+        if items is None or not items:
+            # Not readable through this connection (or gone): stop asking.
+            event.message_type = "unavailable"
+            continue
+        event.attachments_encrypted = encrypt_attachments(items)
+        event.message_type = items[0]["type"]
+    db.commit()
 
 
 def fetch_attachment(db: Session, org_id: uuid.UUID, event: InstagramDmEvent, index: int) -> Tuple[bytes, str]:
