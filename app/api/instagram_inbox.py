@@ -105,6 +105,7 @@ class Attachment(BaseModel):
     type: str
     title: Optional[str] = None
     link: Optional[str] = None
+    has_media: bool = False
 
 
 class Message(BaseModel):

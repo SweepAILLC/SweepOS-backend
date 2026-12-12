@@ -62,6 +62,33 @@ def allowed_url(url: Optional[str]) -> bool:
     return host in ALLOWED_HOSTS or host.endswith(ALLOWED_HOST_SUFFIXES)
 
 
+INSTAGRAM_PAGE_HOSTS = {"instagram.com", "www.instagram.com"}
+
+
+def instagram_page_link(url: Optional[str]) -> Optional[str]:
+    """An https link to a page on instagram.com (a shared reel or post), else None."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme == "https" and (parsed.hostname or "").lower() in INSTAGRAM_PAGE_HOSTS and not parsed.username:
+        return url
+    return None
+
+
+def _normalize(item: Dict[str, str]) -> Dict[str, str]:
+    """Shared reels and posts arrive with an instagram.com page link, not a file: keep it as a link."""
+    url = item.get("url")
+    if url and not allowed_url(url):
+        item = {k: v for k, v in item.items() if k != "url"}
+        page = instagram_page_link(url)
+        if page:
+            item["link"] = page
+    return item
+
+
 def read_attachments(event: InstagramDmEvent) -> List[Dict[str, str]]:
     if not event.attachments_encrypted:
         return []
@@ -70,9 +97,11 @@ def read_attachments(event: InstagramDmEvent) -> List[Dict[str, str]]:
     except Exception:
         logger.warning("instagram_dm media: could not read attachments event=%s", event.id)
         return []
-    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    return [_normalize(i) for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
+# Kinds that are files on Meta's CDN; with no stored link, /media/{index} asks the Graph API.
+STREAMABLE_TYPES = {"image", "video", "audio", "file", "story", "story_mention"}
 # Legacy media messages looked up per thread view (one Graph call each).
 BACKFILL_PER_VIEW = 10
 
@@ -86,14 +115,16 @@ def public_attachments(event: InstagramDmEvent) -> List[Dict[str, Any]]:
     """What the inbox may see: type and title per attachment, never the CDN link."""
     items = read_attachments(event)
     if not items and is_legacy_media(event):
-        return [{"index": 0, "type": "file", "title": None, "link": None}]
+        return [{"index": 0, "type": "file", "title": None, "link": None, "has_media": True}]
     return [
         {
             "index": i,
             "type": a.get("type") or "file",
             "title": a.get("title"),
-            # Only link cards expose a link; CDN file links stay server-side.
-            "link": a.get("link") if a.get("type") == "template" else None,
+            # Link cards and instagram.com pages only; CDN file links stay server-side.
+            "link": a.get("link"),
+            # Whether /media/{index} can stream a file for it.
+            "has_media": bool(a.get("url")) or (a.get("type") in STREAMABLE_TYPES and not a.get("link")),
         }
         for i, a in enumerate(items)
     ]
@@ -221,6 +252,8 @@ def fetch_attachment(db: Session, org_id: uuid.UUID, event: InstagramDmEvent, in
     legacy = not items and is_legacy_media(event)
     if not legacy and (index < 0 or index >= len(items)):
         raise MediaError("Attachment not found.", status_code=404)
+    if items and not items[index].get("url") and items[index].get("link"):
+        raise MediaError("This attachment is a link, not a file.", status_code=422)
     url = items[index].get("url") if items else None
     if url:
         try:

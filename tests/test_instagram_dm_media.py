@@ -36,7 +36,7 @@ def test_voice_note_is_stored_encrypted_and_listed_without_its_link(monkeypatch,
     assert "lookaside" not in ev.attachments_encrypted  # encrypted at rest
     c, t, msgs = _open(db, org)
     assert t["last_message_type"] == "audio"
-    assert msgs[0]["attachments"] == [{"index": 0, "type": "audio", "title": None, "link": None}]
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "audio", "title": None, "link": None, "has_media": True}]
     assert "lookaside" not in str(msgs)
 
     monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
@@ -112,7 +112,7 @@ def test_media_saved_before_links_were_kept_is_filled_in_when_the_thread_opens(m
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(M, "graph_items", lambda lt, tok, mid: [{"type": "image", "url": CDN}])
     c, t, msgs = _open(db, org)
-    assert msgs[0]["attachments"] == [{"index": 0, "type": "image", "title": None, "link": None}]
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "image", "title": None, "link": None, "has_media": True}]
     assert msgs[0]["message_type"] == "image"
     monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
     monkeypatch.setattr(M, "download", lambda url: (b"img", "image/png"))
@@ -143,7 +143,7 @@ def test_link_cards_show_title_and_link_but_never_fetch_it(db):
     db.commit()
     _, _, msgs = _open(db, org)
     assert msgs[0]["message_type"] == "template"
-    assert msgs[0]["attachments"] == [{"index": 0, "type": "template", "title": "Book a call", "link": "https://cal.com/coach"}]
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "template", "title": "Book a call", "link": "https://cal.com/coach", "has_media": False}]
 
 
 def test_graph_generic_template_and_media_kinds(monkeypatch):
@@ -298,3 +298,22 @@ def test_deleted_voice_note_loses_link_and_transcript(db):
     ev = _events(db, org)[0]
     assert ev.message_type == "deleted"
     assert ev.attachments_encrypted is None and ev.transcript_encrypted is None
+
+
+@pg
+def test_shared_reel_is_a_link_to_instagram_not_a_file(monkeypatch, db):
+    org = _org(db)
+    ingest(db, org.id, IG, _media_msg("r1", [{"type": "ig_reel", "payload": {
+        "url": "https://www.instagram.com/reel/AbC123/", "title": "Morning routine", "reel_video_id": "1789"}}]))
+    db.commit()
+    c, t, msgs = _open(db, org)
+    assert msgs[0]["attachments"] == [{"index": 0, "type": "ig_reel", "title": "Morning routine",
+                                       "link": "https://www.instagram.com/reel/AbC123/", "has_media": False}]
+    monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
+    assert c.get(f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/media/0").status_code == 422
+
+
+def test_only_instagram_pages_become_links():
+    assert M._normalize({"type": "share", "url": "https://evil.com/x"}) == {"type": "share"}
+    assert M._normalize({"type": "share", "url": "https://instagram.com.evil.com/x"}) == {"type": "share"}
+    assert M._normalize({"type": "share", "url": CDN}) == {"type": "share", "url": CDN}
