@@ -37,6 +37,10 @@ class InstagramConversation(Base):
     assigned_rep_user_id = Column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    # Custom labels the team adds; the pipeline stage tag comes from the linked client's column.
+    tags = Column(JSONB, nullable=True)
+    # The pipeline card this thread was tagged onto.
+    client_id = Column(UUID(as_uuid=True), ForeignKey("clients.id", ondelete="SET NULL"), nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

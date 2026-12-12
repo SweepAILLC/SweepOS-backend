@@ -1,8 +1,10 @@
-"""Instagram Conversations inbox: read-only view of DMs ingested through the Sweep Meta app.
+"""Instagram Conversations inbox: DMs ingested through the Sweep Meta app.
 
-The inbox does not send. Replying and automation are the SWEEP Setter (white-labeled
-CloseLoop) product; the stats endpoint gives the frontend what it needs to show what an
-org is missing without it (unanswered threads, closing reply windows, reply speed).
+A person can reply by hand (instagram_dm_send enforces Meta's reply windows), search
+threads, and tag them; stage tags place the lead in a pipeline column
+(instagram_dm_pipeline). Automated replies are the SWEEP Setter (white-labeled CloseLoop),
+which stops on a thread once a person replies by hand. The stats endpoint shows what an org
+is missing without it (unanswered threads, closing reply windows, reply speed).
 
 Every query is scoped to the caller's selected org. Message text is decrypted here and
 never logged.
@@ -16,14 +18,18 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, func, select
+from sqlalchemy import Text, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
 from app.core.encryption import decrypt_token
+from app.core.rate_limit import check_sliding_window
+from app.models.client import Client
 from app.models.instagram_conversation import InstagramConversation
 from app.models.instagram_dm_event import InstagramDmEvent
 from app.models.user import User
+from app.services import instagram_dm_pipeline as pipeline
+from app.services import instagram_dm_send
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,6 +40,9 @@ REPLY_WINDOW = timedelta(hours=24)
 CLOSING_SOON = timedelta(hours=4)
 PREVIEW_CHARS = 140
 FILTERS = {"all", "awaiting_reply", "ads"}
+# Message-text search decrypts this many of the org's newest messages (text is encrypted at rest).
+TEXT_SEARCH_SCAN = 2000
+SENDS_PER_MINUTE = 30
 
 
 def _org_id(user: User) -> uuid.UUID:
@@ -72,6 +81,11 @@ class ThreadSummary(BaseModel):
     awaiting_reply: bool = False
     window_open: bool = False
     window_closes_at: Optional[datetime] = None
+    # What a manual reply can do now: "open" (24h), "human_agent" (up to 7 days), "closed".
+    reply_window: str = "closed"
+    stage: Optional[str] = None
+    client_id: Optional[str] = None
+    tags: List[str] = []
 
 
 class ThreadListResponse(BaseModel):
@@ -114,7 +128,13 @@ def _preview(event: Optional[InstagramDmEvent]) -> Optional[str]:
     return text[:PREVIEW_CHARS] if text else None
 
 
-def _summary(conv: InstagramConversation, last_event: Optional[InstagramDmEvent], count: int, now: datetime) -> ThreadSummary:
+def _summary(
+    conv: InstagramConversation,
+    last_event: Optional[InstagramDmEvent],
+    count: int,
+    now: datetime,
+    client_state: object = None,
+) -> ThreadSummary:
     last_inbound = _aware(conv.last_inbound_at)
     closes = last_inbound + REPLY_WINDOW if last_inbound else None
     direction = last_event.direction if last_event else None
@@ -132,6 +152,51 @@ def _summary(conv: InstagramConversation, last_event: Optional[InstagramDmEvent]
         awaiting_reply=direction == "inbound",
         window_open=bool(closes and closes > now),
         window_closes_at=closes,
+        reply_window=instagram_dm_send.window_state(last_inbound, now),
+        stage=pipeline.stage_for_state(client_state) if conv.client_id else None,
+        client_id=str(conv.client_id) if conv.client_id else None,
+        tags=list(conv.tags or []),
+    )
+
+
+def _text_match_ids(db: Session, org_id: uuid.UUID, q: str) -> List[uuid.UUID]:
+    """Threads whose recent messages contain q. Decrypts in memory; nothing is logged."""
+    needle = q.lower()
+    rows = (
+        db.query(InstagramDmEvent.conversation_id, InstagramDmEvent.text_encrypted)
+        .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.text_encrypted.isnot(None))
+        .order_by(InstagramDmEvent.sent_at.desc())
+        .limit(TEXT_SEARCH_SCAN)
+        .all()
+    )
+    hits = set()
+    for cid, enc in rows:
+        if cid in hits:
+            continue
+        text = _plain_text(enc)
+        if text and needle in text.lower():
+            hits.add(cid)
+    return list(hits)
+
+
+def _get_conv(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID) -> InstagramConversation:
+    conv = (
+        db.query(InstagramConversation)
+        .filter(InstagramConversation.id == thread_id, InstagramConversation.org_id == org_id)
+        .first()
+    )
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv
+
+
+def _client_state(db: Session, org_id: uuid.UUID, conv: InstagramConversation):
+    if not conv.client_id:
+        return None
+    return (
+        db.query(Client.lifecycle_state)
+        .filter(Client.id == conv.client_id, Client.org_id == org_id)
+        .scalar()
     )
 
 
@@ -155,6 +220,9 @@ def _last_events_subquery(org_id: uuid.UUID):
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     filter: str = Query("all"),
+    q: Optional[str] = Query(None, max_length=100),
+    stage: Optional[str] = Query(None),
+    tag: Optional[str] = Query(None, max_length=pipeline.MAX_TAG_CHARS),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -162,14 +230,17 @@ def list_threads(
 ):
     if filter not in FILTERS:
         raise HTTPException(status_code=422, detail=f"filter must be one of {sorted(FILTERS)}")
+    if stage and stage not in pipeline.STAGE_TO_STATE:
+        raise HTTPException(status_code=422, detail=f"stage must be one of {sorted(pipeline.STAGE_TO_STATE)}")
     org_id = _org_id(current_user)
     now = datetime.now(timezone.utc)
     last = _last_events_subquery(org_id)
 
     query = (
-        db.query(InstagramConversation, InstagramDmEvent, last.c.n)
+        db.query(InstagramConversation, InstagramDmEvent, last.c.n, Client.lifecycle_state)
         .outerjoin(last, last.c.conversation_id == InstagramConversation.id)
         .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
+        .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == org_id))
         .filter(InstagramConversation.org_id == org_id)
         # A thread holding only a tombstone (a delete that beat its message) has no times yet.
         .filter(InstagramConversation.last_message_at.isnot(None))
@@ -178,6 +249,20 @@ def list_threads(
         query = query.filter(InstagramDmEvent.direction == "inbound")
     elif filter == "ads":
         query = query.filter(InstagramConversation.source_type == "ad")
+    if stage:
+        query = query.filter(Client.lifecycle_state.in_(pipeline.states_for_stage(stage)))
+    if tag:
+        query = query.filter(InstagramConversation.tags.contains([tag]))
+    q = (q or "").strip()
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        query = query.filter(
+            or_(
+                InstagramConversation.participant_username.ilike(like),
+                cast(InstagramConversation.tags, Text).ilike(like),
+                InstagramConversation.id.in_(_text_match_ids(db, org_id, q) or [uuid.uuid4()]),
+            )
+        )
 
     total = query.count()
     rows = (
@@ -186,7 +271,7 @@ def list_threads(
         .limit(limit)
         .all()
     )
-    items = [_summary(conv, ev, int(n or 0), now) for conv, ev, n in rows]
+    items = [_summary(conv, ev, int(n or 0), now, state) for conv, ev, n, state in rows]
     return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -198,13 +283,7 @@ def get_thread(
     current_user: User = Depends(get_current_user),
 ):
     org_id = _org_id(current_user)
-    conv = (
-        db.query(InstagramConversation)
-        .filter(InstagramConversation.id == thread_id, InstagramConversation.org_id == org_id)
-        .first()
-    )
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _get_conv(db, org_id, thread_id)
     # Newest `limit` messages, returned oldest first for reading.
     events = (
         db.query(InstagramDmEvent)
@@ -222,7 +301,7 @@ def get_thread(
     )
     now = datetime.now(timezone.utc)
     return ThreadDetailResponse(
-        thread=_summary(conv, events[-1] if events else None, int(count), now),
+        thread=_summary(conv, events[-1] if events else None, int(count), now, _client_state(db, org_id, conv)),
         messages=[
             Message(
                 id=str(e.id),
@@ -235,6 +314,105 @@ def get_thread(
             for e in events
         ],
     )
+
+
+class SendRequest(BaseModel):
+    text: str
+
+
+class StageRequest(BaseModel):
+    stage: str
+
+
+class TagsRequest(BaseModel):
+    tags: List[str]
+
+
+class TagsResponse(BaseModel):
+    tags: List[str]
+
+
+def _message(e: InstagramDmEvent) -> Message:
+    return Message(
+        id=str(e.id),
+        direction=e.direction,
+        sent_by=e.sent_by,
+        sent_at=_aware(e.sent_at),
+        message_type=e.message_type,
+        text=_plain_text(e.text_encrypted),
+    )
+
+
+@router.post("/threads/{thread_id}/messages", response_model=Message)
+def send_message(
+    thread_id: uuid.UUID,
+    body: SendRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Send a reply typed by this user. Meta's 24-hour / 7-day windows are enforced."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    check_sliding_window(f"ig_dm_send_{org_id}", SENDS_PER_MINUTE, 60, endpoint_name="instagram_dm_send")
+    try:
+        event = instagram_dm_send.send_text(db, org_id, conv, body.text, user_id=current_user.id)
+    except instagram_dm_send.SendError as e:
+        # Raised before anything is written.
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return _message(event)
+
+
+@router.put("/threads/{thread_id}/stage", response_model=ThreadSummary)
+def set_thread_stage(
+    thread_id: uuid.UUID,
+    body: StageRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Tag the thread with a pipeline stage: moves (or creates) the lead's pipeline card."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    try:
+        client = pipeline.set_stage(db, org_id, conv, body.stage)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    db.refresh(conv)
+    return _summary(conv, None, 0, datetime.now(timezone.utc), client.lifecycle_state)
+
+
+@router.put("/threads/{thread_id}/tags", response_model=TagsResponse)
+def set_thread_tags(
+    thread_id: uuid.UUID,
+    body: TagsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    try:
+        conv.tags = pipeline.clean_tags(body.tags) or None
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    db.commit()
+    return TagsResponse(tags=list(conv.tags or []))
+
+
+@router.get("/tags", response_model=TagsResponse)
+def list_tags(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Custom tags already used in this org, for the tag picker."""
+    org_id = _org_id(current_user)
+    tag = func.jsonb_array_elements_text(InstagramConversation.tags).label("tag")
+    rows = (
+        db.query(tag)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.tags.isnot(None))
+        .distinct()
+        .limit(200)
+        .all()
+    )
+    return TagsResponse(tags=sorted({r.tag for r in rows}, key=str.lower))
 
 
 @router.get("/stats", response_model=InboxStatsResponse)

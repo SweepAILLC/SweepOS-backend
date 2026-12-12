@@ -26,6 +26,8 @@ CONVERSATION_ADDS = [
     sa.Column("referral_ref", sa.String(255), nullable=True),
     sa.Column("referral", JSONB, nullable=True),
     sa.Column("profile_checked_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("tags", JSONB, nullable=True),
+    sa.Column("client_id", UUID(as_uuid=True), sa.ForeignKey("clients.id", ondelete="SET NULL"), nullable=True),
 ]
 EVENT_ADDS = [
     sa.Column("sent_by", sa.String(16), nullable=True),
@@ -85,6 +87,10 @@ def upgrade() -> None:
         sa.Column("referral_ref", sa.String(255), nullable=True),
         sa.Column("referral", JSONB, nullable=True),
         sa.Column("assigned_rep_user_id", UUID(as_uuid=True), sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),
+        # Custom labels the team adds to the thread (pipeline stage comes from the linked client).
+        sa.Column("tags", JSONB, nullable=True),
+        # The pipeline card this thread was tagged onto.
+        sa.Column("client_id", UUID(as_uuid=True), sa.ForeignKey("clients.id", ondelete="SET NULL"), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
