@@ -343,6 +343,10 @@ def _resolve_client_board_tags(
                 tags = account_signal_jev.apply_to_tags(tags, decisions)
             except Exception:
                 logger.exception("account_signal_jev board read failed for %s; rule tags kept", client.id)
+    from app.services.no_close import NO_CLOSE_TAG, shows_no_close_tag
+
+    if shows_no_close_tag(client) and NO_CLOSE_TAG not in tags:
+        tags.insert(0, NO_CLOSE_TAG)
     return tags
 
 
@@ -612,6 +616,24 @@ def run_call_insight_for_fathom_record(
         fathom_call_record_id,
         row.id,
     )
+
+    # A sales call that ended without a sale: "no close" tag + move the lead to Engaged.
+    try:
+        from app.services.no_close import mark_from_call_insight
+
+        if mark_from_call_insight(
+            db, client, insight_json, call_id=str(fathom_call_record_id), meeting_at=rec.meeting_at
+        ):
+            db.commit()
+            try:
+                from app.services.health_score_cache_service import invalidate_health_score_cache
+
+                invalidate_health_score_cache(db, client.id, org_id)
+            except Exception:
+                pass
+    except Exception as e:
+        db.rollback()
+        logger.warning("no_close mark skipped record=%s: %s", fathom_call_record_id, e)
 
     # Sweep's own consulting clients: the call's takeaways become draft tasks on the
     # roadmap of the org they run (the coach approves before the client sees them).
