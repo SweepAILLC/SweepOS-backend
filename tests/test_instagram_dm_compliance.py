@@ -396,9 +396,10 @@ def test_failed_lookup_keeps_the_message_and_waits_a_day(monkeypatch, db):
 
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(P, "_lookup", boom)
+    monkeypatch.setattr(P, "_lookup_via_conversations", lambda *a: calls.append("conversations") or None)
     _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})
     _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m2", "hi")]}]})
-    assert len(_events(db, org)) == 2 and len(calls) == 1
+    assert len(_events(db, org)) == 2 and calls == [LEAD, "conversations"]
     (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
     assert c.participant_username is None and c.profile_checked_at is not None
 
@@ -415,6 +416,36 @@ def test_rate_limit_stops_lookups(monkeypatch, db):
     _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hi")]}]})
     (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
     assert c.participant_username is None and c.profile_checked_at is None
+
+
+@pg
+def test_thread_only_the_business_wrote_in_is_named_from_conversations(monkeypatch, db):
+    """Meta refuses the profile lookup without the lead's consent; the Conversations API still names them."""
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _connect_ig_login(db, org)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)
+
+    def refused(lt, igsid, tok):
+        raise RuntimeError("User consent is required to access user profile")
+
+    seen = []
+
+    def get(path, params):
+        seen.append((path, params["user_id"], params["fields"]))
+        return {"data": [{"participants": {"data": [{"id": IG, "username": "biz"}, {"id": LEAD, "username": "lead_two"}]}}]}
+
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(P, "_lookup", refused)
+    import app.services.instagram_login_client as ig_login
+
+    monkeypatch.setattr(ig_login, "_get", get)
+    echo = _msg("o1", "link", sender=IG, recipient=LEAD, is_echo=True)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [echo]}]})
+    (c,) = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
+    assert c.participant_username == "lead_two"
+    assert seen == [(f"{ig_login._graph_version()}/{IG}/conversations", LEAD, "participants")]
 
 
 def test_lookup_uses_the_api_matching_the_connection(monkeypatch):

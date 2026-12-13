@@ -2,8 +2,11 @@
 
 Webhooks carry only the sender's Instagram-scoped id, so threads show "Instagram user"
 until the profile is looked up. Meta allows the lookup for people who have messaged the
-business. Lookups are best effort: capped per delivery, rate limited per org, and an
-account that fails is not retried for a day.
+business. For a thread only the business has written in (comment-to-DM replies, links
+sent first), Meta refuses that lookup ("User consent is required"); the Conversations API
+still lists the thread's participants with their usernames, so it is the fallback.
+Lookups are best effort: capped per delivery, rate limited per org, and a thread that
+fails is not retried for a day.
 """
 from __future__ import annotations
 
@@ -38,6 +41,28 @@ def _lookup(login_type: Optional[str], igsid: str, token: str) -> Optional[str]:
         data = meta._get(igsid, {"fields": _FIELDS, "access_token": token})
     name = (data.get("username") or data.get("name") or "").strip()
     return name[:255] or None
+
+
+def _lookup_via_conversations(login_type: Optional[str], owner_id: Optional[str], igsid: str, token: str) -> Optional[str]:
+    """The participant's username from the Conversations API (owner: IG account or Page id)."""
+    if not owner_id:
+        return None
+    params = {"platform": "instagram", "user_id": igsid, "fields": "participants", "access_token": token}
+    if login_type == "instagram_login":
+        from app.services import instagram_login_client as ig_login
+
+        data = ig_login._get(f"{ig_login._graph_version()}/{owner_id}/conversations", params)
+    else:
+        from app.services import meta_graph_client as meta
+
+        data = meta._get(f"{owner_id}/conversations", params)
+    for conv in data.get("data") or []:
+        for p in ((conv or {}).get("participants") or {}).get("data") or []:
+            if str(p.get("id")) == str(igsid):
+                name = (p.get("username") or p.get("name") or "").strip()
+                if name:
+                    return name[:255]
+    return None
 
 
 def _allowed(org_id: uuid.UUID) -> bool:
@@ -95,7 +120,14 @@ def enrich_missing_usernames(db: Session, org_id: uuid.UUID, *, limit: int = MAX
             name = _lookup(login_type, convo.ig_participant_id, token)
         except Exception as e:  # Graph errors carry no token: clients strip it from messages.
             logger.info("instagram_dm profile lookup failed org=%s: %s", org_id, type(e).__name__)
-            continue
+            name = None
+        if not name and _allowed(org_id):
+            owner = token_row.account_id if login_type == "instagram_login" else scope.get("page_id")
+            try:
+                name = _lookup_via_conversations(login_type, owner, convo.ig_participant_id, token)
+            except Exception as e:
+                logger.info("instagram_dm conversations lookup failed org=%s: %s", org_id, type(e).__name__)
+                continue
         if name:
             convo.participant_username = name
             named += 1
