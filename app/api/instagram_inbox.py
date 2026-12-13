@@ -14,12 +14,12 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
-from sqlalchemy import Text, and_, cast, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Text, and_, cast, func, or_, select, true
+from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
 from app.core.encryption import decrypt_token
@@ -238,21 +238,32 @@ def _client_state(db: Session, org_id: uuid.UUID, conv: InstagramConversation):
     )
 
 
-def _last_events_subquery(org_id: uuid.UUID):
-    """Newest event per conversation plus the event count, in one pass (no N+1)."""
-    ranked = (
-        select(
-            InstagramDmEvent.id.label("event_id"),
-            InstagramDmEvent.conversation_id.label("conversation_id"),
-            func.row_number()
-            .over(partition_by=InstagramDmEvent.conversation_id, order_by=InstagramDmEvent.sent_at.desc())
-            .label("rn"),
-            func.count().over(partition_by=InstagramDmEvent.conversation_id).label("n"),
-        )
-        .where(InstagramDmEvent.org_id == org_id)
-        .subquery()
+def _last_event_lateral():
+    """Each thread's newest event, looked up per thread through the (conversation_id, sent_at)
+    index. A window over every event of the org would read and sort the whole message history
+    on each inbox load; this stays fast however long the history grows."""
+    ev = aliased(InstagramDmEvent)  # the outer query joins InstagramDmEvent too
+    return (
+        select(ev.id.label("event_id"))
+        .where(ev.conversation_id == InstagramConversation.id)
+        .order_by(ev.sent_at.desc())
+        .limit(1)
+        .correlate(InstagramConversation)
+        .lateral("last_event")
     )
-    return select(ranked.c.conversation_id, ranked.c.event_id, ranked.c.n).where(ranked.c.rn == 1).subquery()
+
+
+def _message_counts(db: Session, org_id: uuid.UUID, conversation_ids: List[uuid.UUID]) -> Dict[uuid.UUID, int]:
+    """Message count for the threads on one page (one grouped query)."""
+    if not conversation_ids:
+        return {}
+    rows = (
+        db.query(InstagramDmEvent.conversation_id, func.count(InstagramDmEvent.id))
+        .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id.in_(conversation_ids))
+        .group_by(InstagramDmEvent.conversation_id)
+        .all()
+    )
+    return {cid: int(n) for cid, n in rows}
 
 
 @router.get("/threads", response_model=ThreadListResponse)
@@ -272,11 +283,12 @@ def list_threads(
         raise HTTPException(status_code=422, detail=f"stage must be one of {sorted(pipeline.STAGE_TO_STATE)}")
     org_id = _org_id(current_user)
     now = datetime.now(timezone.utc)
-    last = _last_events_subquery(org_id)
+    last = _last_event_lateral()
 
     query = (
-        db.query(InstagramConversation, InstagramDmEvent, last.c.n, Client.lifecycle_state)
-        .outerjoin(last, last.c.conversation_id == InstagramConversation.id)
+        db.query(InstagramConversation, InstagramDmEvent, Client.lifecycle_state)
+        .select_from(InstagramConversation)
+        .outerjoin(last, true())
         .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
         .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == org_id))
         .filter(InstagramConversation.org_id == org_id)
@@ -309,7 +321,8 @@ def list_threads(
         .limit(limit)
         .all()
     )
-    items = [_summary(conv, ev, int(n or 0), now, state) for conv, ev, n, state in rows]
+    counts = _message_counts(db, org_id, [conv.id for conv, _, _ in rows])
+    items = [_summary(conv, ev, counts.get(conv.id, 0), now, state) for conv, ev, state in rows]
     return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -514,11 +527,12 @@ def inbox_stats(
     org_id = _org_id(current_user)
     now = datetime.now(timezone.utc)
     since = now - timedelta(days=days)
-    last = _last_events_subquery(org_id)
+    last = _last_event_lateral()
 
     rows = (
         db.query(InstagramConversation.source_type, InstagramConversation.last_inbound_at, InstagramDmEvent.direction)
-        .outerjoin(last, last.c.conversation_id == InstagramConversation.id)
+        .select_from(InstagramConversation)
+        .outerjoin(last, true())
         .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
         .filter(InstagramConversation.org_id == org_id, InstagramConversation.last_message_at >= since)
         .all()
