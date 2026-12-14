@@ -493,6 +493,19 @@ def test_token_due_soon_is_refreshed_for_another_60_days(monkeypatch, db):
 
 
 @pg
+def test_token_without_expiry_is_refreshed_to_learn_it(monkeypatch, db):
+    from app.services import instagram_dm_token_refresh as R
+    import app.services.instagram_login_client as ig_login
+
+    org = _org(db)
+    row = _ig_token(db, org, expires_in_days=0)
+    row.expires_at = None
+    db.flush()
+    monkeypatch.setattr(ig_login, "refresh_long_lived_token", lambda t: {"access_token": "new", "expires_in": 60 * 86400})
+    assert R.refresh_expiring_tokens(db) == 1 and row.expires_at is not None
+
+
+@pg
 def test_tokens_not_due_expired_or_page_login_are_left_alone(monkeypatch, db):
     from app.services import instagram_dm_token_refresh as R
     import app.services.instagram_login_client as ig_login
