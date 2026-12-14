@@ -40,6 +40,12 @@ NATIVE_ENUMS = [
     ("userrole", "users", "role", ["OWNER", "ADMIN", "member"]),
 ]
 
+# Native enums create_all does make, but with the Python member names (UPPERCASE) as labels;
+# the migrations created them with the lowercase values, which production rows and queries use.
+ENUM_VALUE_LABELS = [
+    ("auditeventtype", "app.models.audit_log", "AuditEventType"),
+]
+
 
 def main() -> None:
     from sqlalchemy import text
@@ -58,6 +64,9 @@ def main() -> None:
                 db.execute(text(
                     f"ALTER TABLE {table} ALTER COLUMN {column} TYPE {type_name} USING {column}::{type_name}"
                 ))
+        for type_name, module, enum_name in ENUM_VALUE_LABELS:
+            for member in getattr(importlib.import_module(module), enum_name):
+                db.execute(text(f"ALTER TYPE {type_name} ADD VALUE IF NOT EXISTS '{member.value}'"))
         db.commit()
     finally:
         db.close()
