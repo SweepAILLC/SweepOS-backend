@@ -333,8 +333,9 @@ def disconnect_account(db: Session, ig_user_id: str) -> int:
 
 
 def delete_account_data(db: Session, ig_user_id: str) -> int:
-    """Delete everything Sweep stored from this Instagram account's messaging: messages, threads,
-    queued webhook deliveries and the connection itself. Client records the coach created stay
+    """Delete everything Sweep stored from this Instagram account: messages, threads, queued
+    webhook deliveries, organic posts and insights read through this connection, and the
+    connection itself. Client records the coach created stay
     (they are the coach's own CRM data). Returns the number of orgs affected."""
     from app.models.inbound_webhook_event import InboundWebhookEvent
     from app.models.instagram_conversation import InstagramConversation
@@ -342,6 +343,12 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
 
     tokens = _tokens_for_account(db, ig_user_id)
     org_ids = {t.org_id for t in tokens}
+    from app.services.instagram_organic_source import has_insights_grant
+    from app.services.instagram_sync_service import purge_instagram_cache
+
+    for org_id in {t.org_id for t in tokens if has_insights_grant(t.scope)}:
+        # Organic posts and insights came from this account through the same connection.
+        purge_instagram_cache(db, org_id)
     for org_id in org_ids:
         db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org_id).delete(synchronize_session=False)
         db.query(InstagramConversation).filter(InstagramConversation.org_id == org_id).delete(synchronize_session=False)

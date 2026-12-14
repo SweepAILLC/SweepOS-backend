@@ -22,6 +22,7 @@ from app.long_jobs import schedule_background_work
 from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.models.user import User
 from app.services import composio_client as cc
+from app.services import instagram_organic_source as organic
 from app.services.composio_client import (
     ComposioAuthError,
     ComposioConfigError,
@@ -57,6 +58,8 @@ class StatusResponse(BaseModel):
     last_sync_at: Optional[str] = None
     needs_reconnect: bool = False
     message: Optional[str] = None
+    # "instagram_login" (the inbox connection, with insights) or "composio" (legacy fallback).
+    source: Optional[str] = None
 
 
 class SyncResponse(BaseModel):
@@ -368,7 +371,8 @@ def instagram_status(
     creds = cc.get_composio_credentials(db, org_id)
     configured = creds is not None
     auth_config_id = creds["auth_config_id"] if creds else None
-    token = cc.get_instagram_token(db, org_id)
+    login_tok = organic.login_token(db, org_id)
+    token = login_tok or cc.get_instagram_token(db, org_id)
     if token is None:
         return StatusResponse(
             connected=False,
@@ -397,8 +401,12 @@ def instagram_status(
     except Exception:
         pass
 
-    username = cc.instagram_username_from_scope(token.scope)
-    needs_reconnect = cc.instagram_auth_invalid_from_scope(token.scope)
+    if login_tok is not None:
+        username = organic.scope_map(token.scope).get("username") or None
+        needs_reconnect = False
+    else:
+        username = cc.instagram_username_from_scope(token.scope)
+        needs_reconnect = cc.instagram_auth_invalid_from_scope(token.scope)
 
     # Infer capabilities from recent media
     from app.models.instagram_media import InstagramMedia
@@ -430,12 +438,13 @@ def instagram_status(
         capabilities=caps,
         last_sync_at=token.last_sync_at.isoformat() if token.last_sync_at else None,
         needs_reconnect=needs_reconnect,
+        source="instagram_login" if login_tok is not None else "composio",
         message=(
             "Instagram session expired. Reconnect Instagram in Integrations to resume sync."
             if needs_reconnect
             else (
                 None
-                if configured
+                if configured or login_tok is not None
                 else "Composio credentials missing — sync will fail until you re-save them in Integrations."
             )
         ),
@@ -461,10 +470,11 @@ def sync_instagram(
     max_per_hour = int(getattr(settings, "INSTAGRAM_MANUAL_SYNC_MAX_PER_HOUR", 3) or 3)
     max_per_hour = max(1, min(max_per_hour, 12))
 
-    token = cc.get_instagram_token(db, org_id)
+    login_tok = organic.login_token(db, org_id)
+    token = login_tok or cc.get_instagram_token(db, org_id)
     if token is None:
         raise HTTPException(status_code=400, detail="Instagram is not connected for this org")
-    if not cc.composio_configured(db, org_id):
+    if login_tok is None and not cc.composio_configured(db, org_id):
         raise HTTPException(
             status_code=400,
             detail="Composio credentials missing — save them in Integrations first.",
@@ -545,9 +555,13 @@ def get_performance(
         if start:
             payload["range_start"] = start
     # Attach username from token scope when available
-    token = cc.get_instagram_token(db, org_id)
-    if token:
-        payload["username"] = cc.instagram_username_from_scope(token.scope)
+    login_tok = organic.login_token(db, org_id)
+    if login_tok is not None:
+        payload["username"] = organic.scope_map(login_tok.scope).get("username") or None
+    else:
+        token = cc.get_instagram_token(db, org_id)
+        if token:
+            payload["username"] = cc.instagram_username_from_scope(token.scope)
     return payload
 
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
@@ -172,8 +172,19 @@ def _subscribe(page_id: str, page_token: str) -> bool:
         return False
 
 
-def _ig_login_scope_string(*, username: Optional[str], subscribed: bool) -> str:
-    return f"username:{username or ''}|login_type:instagram_login|subscribed:{'1' if subscribed else '0'}"
+def _ig_login_scope_string(*, username: Optional[str], subscribed: bool, insights: bool = False) -> str:
+    # `insights:1` marks a grant of instagram_business_manage_insights: organic intel then
+    # reads from this connection instead of Composio (see instagram_organic_source).
+    out = f"username:{username or ''}|login_type:instagram_login|subscribed:{'1' if subscribed else '0'}"
+    return out + ("|insights:1" if insights else "")
+
+
+def _granted_insights(token_response: Dict[str, Any]) -> bool:
+    """Whether the code exchange's `permissions` include the insights scope."""
+    perms = token_response.get("permissions") if isinstance(token_response, dict) else None
+    if isinstance(perms, str):
+        perms = [p.strip() for p in perms.split(",")]
+    return isinstance(perms, list) and "instagram_business_manage_insights" in perms
 
 
 def _subscribe_ig_login(ig_user_id: str, token: str) -> bool:
@@ -403,7 +414,9 @@ def instagram_login_callback(
     subscribed = _subscribe_ig_login(str(ig_user_id), token_to_store)
 
     existing = _get_dm_token(db, org_id)
-    scope = _ig_login_scope_string(username=username, subscribed=subscribed)
+    scope = _ig_login_scope_string(
+        username=username, subscribed=subscribed, insights=_granted_insights(short_lived)
+    )
     if existing:
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
@@ -467,7 +480,9 @@ def resubscribe_instagram_dm(
     if token and scope.get("login_type") == "instagram_login" and token.account_id:
         _rate_limit_graph_call(org_id)
         subscribed = _subscribe_ig_login(token.account_id, decrypt_token(token.access_token))
-        token.scope = _ig_login_scope_string(username=scope.get("username"), subscribed=subscribed)
+        token.scope = _ig_login_scope_string(
+            username=scope.get("username"), subscribed=subscribed, insights=scope.get("insights") == "1"
+        )
     elif token and scope.get("page_id"):
         _rate_limit_graph_call(org_id)
         subscribed = _subscribe(scope["page_id"], decrypt_token(token.access_token))
