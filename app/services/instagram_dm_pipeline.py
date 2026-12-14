@@ -1,0 +1,228 @@
+"""Conversation tags: custom labels, plus stage tags that place the lead in a pipeline column.
+
+A stage tag is not stored on the thread. Tagging links the thread to a client (found by
+Instagram handle, or created) and moves that client's card; the thread's stage is then read
+back from the card, so moving the card on the Pipeline board changes the tag too.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.models.client import Client, LifecycleState
+from app.models.instagram_conversation import InstagramConversation
+
+logger = logging.getLogger(__name__)
+
+# Stage tag -> pipeline column.
+STAGE_TO_STATE: Dict[str, LifecycleState] = {
+    "cold_lead": LifecycleState.COLD_LEAD,
+    "engaged_lead": LifecycleState.ENGAGED,
+    "booked": LifecycleState.BOOKED,
+    "no_show": LifecycleState.NO_SHOW,
+    "no_close": LifecycleState.DEAD,
+    "closed": LifecycleState.ACTIVE,
+}
+# Pipeline column -> stage tag (Offboarding clients were closed).
+STATE_TO_STAGE: Dict[str, str] = {
+    LifecycleState.COLD_LEAD.value: "cold_lead",
+    LifecycleState.ENGAGED.value: "engaged_lead",
+    LifecycleState.BOOKED.value: "booked",
+    LifecycleState.NO_SHOW.value: "no_show",
+    LifecycleState.DEAD.value: "no_close",
+    LifecycleState.ACTIVE.value: "closed",
+    LifecycleState.OFFBOARDING.value: "closed",
+}
+MAX_TAGS = 10
+MAX_TAG_CHARS = 32
+
+
+def stage_for_state(state: object) -> Optional[str]:
+    if state is None:
+        return None
+    return STATE_TO_STAGE.get(state.value if hasattr(state, "value") else str(state))
+
+
+def states_for_stage(stage: str) -> List[LifecycleState]:
+    return [LifecycleState(s) for s, tag in STATE_TO_STAGE.items() if tag == stage]
+
+
+def clean_tags(raw: List[str]) -> List[str]:
+    """Trim, drop blanks and case-insensitive repeats, cap count and length."""
+    out: List[str] = []
+    seen = set()
+    for t in raw or []:
+        if not isinstance(t, str):
+            continue
+        t = " ".join(t.split())[:MAX_TAG_CHARS]
+        if not t or t.lower() in seen:
+            continue
+        seen.add(t.lower())
+        out.append(t)
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"A conversation can have at most {MAX_TAGS} tags.")
+    return out
+
+
+def _handle(username: Optional[str]) -> Optional[str]:
+    h = (username or "").strip().lstrip("@").lower()
+    return h or None
+
+
+def _find_or_create_client(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Client:
+    if conv.client_id:
+        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+        if client:
+            return client
+    handle = _handle(conv.participant_username)
+    if handle:
+        client = (
+            db.query(Client)
+            .filter(Client.org_id == org_id, func.lower(func.ltrim(func.trim(Client.instagram), "@")) == handle)
+            .order_by(Client.created_at)
+            .first()
+        )
+        if client:
+            return client
+    client = Client(
+        org_id=org_id,
+        first_name=conv.participant_username or "Instagram lead",
+        instagram=conv.participant_username,
+        source_channel="paid" if conv.source_type == "ad" else "organic",
+    )
+    db.add(client)
+    db.flush()
+    return client
+
+
+def set_stage(db: Session, org_id: uuid.UUID, conv: InstagramConversation, stage: str) -> Client:
+    """Move the thread's lead to the stage's pipeline column (creating the card if needed)."""
+    from app.services.client_automation import apply_manual_lifecycle_change
+
+    if stage not in STAGE_TO_STATE:
+        raise ValueError(f"stage must be one of {sorted(STAGE_TO_STATE)}")
+    if not conv.is_lead:
+        raise ValueError("Turn Lead on for this conversation before giving it a pipeline stage.")
+    new_state = STAGE_TO_STATE[stage]
+    client = _find_or_create_client(db, org_id, conv)
+    prev = stage_for_state(client.lifecycle_state)
+    prev_value = getattr(client.lifecycle_state, "value", client.lifecycle_state)
+    entered_dead = new_state == LifecycleState.DEAD and prev_value != LifecycleState.DEAD.value
+    apply_manual_lifecycle_change(client, new_state)
+    conv.client_id = client.id
+    if entered_dead:
+        from app.services.call_insight_service import on_client_became_dead
+
+        nested = db.begin_nested()
+        try:
+            on_client_became_dead(db, org_id, client)
+            nested.commit()
+        except Exception:
+            nested.rollback()
+            logger.warning("instagram_dm stage: dead lifecycle hook failed client=%s", client.id)
+    db.commit()
+    try:
+        from app.services.health_score_cache_service import invalidate_health_score_cache
+
+        invalidate_health_score_cache(db, client.id, org_id)
+    except Exception:
+        logger.warning("instagram_dm stage: health cache invalidation failed client=%s", client.id)
+    logger.info("instagram_dm stage org=%s thread=%s %s -> %s", org_id, conv.id, prev, stage)
+    return client
+
+
+# Booking pages a setter sends when pitching a call. Matched on outbound text only.
+BOOKING_LINK_RE = re.compile(
+    r"(calendly\.com/|cal\.com/|savvycal\.com/|tidycal\.com/|youcanbook\.me|oncehub\.com/|"
+    r"zcal\.co/|meetings\.hubspot\.com/|/widget/booking/|/booking/|/book-a-call|/book-call|/apply)",
+    re.IGNORECASE,
+)
+PITCHED_TAG = "pitched"
+
+
+def has_booking_link(text: Optional[str]) -> bool:
+    return bool(text) and bool(BOOKING_LINK_RE.search(text))
+
+
+def mark_pitched(conv: InstagramConversation, at: datetime) -> bool:
+    """Record the first pitch on the thread. Later pitches keep the first time. Caller commits."""
+    if conv.pitched_at is not None:
+        return False
+    conv.pitched_at = at
+    return True
+
+
+def tags_pitch(tags: List[str]) -> bool:
+    return any(t.lower() == PITCHED_TAG for t in tags or [])
+
+
+class LeadChange:
+    def __init__(self, card_removed: bool = False, card_kept_reason: Optional[str] = None):
+        self.card_removed = card_removed
+        self.card_kept_reason = card_kept_reason
+
+
+# Columns a friend or family member could sit in; a client past these is real history.
+_LEAD_STATES = {
+    LifecycleState.COLD_LEAD.value,
+    LifecycleState.ENGAGED.value,
+    LifecycleState.BOOKED.value,
+    LifecycleState.NO_SHOW.value,
+    LifecycleState.DEAD.value,
+}
+
+
+def _card_history(db: Session, org_id: uuid.UUID, client: Client) -> Optional[str]:
+    """Why the card must not be deleted, or None when it is a bare lead card."""
+    from app.models.client_checkin import ClientCheckIn
+    from app.models.manual_payment import ManualPayment
+    from app.models.stripe_payment import StripePayment
+    from app.models.whop_payment import WhopPayment
+
+    state = getattr(client.lifecycle_state, "value", client.lifecycle_state)
+    if state not in _LEAD_STATES:
+        return "they are a client"
+    for model in (StripePayment, WhopPayment, ManualPayment):
+        if db.query(model.id).filter(model.org_id == org_id, model.client_id == client.id).first():
+            return "they have payments"
+    if db.query(ClientCheckIn.id).filter(ClientCheckIn.org_id == org_id, ClientCheckIn.client_id == client.id).first():
+        return "they have calls on the calendar"
+    return None
+
+
+def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lead: bool) -> LeadChange:
+    """Turn the lead toggle on or off. Off removes the thread's pipeline card, unless the
+    card holds real history (a client, payments or calls); then it is only unlinked."""
+    from app.services.client_delete_service import purge_client_dependencies
+
+    change = LeadChange()
+    conv.is_lead = bool(is_lead)
+    if not is_lead and conv.client_id:
+        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+        conv.client_id = None
+        if client is not None:
+            reason = _card_history(db, org_id, client)
+            if reason:
+                change.card_kept_reason = reason
+            else:
+                # Other threads tagged onto the same card lose the link, not their history.
+                db.query(InstagramConversation).filter(
+                    InstagramConversation.org_id == org_id, InstagramConversation.client_id == client.id
+                ).update({InstagramConversation.client_id: None}, synchronize_session=False)
+                purge_client_dependencies(db, org_id, client.id)
+                db.query(Client).filter(Client.id == client.id, Client.org_id == org_id).delete(
+                    synchronize_session=False
+                )
+                change.card_removed = True
+    db.commit()
+    logger.info(
+        "instagram_dm lead org=%s thread=%s is_lead=%s card_removed=%s",
+        org_id, conv.id, conv.is_lead, change.card_removed,
+    )
+    return change

@@ -137,6 +137,7 @@ def _dispatcher_loop() -> None:
         threading.Thread(target=_target, daemon=True, name=f"{name}-catchup").start()
 
     last_instagram_sync = 0.0
+    last_ig_token_refresh = 0.0
     last_meta_ads_sync = 0.0
     # 0.0 so the first tick after boot runs it — a deploy applies the rule immediately.
     last_follow_up_sweep = 0.0
@@ -172,6 +173,16 @@ def _dispatcher_loop() -> None:
         )
     # Check every 15 min for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (1 h).
     last_closeloop_sync = 0.0
+    # Instagram DMs Meta has that a webhook missed (Conversations API, rate-guarded).
+    last_instagram_dm_reconcile = 0.0
+    instagram_dm_reconcile_interval = float(
+        getattr(settings, "INSTAGRAM_DM_RECONCILE_INTERVAL_SEC", 900) or 900
+    )
+    # Instagram DM activity -> KPI rows (no EOD needed); cheap DB-only recount.
+    last_instagram_dm_kpi_sync = 0.0
+    instagram_dm_kpi_sync_interval = float(
+        getattr(settings, "INSTAGRAM_DM_KPI_SYNC_INTERVAL_SEC", 600) or 600
+    )
     last_matrix_refresh_check = 0.0
     last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
@@ -403,6 +414,21 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("instagram sync enqueue failed")
                     last_instagram_sync = now
+                if now - last_ig_token_refresh >= 6 * 3600:
+                    # Instagram Login tokens last 60 days; refresh those due within 15 days.
+                    try:
+                        from app.services.instagram_dm_token_refresh import refresh_expiring_tokens
+
+                        n = refresh_expiring_tokens(db)
+                        if n:
+                            LOG.info("instagram token refresh: refreshed %d token(s)", n)
+                    except Exception:
+                        LOG.exception("instagram token refresh failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    last_ig_token_refresh = now
                 if (
                     meta_ads_sync_check_interval > 0
                     and now - last_meta_ads_sync >= meta_ads_sync_check_interval
@@ -461,6 +487,35 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("closeloop sync enqueue failed")
                     last_closeloop_sync = now
+                if (
+                    instagram_dm_reconcile_interval > 0
+                    and now - last_instagram_dm_reconcile >= instagram_dm_reconcile_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.instagram_dm_reconcile import reconcile_all_orgs_job
+
+                        schedule_background_work(reconcile_all_orgs_job, None, prefer_rq=True, job_timeout=900)
+                    except Exception:
+                        LOG.exception("instagram dm reconcile enqueue failed")
+                    last_instagram_dm_reconcile = now
+                if (
+                    instagram_dm_kpi_sync_interval > 0
+                    and now - last_instagram_dm_kpi_sync >= instagram_dm_kpi_sync_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.instagram_dm_kpi_sync import sync_instagram_dm_kpis_all_orgs_job
+
+                        schedule_background_work(
+                            sync_instagram_dm_kpis_all_orgs_job,
+                            None,
+                            prefer_rq=True,
+                            job_timeout=900,
+                        )
+                    except Exception:
+                        LOG.exception("instagram dm kpi sync enqueue failed")
+                    last_instagram_dm_kpi_sync = now
                 if now - last_sweep_setter_refresh >= 120:
                     # SWEEP Setter clients take ~15 min to provision; advance them even
                     # when nobody has the tab open. Only touches provisioning rows.

@@ -46,9 +46,8 @@ from app.services.kpi_compute import (
     thresholds_as_dict,
 )
 from app.services.kpi_org_totals import (
-    CLOSELOOP_OWNED_FIELDS,
-    DM_SOURCE_CLOSELOOP,
     fold_org_daily_totals,
+    synced_fields,
 )
 from app.services.kpi_integration_sync import (
     paid_leads_by_day,
@@ -527,11 +526,11 @@ def _upsert_kpi_entry_for_org(
         db.add(row)
 
     payload = dict(payload)
-    if rep_user_id is None and getattr(row, "dm_source", None) == DM_SOURCE_CLOSELOOP:
-        # The org row's DM fields are Closeloop's; a manual org-level edit would be
-        # reverted by the next sync, so it is ignored. Setters' own rows (EODs) are
-        # editable and add on top.
-        for field in CLOSELOOP_OWNED_FIELDS:
+    if rep_user_id is None:
+        # The org row's DM fields belong to a sync (Closeloop or Instagram DMs) on a day it
+        # marked; a manual org-level edit would be reverted by the next sync, so it is
+        # ignored. Setters' own rows (EODs) are editable and add on top.
+        for field in synced_fields(getattr(row, "dm_source", None)):
             payload.pop(field, None)
     if additive:
         payload = _merge_additive_payload(row, payload)
