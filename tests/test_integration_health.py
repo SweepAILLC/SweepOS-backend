@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from app.models.integration_connection_health import (
@@ -78,6 +78,17 @@ def conn(monkeypatch):
     engine = create_engine(PG_URL)
     connection = engine.connect()
     outer = connection.begin()
+    # A fresh database (CI) has no organizations; local ones often do. Create the org the
+    # tests write under inside the rolled-back transaction, so both start the same.
+    connection.execute(
+        text(
+            "insert into organizations (id, name, timezone, mcp_scorecard_write_enabled,"
+            " intelligence_setup_required, created_at, updated_at)"
+            " values (:id, 'integration-health-test', 'UTC', false, false, now(), now())"
+            " on conflict (id) do nothing"
+        ),
+        {"id": MAIN_ORG},
+    )
 
     def session_factory():
         return Session(bind=connection, join_transaction_mode="create_savepoint")
