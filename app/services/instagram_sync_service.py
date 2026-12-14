@@ -388,6 +388,8 @@ def fetch_media_insights(
             {"ig_media_id": ig_media_id, "metric": full},
         )
         return _insight_map(data), "ok", None
+    except organic.InstagramRateLimited:
+        raise  # do not retry into a throttle; the sync stops calling for this run
     except ComposioToolError as e1:
         logger.info(
             "instagram insights full failed media=%s: %s — retrying core",
@@ -404,6 +406,8 @@ def fetch_media_insights(
             m = _insight_map(data)
             if m:
                 return m, "partial", str(e1)[:500]
+        except organic.InstagramRateLimited:
+            raise
         except ComposioToolError as e2:
             return {}, "unavailable", str(e2)[:500]
         return {}, "unavailable", str(e1)[:500]
@@ -439,7 +443,46 @@ def resolve_capabilities(
     return {"insights": insights, "reason": reason, "followers_count": followers_count}
 
 
+def _sync_lock_key(org_id: uuid.UUID) -> int:
+    import hashlib
+
+    return int.from_bytes(hashlib.blake2b(f"ig_sync:{org_id}".encode(), digest_size=8).digest(), "big", signed=True)
+
+
 def sync_instagram_for_org(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    full: bool = False,
+) -> Dict[str, Any]:
+    """One sync per org at a time (worker run, manual sync, several web workers).
+
+    A Postgres advisory lock on its own connection: the sync commits several times, so a
+    transaction-scoped lock would not cover it. A second caller returns at once."""
+    from sqlalchemy import text
+
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    if engine.dialect.name != "postgresql":
+        return _sync_instagram_for_org(db, org_id, full=full)
+    key = _sync_lock_key(org_id)
+    with engine.connect() as lock_conn:
+        if not lock_conn.execute(text("select pg_try_advisory_lock(:k)"), {"k": key}).scalar():
+            logger.info("instagram sync already running org=%s; skipped", org_id)
+            return {"skipped": True, "reason": "sync_already_running"}
+        try:
+            return _sync_instagram_for_org(db, org_id, full=full)
+        finally:
+            try:
+                lock_conn.execute(text("select pg_advisory_unlock(:k)"), {"k": key})
+                lock_conn.commit()
+            except Exception:
+                # Closing the connection below drops a session lock only if the pool
+                # discards it; invalidate so a stuck lock can never outlive this call.
+                lock_conn.invalidate()
+
+
+def _sync_instagram_for_org(
     db: Session,
     org_id: uuid.UUID,
     *,
@@ -468,8 +511,11 @@ def sync_instagram_for_org(
     def _budget_left() -> float:
         return budget - (time.monotonic() - started)
 
+    throttled = {"hit": False}
+
     def _budget_ok(min_left: float = 5.0) -> bool:
-        return _budget_left() > min_left
+        # A Meta throttle ends this run like an exhausted budget: keep what was fetched.
+        return not throttled["hit"] and _budget_left() > min_left
 
     max_posts = int(getattr(settings, "INSTAGRAM_MAX_POSTS_PER_SYNC", 100) or 100)
     max_posts = max(1, min(max_posts, 500))
@@ -687,9 +733,17 @@ def sync_instagram_for_org(
 
         if fetch_insights and insights_ready_enough and _budget_ok(6.0):
             insights_attempted += 1
-            insights, status, err = fetch_media_insights(
-                db, org_id, mid, product_type=product_type
-            )
+            try:
+                insights, status, err = fetch_media_insights(
+                    db, org_id, mid, product_type=product_type
+                )
+            except organic.InstagramRateLimited as e:
+                logger.warning("instagram sync throttled by Meta org=%s; stopping this run", org_id)
+                throttled["hit"] = True
+                budget_hit = True
+                insights = {}
+                status = existing.insights_status if existing and existing.insights_status else "partial"
+                err = f"Instagram rate limit reached; will retry on next sync ({str(e)[:120]})"
             if status in ("ok", "partial"):
                 insights_ok += 1
             # Brand-new posts may still return empty/error; keep a settling note.
@@ -944,7 +998,13 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     # else its Composio connection.
     login_rows = [
         t
-        for t in db.query(OAuthToken).filter(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).all()
+        for t in db.query(OAuthToken)
+        .filter(
+            OAuthToken.provider == OAuthProvider.INSTAGRAM_DM,
+            OAuthToken.scope.like("%login_type:instagram_login%"),
+            OAuthToken.scope.like("%insights:1%"),
+        )
+        .all()
         if organic.has_insights_grant(t.scope)
     ]
     login_orgs = {t.org_id for t in login_rows}
@@ -953,8 +1013,15 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         for t in db.query(OAuthToken).filter(OAuthToken.provider == OAuthProvider.INSTAGRAM).all()
         if t.org_id not in login_orgs
     ]
+    # Oldest first, so a run that stops early (time budget, job timeout) never starves the
+    # same orgs; the next hourly run continues where this one left off.
+    tokens.sort(key=lambda t: t.last_sync_at or datetime.min)
+    run_started = time.monotonic()
+    job_timeout = max(900, int(getattr(settings, "INSTAGRAM_SYNC_BUDGET_SEC", 90) or 90) * 20)
+    run_budget = job_timeout - 2 * int(getattr(settings, "INSTAGRAM_SYNC_BUDGET_SEC", 90) or 90)
     synced = 0
     failed = 0
+    deferred = 0
     skipped_fresh = 0
     skipped_no_creds = 0
     skipped_auth_invalid = 0
@@ -962,6 +1029,10 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     for tok in tokens:
         if tok.last_sync_at and tok.last_sync_at > cutoff:
             skipped_fresh += 1
+            continue
+        if time.monotonic() - run_started > run_budget:
+            # Stop before the job timeout kills a sync half-way; the rest go next run.
+            deferred += 1
             continue
         via_login = tok.org_id in login_orgs
         if not via_login:
@@ -999,6 +1070,7 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     return {
         "synced": synced,
         "failed": failed,
+        "deferred": deferred,
         "skipped_fresh": skipped_fresh,
         "skipped_no_creds": skipped_no_creds,
         "skipped_auth_invalid": skipped_auth_invalid,

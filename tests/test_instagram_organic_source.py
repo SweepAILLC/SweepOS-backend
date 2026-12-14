@@ -154,3 +154,119 @@ def test_data_deletion_also_removes_organic_posts_read_through_the_connection(db
     delete_account_data(db, IG)
     assert db.query(InstagramMedia).filter_by(org_id=org.id).count() == 0
     assert db.query(InstagramMedia).filter_by(org_id=other.id).count() == 1
+
+
+def _media_get(throttle_insights=False, n=3):
+    def fake_get(path, params):
+        if path == "me":
+            return {"user_id": IG, "username": "coach", "followers_count": 2000}
+        if path == "me/media":
+            return {"data": [{"id": str(700 + i), "media_type": "IMAGE", "media_product_type": "FEED",
+                              "timestamp": "2026-11-01T10:00:00+0000", "like_count": 1, "comments_count": 0}
+                             for i in range(n)]}
+        if path.endswith("/insights") and path != "me/insights" and throttle_insights:
+            fake_get.insight_calls += 1
+            raise igl.InstagramLoginError("Instagram rate limit reached for this account; try again later.")
+        return {"data": []}
+
+    fake_get.insight_calls = 0
+    return fake_get
+
+
+@pg
+def test_meta_throttle_stops_the_sync_and_keeps_what_was_fetched(monkeypatch, db):
+    from app.models.instagram_media import InstagramMedia
+    from app.services import instagram_sync_service as sync
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    fake = _media_get(throttle_insights=True, n=3)
+    monkeypatch.setattr(igl, "_get", fake)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    out = sync.sync_instagram_for_org(db, org.id, full=True)
+    assert fake.insight_calls == 1  # one throttled call, no core-metric retry, no further posts
+    assert out["budget_exhausted"] is True
+    assert db.query(InstagramMedia).filter_by(org_id=org.id).count() >= 1
+
+
+@pg
+def test_unreadable_login_token_asks_for_reconnect_instead_of_using_composio(monkeypatch, db):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE, composio=True)
+    tok = db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).one()
+    tok.access_token = "not-a-valid-ciphertext"
+    db.flush()
+    monkeypatch.setattr(organic.cc, "execute", lambda *a, **k: pytest.fail("must not mix in Composio"))
+    with pytest.raises(ComposioAuthError):
+        organic.execute(db, org.id, "INSTAGRAM_GET_USER_INFO", {})
+
+
+@pg
+def test_a_second_sync_for_the_same_org_is_skipped_while_one_runs(monkeypatch, db):
+    from sqlalchemy import create_engine, text
+
+    from app.services import instagram_sync_service as sync
+    from tests.test_instagram_dm_ingest import PG_URL
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    other = create_engine(PG_URL)
+    with other.connect() as holder:
+        assert holder.execute(text("select pg_try_advisory_lock(:k)"), {"k": sync._sync_lock_key(org.id)}).scalar()
+        monkeypatch.setattr(sync, "_sync_instagram_for_org", lambda *a, **k: pytest.fail("must not run"))
+        assert sync.sync_instagram_for_org(db, org.id) == {"skipped": True, "reason": "sync_already_running"}
+        holder.execute(text("select pg_advisory_unlock(:k)"), {"k": sync._sync_lock_key(org.id)})
+    other.dispose()
+    ran = []
+    monkeypatch.setattr(sync, "_sync_instagram_for_org", lambda *a, **k: ran.append(1) or {"ok": True})
+    assert sync.sync_instagram_for_org(db, org.id) == {"ok": True} and ran == [1]
+    # The lock is released after the run: a later sync runs too.
+    assert sync.sync_instagram_for_org(db, org.id) == {"ok": True} and ran == [1, 1]
+
+
+@pg
+def test_worker_picks_one_source_per_org(monkeypatch, db):
+    from app.services import instagram_sync_service as sync
+
+    login_org = _org_with(db, login_scope=LOGIN_SCOPE, composio=True)
+    composio_org = _org_with(db, composio=True)
+    no_grant = _org_with(db, login_scope="username:c|login_type:instagram_login|subscribed:1")
+    seen = []
+    monkeypatch.setattr(sync, "sync_instagram_for_org", lambda _db, org_id, full=False: seen.append(org_id) or {})
+    monkeypatch.setattr(sync.cc, "composio_configured", lambda _db, org_id: True)
+    monkeypatch.setattr(sync.integration_health, "should_attempt", lambda *a, **k: True)
+    monkeypatch.setattr(sync.integration_health, "record_success", lambda *a, **k: None)
+    sync.sync_instagram_all_orgs(db)
+    mine = [o for o in seen if o in {login_org.id, composio_org.id, no_grant.id}]
+    assert sorted(map(str, mine)) == sorted([str(login_org.id), str(composio_org.id)])  # once each
+
+
+@pg
+def test_status_reports_instagram_login_source_and_expiry(monkeypatch, db):
+    from datetime import datetime, timedelta
+
+    from app.api import instagram as api
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE, composio=True)
+    user = type("U", (), {"org_id": org.id, "selected_org_id": org.id})()
+    monkeypatch.setattr(api, "_require_content_studio", lambda *a, **k: None)
+    out = api.instagram_status(db=db, current_user=user)
+    assert out.connected and out.source == "instagram_login" and out.username == "coach" and not out.needs_reconnect
+    tok = db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).one()
+    tok.expires_at = datetime.utcnow() - timedelta(days=1)
+    db.flush()
+    assert api.instagram_status(db=db, current_user=user).needs_reconnect is True
+
+
+@pg
+def test_worker_run_stops_starting_orgs_past_its_time_budget(monkeypatch, db):
+    from app.services import instagram_sync_service as sync
+
+    for _ in range(3):
+        _org_with(db, login_scope=LOGIN_SCOPE)
+    clock = iter(range(0, 100000, 10000))  # every check is far past the budget after the first
+    monkeypatch.setattr(sync.time, "monotonic", lambda: next(clock))
+    ran = []
+    monkeypatch.setattr(sync, "sync_instagram_for_org", lambda _db, org_id, full=False: ran.append(org_id) or {})
+    out = sync.sync_instagram_all_orgs(db)
+    assert out["deferred"] >= 2 and len(ran) <= 1

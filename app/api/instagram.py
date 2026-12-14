@@ -403,7 +403,10 @@ def instagram_status(
 
     if login_tok is not None:
         username = organic.scope_map(token.scope).get("username") or None
-        needs_reconnect = False
+        # The worker refreshes tokens well before expiry; past it, only a reconnect helps.
+        from datetime import datetime as _dt
+
+        needs_reconnect = token.expires_at is not None and token.expires_at < _dt.utcnow()
     else:
         username = cc.instagram_username_from_scope(token.scope)
         needs_reconnect = cc.instagram_auth_invalid_from_scope(token.scope)

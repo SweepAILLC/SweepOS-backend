@@ -33,6 +33,14 @@ MEDIA_FIELDS = (
 )
 
 
+class InstagramRateLimited(ComposioToolError):
+    """Meta throttled this account: stop calling for the rest of the sync."""
+
+
+class InstagramLoginUnusable(ComposioAuthError):
+    """The Instagram Login connection exists but its token cannot be used."""
+
+
 @dataclass
 class LoginSource:
     token: OAuthToken
@@ -136,13 +144,20 @@ def _is_auth_error(e: igl.InstagramLoginError) -> bool:
 
 
 def execute(db: Session, org_id: uuid.UUID, slug: str, args: Dict[str, Any]) -> Any:
-    """Run one organic-data call through Instagram Login when connected, else Composio."""
+    """Run one organic-data call through Instagram Login when connected, else Composio.
+
+    An org whose Instagram Login connection granted insights never silently falls back to
+    Composio: a broken token reads as "reconnect", so the two sources are never mixed."""
+    if login_token(db, org_id) is None:
+        return cc.execute(db, org_id, slug, args)
     src = login_source(db, org_id)
     if src is None:
-        return cc.execute(db, org_id, slug, args)
+        raise InstagramLoginUnusable("Instagram connection cannot be read; reconnect Instagram.")
     try:
         return _login_execute(src, slug, args)
     except igl.InstagramLoginError as e:
         if _is_auth_error(e):
             raise ComposioAuthError("Instagram connection expired; reconnect Instagram.") from e
+        if "rate limit" in str(e).lower():
+            raise InstagramRateLimited(str(e)[:500], slug=slug, raw=getattr(e, "raw", None)) from e
         raise ComposioToolError(str(e)[:500], slug=slug, raw=getattr(e, "raw", None)) from e
