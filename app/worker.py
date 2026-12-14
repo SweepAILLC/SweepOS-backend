@@ -173,6 +173,11 @@ def _dispatcher_loop() -> None:
         )
     # Check every 15 min for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (1 h).
     last_closeloop_sync = 0.0
+    # Instagram DM activity -> KPI rows (no EOD needed); cheap DB-only recount.
+    last_instagram_dm_kpi_sync = 0.0
+    instagram_dm_kpi_sync_interval = float(
+        getattr(settings, "INSTAGRAM_DM_KPI_SYNC_INTERVAL_SEC", 600) or 600
+    )
     last_matrix_refresh_check = 0.0
     last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
@@ -477,6 +482,23 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("closeloop sync enqueue failed")
                     last_closeloop_sync = now
+                if (
+                    instagram_dm_kpi_sync_interval > 0
+                    and now - last_instagram_dm_kpi_sync >= instagram_dm_kpi_sync_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.instagram_dm_kpi_sync import sync_instagram_dm_kpis_all_orgs_job
+
+                        schedule_background_work(
+                            sync_instagram_dm_kpis_all_orgs_job,
+                            None,
+                            prefer_rq=True,
+                            job_timeout=900,
+                        )
+                    except Exception:
+                        LOG.exception("instagram dm kpi sync enqueue failed")
+                    last_instagram_dm_kpi_sync = now
                 if now - last_sweep_setter_refresh >= 120:
                     # SWEEP Setter clients take ~15 min to provision; advance them even
                     # when nobody has the tab open. Only touches provisioning rows.

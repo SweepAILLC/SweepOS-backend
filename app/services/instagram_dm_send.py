@@ -27,6 +27,7 @@ from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.services import instagram_login_client as ig_login
 from app.services import meta_graph_client as meta
 from app.services.instagram_dm_ingest import upsert_conversation
+from app.services.instagram_dm_pipeline import has_booking_link, mark_pitched
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +170,8 @@ def send_text(
         set_={"sent_by": SENT_BY_SWEEP_USER, "rep_user_id": user_id},
     ).returning(table.c.id)
     stored_id = db.execute(stmt).scalar_one()
+    if has_booking_link(text):
+        mark_pitched(conv, now)
     db.commit()
     logger.info("instagram_dm sent org=%s thread=%s user=%s window=%s", org_id, conv.id, user_id, state)
     return db.get(InstagramDmEvent, stored_id)

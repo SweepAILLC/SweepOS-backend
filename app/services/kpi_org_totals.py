@@ -45,6 +45,30 @@ CLOSELOOP_OWNED_FIELDS = (
     "inbound_icp_leads",
 )
 
+# Org-row fields the Instagram DM sync writes on a day it marks dm_source='instagram'
+# (app.services.instagram_dm_kpi_sync). Same contract as Closeloop: only the org row's
+# value is synced; setters' EODs add on top through the fold.
+DM_SOURCE_INSTAGRAM = "instagram"
+INSTAGRAM_OWNED_FIELDS = (
+    "new_conversations",
+    "outreach_sent",
+    "respondents",
+    "conversations_nurtured",
+    "followups_sent",
+    "calls_pitched",
+    "inbound_bookings",
+)
+
+
+def synced_fields(dm_source: Optional[str]) -> tuple:
+    """Org-row fields a sync owns on a day marked with this dm_source (empty when manual)."""
+    if dm_source == DM_SOURCE_CLOSELOOP:
+        return CLOSELOOP_OWNED_FIELDS
+    if dm_source == DM_SOURCE_INSTAGRAM:
+        return INSTAGRAM_OWNED_FIELDS
+    return ()
+
+
 _ORG_ONLY_FIELDS = (
     "total_followers",
     "new_followers",

@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, String, true
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.session import Base
@@ -48,6 +48,12 @@ class InstagramConversation(Base):
     tags = Column(JSONB, nullable=True)
     # The pipeline card this thread was tagged onto.
     client_id = Column(UUID(as_uuid=True), ForeignKey("clients.id", ondelete="SET NULL"), nullable=True)
+    # When someone in the org last opened the thread; unread while last_inbound_at is newer.
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    # Off for friends and family: no pipeline card, left out of stats and automatic KPIs.
+    is_lead = Column(Boolean, nullable=False, default=True, server_default=true())
+    # First time the thread was pitched (Pitched tag or a booking link sent).
+    pitched_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
