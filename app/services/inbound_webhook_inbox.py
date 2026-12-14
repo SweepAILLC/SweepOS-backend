@@ -168,6 +168,7 @@ def flush_due_inbound_webhooks(db: Session, *, limit: Optional[int] = None) -> i
         process_calendly_webhook_payload,
     )
     from app.api.ghl_webhooks import process_ghl_webhook_payload
+    from app.api.instagram_dm_webhooks import PROVIDER as IG_DM_PROVIDER, process_instagram_dm_inbox_payload
     from app.api.webhooks import process_whop_webhook_payload
     from app.services.funnel_webhooks import PROVIDER as FUNNEL_WEBHOOK_PROVIDER
     from app.services.ghl_lead_sync import PROVIDER as GHL_SYNC_PROVIDER, process_submission_payload
@@ -182,6 +183,7 @@ def flush_due_inbound_webhooks(db: Session, *, limit: Optional[int] = None) -> i
         "stripe": _process_stripe_inbox,
         "ghl": process_ghl_webhook_payload,
         GHL_SYNC_PROVIDER: process_submission_payload,
+        IG_DM_PROVIDER: process_instagram_dm_inbox_payload,
     }
     attempted = 0
     try:
@@ -197,7 +199,11 @@ def flush_due_inbound_webhooks(db: Session, *, limit: Optional[int] = None) -> i
         if fn is None:
             mark_inbound_retry(db, row, f"unknown provider {row.provider}")
             continue
-        process_recorded_event(db, row, fn)
+        ok = process_recorded_event(db, row, fn)
+        if ok and row.provider == IG_DM_PROVIDER:
+            # DM text is only kept (encrypted) until it is ingested.
+            row.payload = {"purged": True}
+            db.commit()
         attempted += 1
     return attempted
 
