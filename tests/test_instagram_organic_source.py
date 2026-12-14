@@ -307,3 +307,25 @@ def test_transcription_pass_stops_at_its_budget_and_leaves_the_rest(monkeypatch)
     assert its._out_of_time() is True
     its._pass_deadline.set(None)
     assert its._out_of_time() is False
+
+
+@pg
+def test_a_metric_meta_refuses_is_dropped_once_and_remembered(monkeypatch, db):
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    organic._UNSUPPORTED_MEDIA_METRICS.clear()
+    calls = []
+
+    def fake_get(path, params):
+        calls.append(params["metric"])
+        if "reposts" in params["metric"].split(","):
+            raise igl.InstagramLoginError(
+                "Instagram Graph API error: Instagram Insights Media API endpoint does not support the metrics: reposts. Please refer"
+            )
+        return {"data": [{"name": "reach", "values": [{"value": 3}]}]}
+
+    monkeypatch.setattr(igl, "_get", fake_get)
+    args = {"ig_media_id": "123", "metric": ["views", "reach", "reposts"]}
+    organic.execute(db, org.id, "INSTAGRAM_GET_IG_MEDIA_INSIGHTS", args)
+    organic.execute(db, org.id, "INSTAGRAM_GET_IG_MEDIA_INSIGHTS", args)
+    assert calls == ["views,reach,reposts", "views,reach", "views,reach"]
+    organic._UNSUPPORTED_MEDIA_METRICS.clear()

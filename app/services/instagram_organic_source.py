@@ -11,6 +11,7 @@ speaks; the Instagram Login path returns the same Meta-shaped JSON, so the parsi
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -127,13 +128,37 @@ def _login_execute(src: LoginSource, slug: str, args: Dict[str, Any]) -> Any:
         media_id = str(args.get("ig_media_id") or "").strip()
         if not media_id.isdigit():
             raise ComposioToolError("Invalid media id", slug=slug)
-        return igl._get(f"{media_id}/insights", {"metric": _csv(args.get("metric") or ""), "access_token": tok})
+        return _media_insights(media_id, args.get("metric") or [], tok)
     if slug == "INSTAGRAM_GET_USER_INSIGHTS":
         params = {k: args[k] for k in ("period", "since", "until", "metric_type") if args.get(k) is not None}
         params["metric"] = _csv(args.get("metric") or "")
         params["access_token"] = tok
         return igl._get("me/insights", params)
     raise ComposioToolError(f"Unsupported Instagram Login call: {slug}", slug=slug)
+
+
+# Metrics graph.instagram.com refused (e.g. "reposts"). Learned once per process, then
+# left out of every request, so a refused metric costs one extra call, not one per post.
+_UNSUPPORTED_MEDIA_METRICS: set = set()
+_UNSUPPORTED_RE = re.compile(r"does not support the metrics?:\s*([a-z0-9_,\s]+)", re.IGNORECASE)
+
+
+def _media_insights(media_id: str, metrics: Any, tok: str) -> Any:
+    wanted = [m for m in (metrics if isinstance(metrics, (list, tuple)) else str(metrics).split(",")) if m]
+    for attempt in range(2):
+        use = [m for m in wanted if m not in _UNSUPPORTED_MEDIA_METRICS]
+        if not use:
+            return {"data": []}
+        try:
+            return igl._get(f"{media_id}/insights", {"metric": ",".join(use), "access_token": tok})
+        except igl.InstagramLoginError as e:
+            found = _UNSUPPORTED_RE.search(str(e))
+            names = {n.strip() for n in found.group(1).split(",") if n.strip()} if found else set()
+            if attempt or not names or not (names & set(use)):
+                raise
+            logger.info("instagram organic: Meta does not support media metrics %s; leaving them out", sorted(names))
+            _UNSUPPORTED_MEDIA_METRICS.update(names)
+    return {"data": []}
 
 
 def _is_auth_error(e: igl.InstagramLoginError) -> bool:
