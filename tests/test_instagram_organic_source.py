@@ -270,3 +270,40 @@ def test_worker_run_stops_starting_orgs_past_its_time_budget(monkeypatch, db):
     monkeypatch.setattr(sync, "sync_instagram_for_org", lambda _db, org_id, full=False: ran.append(org_id) or {})
     out = sync.sync_instagram_all_orgs(db)
     assert out["deferred"] >= 2 and len(ran) <= 1
+
+
+def test_a_trickling_reel_download_is_cut_off(monkeypatch):
+    from app.services import instagram_transcript_service as its
+
+    class Resp:
+        headers = {}
+
+        def raise_for_status(self):
+            pass
+
+        def iter_bytes(self):
+            while True:
+                yield b"x"
+
+    class Ctx:
+        def __enter__(self):
+            return Resp()
+
+        def __exit__(self, *a):
+            return False
+
+    clock = iter(range(0, 10**6, 10))
+    monkeypatch.setattr(its.httpx, "stream", lambda *a, **k: Ctx())
+    monkeypatch.setattr(its.time, "monotonic", lambda: next(clock))
+    with pytest.raises(its.TranscriptUnavailableError):
+        its._download_media("https://cdn.example.test/reel.mp4")
+
+
+def test_transcription_pass_stops_at_its_budget_and_leaves_the_rest(monkeypatch):
+    from app.services import instagram_transcript_service as its
+
+    its.start_transcribe_pass(budget_sec=0)
+    monkeypatch.setattr(its.time, "monotonic", lambda: 10**9)
+    assert its._out_of_time() is True
+    its._pass_deadline.set(None)
+    assert its._out_of_time() is False

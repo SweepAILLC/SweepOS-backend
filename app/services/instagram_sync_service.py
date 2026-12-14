@@ -930,6 +930,9 @@ def _sync_instagram_for_org(
     transcribed = 0
     new_transcribed = 0
     transcribe_started = datetime.now(timezone.utc).replace(tzinfo=None)
+    from app.services.instagram_transcript_service import start_transcribe_pass
+
+    start_transcribe_pass()
     try:
         from app.services.instagram_transcript_service import auto_transcribe_new_posts
 
