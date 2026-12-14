@@ -166,6 +166,15 @@ def _request(method: str, path: str, params: Dict[str, Any], *, retries: int = 1
         proof = appsecret_proof(token)
         if proof:
             params["appsecret_proof"] = proof
+    from app.services import meta_rate_guard as guard
+
+    key = guard.account_key(token)
+    wait = guard.blocked_for(key)
+    if wait > 0:
+        # Meta: keep calling while throttled and the block grows. Fail fast instead.
+        raise MetaRateLimitError("Meta rate limit reached for this account; try again later.", retry_after_seconds=wait)
+    if "/conversations" in path and not guard.pace_conversations(key):
+        raise MetaRateLimitError("Meta rate limit reached for this account; try again shortly.", retry_after_seconds=1.0)
     attempt = 0
     while True:
         try:
@@ -181,7 +190,8 @@ def _request(method: str, path: str, params: Dict[str, Any], *, retries: int = 1
         data = _json(resp)
         err = data.get("error") if isinstance(data.get("error"), dict) else None
         code = err.get("code") if err else None
-        if code in BUC_THROTTLE_CODES:
+        guard.record_response(key, resp.headers, code)
+        if code in BUC_THROTTLE_CODES or code in guard.ACCOUNT_THROTTLE_CODES or code in guard.APP_THROTTLE_CODES:
             raise MetaRateLimitError(
                 "Meta rate limit reached for this account; try again later.",
                 raw=data,

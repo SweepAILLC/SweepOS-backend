@@ -65,6 +65,10 @@ def _lookup_via_conversations(login_type: Optional[str], owner_id: Optional[str]
     return None
 
 
+def _throttled(e: Exception) -> bool:
+    return getattr(e, "status_code", None) == 429 or "rate limit" in str(e).lower()
+
+
 def _allowed(org_id: uuid.UUID) -> bool:
     from app.core.rate_limit import check_sliding_window
     from fastapi import HTTPException
@@ -115,10 +119,16 @@ def enrich_missing_usernames(db: Session, org_id: uuid.UUID, *, limit: int = MAX
     for convo in convos:
         if not _allowed(org_id):
             break
+        prev_checked = convo.profile_checked_at
         convo.profile_checked_at = now
         try:
             name = _lookup(login_type, convo.ig_participant_id, token)
         except Exception as e:  # Graph errors carry no token: clients strip it from messages.
+            if _throttled(e):
+                # Meta asked us to back off: stop for this account, retry this thread next pass.
+                convo.profile_checked_at = prev_checked
+                logger.info("instagram_dm profile lookups paused org=%s: rate limited", org_id)
+                break
             logger.info("instagram_dm profile lookup failed org=%s: %s", org_id, type(e).__name__)
             name = None
         if not name and _allowed(org_id):
@@ -126,6 +136,10 @@ def enrich_missing_usernames(db: Session, org_id: uuid.UUID, *, limit: int = MAX
             try:
                 name = _lookup_via_conversations(login_type, owner, convo.ig_participant_id, token)
             except Exception as e:
+                if _throttled(e):
+                    convo.profile_checked_at = prev_checked
+                    logger.info("instagram_dm profile lookups paused org=%s: rate limited", org_id)
+                    break
                 logger.info("instagram_dm conversations lookup failed org=%s: %s", org_id, type(e).__name__)
                 continue
         if name:

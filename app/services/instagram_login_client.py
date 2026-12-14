@@ -134,6 +134,18 @@ def _request(method: str, url: str, *, params: Dict[str, Any]) -> Dict[str, Any]
     if token:
         # Header, not query string: tokens never appear in URLs or access logs.
         headers["Authorization"] = f"Bearer {token}"
+    from app.services import meta_rate_guard as guard
+
+    key = guard.account_key(token)
+    wait = guard.blocked_for(key)
+    if wait > 0:
+        # Meta: keep calling while throttled and the block grows. Fail fast instead.
+        raise InstagramLoginError(
+            f"Instagram rate limit reached for this account; try again in about {int(wait // 60) + 1} min.",
+            status_code=429,
+        )
+    if "/conversations" in url and not guard.pace_conversations(key):
+        raise InstagramLoginError("Instagram rate limit reached for this account; try again shortly.", status_code=429)
     attempt = 0
     while True:
         try:
@@ -147,7 +159,8 @@ def _request(method: str, url: str, *, params: Dict[str, Any]) -> Dict[str, Any]
         _log_usage_headers(resp)
         data = _json(resp)
         code = (data.get("error") or {}).get("code") if isinstance(data.get("error"), dict) else None
-        if code in BUC_THROTTLE_CODES:
+        guard.record_response(key, resp.headers, code)
+        if code in BUC_THROTTLE_CODES or code in guard.ACCOUNT_THROTTLE_CODES or code in guard.APP_THROTTLE_CODES:
             raise InstagramLoginError(
                 "Instagram rate limit reached for this account; try again later.",
                 raw=data,
