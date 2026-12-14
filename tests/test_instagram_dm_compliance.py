@@ -239,13 +239,25 @@ def test_business_use_case_limit_stops_at_once_with_meta_wait_estimate(monkeypat
     assert ei.value.retry_after_seconds == 420 and len(rec.calls) == 1
 
 
-def test_app_throttle_retries_once_then_reports(monkeypatch):
-    rec = _Recorder([_resp(400, {"error": {"code": 4}}), _resp(400, {"error": {"code": 4}})])
+def test_app_throttle_stops_at_once_and_pauses_every_connection(monkeypatch):
+    rec = _Recorder([_resp(400, {"error": {"code": 4}})])
+    monkeypatch.setattr(meta.httpx, "get", rec)
+    monkeypatch.setattr(meta.time, "sleep", lambda s: pytest.fail("must not retry into an app throttle"))
+    with pytest.raises(meta.MetaRateLimitError):
+        meta._get("me", {"access_token": "tok"})
+    assert len(rec.calls) == 1
+    # Code 4 is app-wide: another connection is held back too, without calling Meta.
+    with pytest.raises(meta.MetaRateLimitError):
+        meta._get("me", {"access_token": "other-token"})
+    assert len(rec.calls) == 1
+
+
+def test_bare_429_still_retries_once(monkeypatch):
+    rec = _Recorder([_resp(429, {}), _resp(200, {"id": "1"})])
     slept = []
     monkeypatch.setattr(meta.httpx, "get", rec)
     monkeypatch.setattr(meta.time, "sleep", slept.append)
-    with pytest.raises(meta.MetaRateLimitError):
-        meta._get("me", {"access_token": "tok"})
+    assert meta._get("me", {"access_token": "tok"}) == {"id": "1"}
     assert len(rec.calls) == 2 and slept and max(slept) <= 5
 
 
@@ -595,3 +607,79 @@ def test_data_deletion_removes_messages_threads_and_connection_and_returns_a_sta
     s = _client().get("/webhooks/instagram-dm/data-deletion/status", params={"code": body["confirmation_code"]})
     assert s.status_code == 200 and s.json()["status"] == "completed"
     assert _client().get("/webhooks/instagram-dm/data-deletion/status", params={"code": "nope"}).status_code == 404
+
+
+def test_a_throttled_connection_stops_calling_meta_until_access_returns(monkeypatch):
+    from app.services import meta_rate_guard as guard
+
+    usage = json.dumps({"1": [{"call_count": 100, "estimated_time_to_regain_access": 3}]})
+    rec = _Recorder([_resp(400, {"error": {"code": 80002}}, {"x-business-use-case-usage": usage}),
+                     _resp(200, {"id": "ok"})])
+    monkeypatch.setattr(igl.httpx, "request", lambda method, url, **kw: rec(url, **kw))
+    with pytest.raises(igl.InstagramLoginError):
+        igl._get("me", {"access_token": "tok-a"})
+    # Same connection: refused locally, Meta is not called again.
+    with pytest.raises(igl.InstagramLoginError, match="rate limit"):
+        igl._get("me/media", {"access_token": "tok-a"})
+    assert len(rec.calls) == 1
+    assert 150 < guard.blocked_for(guard.account_key("tok-a")) <= 180
+    # Another org's connection is unaffected.
+    assert igl._get("me", {"access_token": "tok-b"}) == {"id": "ok"}
+
+
+def test_usage_near_the_cap_pauses_the_connection_before_meta_has_to(monkeypatch):
+    from app.services import meta_rate_guard as guard
+
+    guard.record_response(guard.account_key("t"), {"x-business-use-case-usage": json.dumps({"1": [{"call_count": 96}]})}, None)
+    assert guard.blocked_for(guard.account_key("t")) > 0
+    guard.record_response(guard.account_key("u"), {"x-app-usage": json.dumps({"call_count": 50})}, None)
+    assert guard.blocked_for(guard.account_key("u")) == 0
+
+
+def test_repeated_throttles_without_an_estimate_back_off_longer(monkeypatch):
+    from app.services import meta_rate_guard as guard
+
+    k = guard.account_key("t")
+    assert guard._next_backoff(k) == 300 and guard._next_backoff(k) == 600
+    for _ in range(5):
+        last = guard._next_backoff(k)
+    assert last == guard.MAX_COOLDOWN_SEC
+
+
+def test_conversations_calls_are_paced_per_account(monkeypatch):
+    from app.services import meta_rate_guard as guard
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(guard.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(guard.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    k = guard.account_key("t")
+    assert guard.pace_conversations(k)
+    start = clock["t"]
+    assert guard.pace_conversations(k)
+    assert clock["t"] - start >= guard.CONVERSATIONS_MIN_INTERVAL_SEC - 1e-9
+    assert guard.pace_conversations(guard.account_key("other"))  # other accounts do not wait
+
+
+@pg
+def test_profile_lookups_stop_when_meta_throttles_and_retry_later(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _connect_ig_login(db, org)
+    for i in range(3):
+        db.add(P.InstagramConversation(org_id=org.id, ig_thread_id=f"c{i}", ig_participant_id=f"lead{i}"))
+    db.flush()
+    calls = []
+
+    def throttled(lt, igsid, tok):
+        calls.append(igsid)
+        raise igl.InstagramLoginError("Instagram rate limit reached for this account", status_code=429)
+
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(P, "_lookup", throttled)
+    monkeypatch.setattr(P, "_lookup_via_conversations", lambda *a: pytest.fail("must not keep calling Meta"))
+    assert P.enrich_missing_usernames(db, org.id) == 0
+    assert len(calls) == 1
+    # No thread was marked as checked, so the next pass tries them again.
+    rows = db.query(P.InstagramConversation).filter_by(org_id=org.id).all()
+    assert all(r.profile_checked_at is None for r in rows)

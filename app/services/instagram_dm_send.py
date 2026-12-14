@@ -130,6 +130,11 @@ def send_text(
         logger.warning(
             "instagram_dm send failed org=%s thread=%s window=%s: %s", org_id, conv.id, state, type(e).__name__
         )
+        if isinstance(e, meta.MetaRateLimitError) or getattr(e, "status_code", None) == 429 or "rate limit" in str(e).lower():
+            raise SendError(
+                "Instagram is limiting requests for this account right now. Your reply was not sent; try again in a few minutes.",
+                status_code=429,
+            ) from e
         if state == "human_agent":
             raise SendError(
                 "Instagram refused the reply. Replies more than 24 hours after the lead's last message "
