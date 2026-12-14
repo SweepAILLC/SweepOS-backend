@@ -129,14 +129,15 @@ def calls(monkeypatch):
         svc, "upsert_partner_connection", lambda db, org_id, cid, host: log.append(("connect", cid, host))
     )
     monkeypatch.setattr(svc, "_disconnect_kpi_sync", lambda db, org_id: log.append(("disconnect", org_id)))
-    monkeypatch.setattr(svc.settings, "SWEEP_SETTER_PAYMENT_LINK_ID", None, raising=False)
+    monkeypatch.setattr(svc.settings, "SECRET_KEY", "test-secret", raising=False)
+    monkeypatch.setattr(svc.settings, "SWEEP_SETTER_PAYMENT_LINK_ID", "plink_1", raising=False)
     return log
 
 
 def _session(**kw):
     base = {
         "id": "cs_1",
-        "client_reference_id": str(ORG_ID),
+        "client_reference_id": svc.client_reference_for_org(ORG_ID),
         "customer": "cus_1",
         "subscription": "sub_1",
         "customer_details": {"email": "coach@example.com"},
@@ -150,7 +151,18 @@ def test_checkout_ignores_without_org_reference(org, calls, monkeypatch):
     monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
     assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id=None)).startswith("ignored")
     assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id="nope")).startswith("ignored")
+    # A raw org id is not a signature. Knowing the UUID is not enough to attach a purchase.
+    assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id=str(ORG_ID))).startswith("ignored")
+    forged = svc.client_reference_for_org(ORG_ID)[:-1] + ("a" if svc.client_reference_for_org(ORG_ID)[-1] != "a" else "b")
+    assert svc.handle_checkout_completed(_Db(org), _session(client_reference_id=forged)).startswith("ignored")
     assert svc.handle_checkout_completed(_Db(None), _session()).startswith("ignored")
+
+
+def test_checkout_requires_payment_link(org, calls, monkeypatch):
+    monkeypatch.setattr(svc.settings, "SWEEP_SETTER_PAYMENT_LINK_ID", None, raising=False)
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(svc.partner, "create_client", lambda **kw: pytest.fail("should not provision"))
+    assert svc.handle_checkout_completed(_Db(org), _session()) == "ignored: payment link not configured"
 
 
 def test_checkout_filters_payment_link(org, calls, monkeypatch):
@@ -183,6 +195,17 @@ def test_checkout_live_client_connects_kpi_sync(org, calls, monkeypatch):
     db = _Db(org)
     assert svc.handle_checkout_completed(db, _session()) == SweepSetterStatus.LIVE
     assert ("connect", 9, svc.client_host(db.added[0].slug)) in calls
+
+
+def test_checkout_retries_failed_same_session(org, calls, monkeypatch):
+    acct = SweepSetterAccount(
+        org_id=ORG_ID, slug="k", status=SweepSetterStatus.FAILED, partner_client_id=None,
+        stripe_checkout_session_id="cs_1",
+    )
+    monkeypatch.setattr(svc, "get_account", lambda db, oid: acct)
+    monkeypatch.setattr(svc.partner, "create_client", lambda **kw: {"id": 5, "status": "provisioning"})
+    assert svc.handle_checkout_completed(_Db(org), _session()) == SweepSetterStatus.PROVISIONING
+    assert acct.partner_client_id == 5
 
 
 def test_checkout_duplicate_session_is_noop(org, calls, monkeypatch):
@@ -512,3 +535,42 @@ def test_demo_endpoints_owner_only(monkeypatch):
         with pytest.raises(api.HTTPException) as e:
             fn(db=_Db(), current_user=user)
         assert e.value.status_code == 403
+
+
+def test_checkout_reference_only_uses_characters_stripe_keeps():
+    # Stripe silently drops a Payment Link / Buy Button client_reference_id with any other
+    # character, which would leave the purchase with no org.
+    import re
+
+    ref = svc.client_reference_for_org(ORG_ID)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,200}", ref)
+    assert svc.org_id_from_client_reference(ref) == ORG_ID
+
+
+from tests.test_instagram_dm_ingest import db, pg  # noqa: E402,F401  (fixtures)
+
+
+@pg
+def test_worker_refresh_releases_its_lock_and_skips_while_held(db, monkeypatch):
+    from sqlalchemy import create_engine, text
+
+    from tests.test_instagram_dm_ingest import PG_URL
+
+    monkeypatch.setattr(svc, "_refresh_setter_rows", lambda _db: {"checked": 7})
+    other = create_engine(PG_URL)
+    try:
+        with other.connect() as holder:
+            key = {"k": svc.SETTER_REFRESH_LOCK_KEY}
+            assert holder.execute(text("select pg_try_advisory_lock(:k)"), key).scalar()
+            assert svc.refresh_provisioning_accounts(db) == {"checked": 0}
+            holder.execute(text("select pg_advisory_unlock(:k)"), key)
+            holder.commit()
+        assert svc.refresh_provisioning_accounts(db) == {"checked": 7}
+        # Released after the run: another connection can take it, and a second run works.
+        with other.connect() as probe:
+            assert probe.execute(text("select pg_try_advisory_lock(:k)"), key).scalar()
+            probe.execute(text("select pg_advisory_unlock(:k)"), key)
+            probe.commit()
+        assert svc.refresh_provisioning_accounts(db) == {"checked": 7}
+    finally:
+        other.dispose()

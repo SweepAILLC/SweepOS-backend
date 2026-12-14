@@ -1,7 +1,7 @@
 """SWEEP Setter: white-labelled Closeloop AI setter, sold through Sweep's Stripe buy button.
 
 Lifecycle (per org, one sweep_setter_accounts row):
-  checkout.session.completed (client_reference_id = org id) -> POST /clients  -> provisioning
+  checkout.session.completed (signed client_reference_id, setter payment link) -> POST /clients -> provisioning
   provisioning, polled on status reads and by the worker      -> live (KPI sync connected)
   invoice.payment_failed                                      -> POST /pause  -> paused
   invoice.paid while paused                                   -> POST /resume -> live
@@ -10,6 +10,8 @@ See docs/integrations/SWEEP_SETTER.md.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import re
 import uuid
@@ -34,12 +36,50 @@ from app.services.closeloop_client import (
 LOG = logging.getLogger(__name__)
 
 CLIENT_DOMAIN = "sweepai.site"
-# Status reads re-check a provisioning client at most this often.
+# Status reads re-check a provisioning or failed client at most this often.
 REFRESH_EVERY = timedelta(seconds=30)
+# Worker retries a failed create at most this often. The open tab still uses REFRESH_EVERY.
+FAILED_REFRESH_EVERY = timedelta(minutes=10)
+# Session-level lock so a second worker replica does not poll the same rows.
+SETTER_REFRESH_LOCK_KEY = 813527
+# Stripe keeps a Payment Link / Buy Button client_reference_id only if it is letters, digits,
+# "-" and "_" (up to 200 chars) and silently drops anything else, so no dots here.
+_REF_PREFIX = "ss1_"
 
 
 def client_host(slug: str) -> str:
     return f"{slug}.{CLIENT_DOMAIN}"
+
+
+def _signing_key() -> bytes:
+    key = (settings.SECRET_KEY or "").strip().encode()
+    if not key:
+        raise RuntimeError("SECRET_KEY is not set")
+    return key
+
+
+def client_reference_for_org(org_id: uuid.UUID) -> str:
+    """Signed checkout reference for this org. The buy button must use this, not the raw org id."""
+    org_s = str(org_id)
+    sig = hmac.new(_signing_key(), f"sweep-setter-checkout:{org_s}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{_REF_PREFIX}{org_s}_{sig}"
+
+
+def org_id_from_client_reference(raw: Any) -> Optional[uuid.UUID]:
+    """Org id from a reference this server minted. A raw UUID, or a bad signature, is refused."""
+    text = str(raw or "")
+    if not text.startswith(_REF_PREFIX):
+        return None
+    org_s, dot, sig = text[len(_REF_PREFIX):].rpartition("_")
+    if not dot or not org_s:
+        return None
+    expected = hmac.new(_signing_key(), f"sweep-setter-checkout:{org_s}".encode(), hashlib.sha256).hexdigest()[:32]
+    if len(sig) != len(expected) or not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        return uuid.UUID(org_s)
+    except ValueError:
+        return None
 
 
 def slug_for_org(org: Organization) -> str:
@@ -114,6 +154,10 @@ def provision(db: Session, acct: SweepSetterAccount, org: Organization) -> None:
         acct.status = SweepSetterStatus.FAILED
         acct.last_error = str(e)[:500]
         acct.last_checked_at = datetime.utcnow()
+        db.commit()
+        if getattr(e, "status_code", None) == 429:
+            raise
+        return
     db.commit()
 
 
@@ -133,24 +177,75 @@ def refresh_account(db: Session, acct: SweepSetterAccount, *, force: bool = Fals
     except (CloseloopApiError, partner.PartnerNotConfiguredError) as e:
         LOG.warning("sweep setter refresh failed org=%s: %s", acct.org_id, e)
         acct.last_checked_at = datetime.utcnow()
+        db.commit()
+        if getattr(e, "status_code", None) == 429:
+            raise
+        return acct
     db.commit()
     return acct
 
 
 def refresh_provisioning_accounts(db: Session) -> Dict[str, int]:
-    """Worker: advance every provisioning account."""
+    """Worker: advance provisioning accounts, and retry failed ones after FAILED_REFRESH_EVERY.
+
+    One replica at a time (session advisory lock). A Closeloop 429 stops the rest of the batch.
+    """
+    from sqlalchemy import text
+
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    if engine.dialect.name != "postgresql":
+        return _refresh_setter_rows(db)
+    # The lock lives on its own connection: refresh_account commits per row, which hands the
+    # session's connection back to the pool, so a lock taken there could not be released.
+    with engine.connect() as lock_conn:
+        if not lock_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY}).scalar():
+            return {"checked": 0}
+        try:
+            return _refresh_setter_rows(db)
+        finally:
+            try:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY})
+                lock_conn.commit()
+            except Exception:
+                # Never let a stuck session lock go back into the pool.
+                lock_conn.invalidate()
+
+
+def _refresh_setter_rows(db: Session) -> Dict[str, int]:
+    checked = 0
     rows = (
         db.query(SweepSetterAccount)
-        .filter(SweepSetterAccount.status == SweepSetterStatus.PROVISIONING)
+        .filter(
+            SweepSetterAccount.status.in_(
+                (SweepSetterStatus.PROVISIONING, SweepSetterStatus.FAILED)
+            )
+        )
         .all()
     )
+    now = datetime.utcnow()
     for acct in rows:
+        if (
+            acct.status == SweepSetterStatus.FAILED
+            and acct.last_checked_at
+            and now - acct.last_checked_at < FAILED_REFRESH_EVERY
+        ):
+            continue
         try:
             refresh_account(db, acct, force=True)
+            checked += 1
+        except CloseloopApiError as e:
+            if e.status_code == 429:
+                LOG.warning(
+                    "sweep setter rate limited after %s account(s); pausing this sweep", checked
+                )
+                break
+            db.rollback()
+            LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
         except Exception:
             db.rollback()
             LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
-    return {"checked": len(rows)}
+    return {"checked": checked}
 
 
 class DemoError(Exception):
@@ -209,27 +304,34 @@ def reset_unpaid(db: Session, acct: SweepSetterAccount) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _parse_org_id(raw: Any) -> Optional[uuid.UUID]:
-    try:
-        return uuid.UUID(str(raw))
-    except (TypeError, ValueError):
-        return None
-
-
 def handle_checkout_completed(db: Session, session: Dict[str, Any]) -> str:
     want_link = (settings.SWEEP_SETTER_PAYMENT_LINK_ID or "").strip()
-    if want_link and session.get("payment_link") != want_link:
+    if not want_link:
+        LOG.error("sweep setter checkout ignored: SWEEP_SETTER_PAYMENT_LINK_ID is not set")
+        return "ignored: payment link not configured"
+    got_link = session.get("payment_link")
+    if isinstance(got_link, dict):
+        got_link = got_link.get("id")
+    if got_link != want_link:
         return "ignored: other payment link"
-    org_id = _parse_org_id(session.get("client_reference_id"))
+    org_id = org_id_from_client_reference(session.get("client_reference_id"))
     if org_id is None:
-        return "ignored: no client_reference_id"
+        return "ignored: bad client_reference_id"
     org = db.query(Organization).filter(Organization.id == org_id).first()
     if org is None:
         return "ignored: unknown org"
 
     session_id = session.get("id")
     acct = get_account(db, org_id)
-    if acct is not None and session_id and acct.stripe_checkout_session_id == session_id:
+    # Same session, and the client already exists: Stripe retry is a no-op.
+    # A failed create (or one that never received a partner id) is tried again.
+    if (
+        acct is not None
+        and session_id
+        and acct.stripe_checkout_session_id == session_id
+        and acct.partner_client_id is not None
+        and acct.status in (SweepSetterStatus.LIVE, SweepSetterStatus.PAUSED, SweepSetterStatus.PROVISIONING)
+    ):
         return "duplicate"
     details = session.get("customer_details") or {}
     email = details.get("email") or session.get("customer_email")

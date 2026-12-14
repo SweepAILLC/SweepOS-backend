@@ -517,19 +517,19 @@ def _dispatcher_loop() -> None:
                         LOG.exception("instagram dm kpi sync enqueue failed")
                     last_instagram_dm_kpi_sync = now
                 if now - last_sweep_setter_refresh >= 120:
-                    # SWEEP Setter clients take ~15 min to provision; advance them even
-                    # when nobody has the tab open. Only touches provisioning rows.
-                    try:
+                    # Off the email tick: Closeloop calls can take seconds. Own session,
+                    # advisory lock inside refresh so a second worker replica skips.
+                    def _sweep_setter_refresh() -> dict:
                         from app.db.session import SessionLocal as _SetterSession
                         from app.services.sweep_setter import refresh_provisioning_accounts
 
                         _db = _SetterSession()
                         try:
-                            refresh_provisioning_accounts(_db)
+                            return refresh_provisioning_accounts(_db)
                         finally:
                             _db.close()
-                    except Exception:
-                        LOG.exception("sweep setter provisioning refresh failed")
+
+                    _run_catchup_async("sweep-setter", _sweep_setter_refresh)
                     last_sweep_setter_refresh = now
                 if attempted:
                     LOG.info("dispatcher: processed %d job(s)", attempted)
