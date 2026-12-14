@@ -222,6 +222,20 @@ def test_oversized_file_is_refused(monkeypatch):
     assert e.value.status_code == 413
 
 
+
+def test_a_trickling_attachment_is_cut_off(monkeypatch):
+    class Trickle(_Resp):
+        def iter_bytes(self):
+            while True:
+                yield b"x"
+
+    clock = iter(range(0, 10**6, 5))
+    monkeypatch.setattr(M.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(M.httpx, "stream", lambda *a, **k: Trickle(200, {"content-type": "image/jpeg"}))
+    with pytest.raises(M.MediaError) as e:
+        M.download(CDN)
+    assert e.value.status_code == 504
+
 def _voice(db, org, mid="vn1"):
     ingest(db, org.id, IG, _media_msg(mid, [{"type": "audio", "payload": {"url": CDN}}]))
     db.commit()

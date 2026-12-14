@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -31,6 +32,8 @@ ALLOWED_HOST_SUFFIXES = (".fbcdn.net", ".cdninstagram.com", ".fbsbx.com")
 ALLOWED_HOSTS = {"lookaside.fbsbx.com", "lookaside.instagram.com"}
 MAX_BYTES = 25 * 1024 * 1024
 MAX_REDIRECTS = 3
+# httpx timeouts are per read; a CDN trickling bytes would hold a web worker. Cap the whole fetch.
+DOWNLOAD_DEADLINE_SEC = 45.0
 EXPIRED_STATUSES = {403, 404, 410}
 # Content types served inline; anything else is a download.
 INLINE_PREFIXES = ("image/", "video/", "audio/")
@@ -132,6 +135,7 @@ def public_attachments(event: InstagramDmEvent) -> List[Dict[str, Any]]:
 
 def download(url: str) -> Tuple[bytes, str]:
     """Fetch one Meta CDN file: (bytes, content type). Raises MediaExpired or MediaError."""
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SEC
     for _ in range(MAX_REDIRECTS + 1):
         if not allowed_url(url):
             raise MediaError("This attachment is not hosted by Instagram.", status_code=422)
@@ -150,6 +154,8 @@ def download(url: str) -> Tuple[bytes, str]:
                 chunks: List[bytes] = []
                 size = 0
                 for chunk in resp.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise MediaError("Instagram took too long to send the attachment.", status_code=504)
                     size += len(chunk)
                     if size > MAX_BYTES:
                         raise MediaError("Attachment is too large to show here.", status_code=413)
