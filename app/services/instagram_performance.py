@@ -636,7 +636,10 @@ def build_instagram_performance(
     compare window, the prior period is the same length just before it; an all-time
     window (start = EPOCH) has no prior period."""
     days = max(7, min(int(days or 90), 365))
-    token = (
+    from app.services import instagram_organic_source as organic
+
+    login_tok = organic.login_token(db, org_id)
+    token = login_tok or (
         db.query(OAuthToken)
         .filter(
             OAuthToken.org_id == org_id,
@@ -816,7 +819,10 @@ def build_instagram_performance(
         insights_attempted=len(posts),
     )
 
-    needs_reconnect = instagram_auth_invalid_from_scope(token.scope)
+    if login_tok is not None:
+        needs_reconnect = login_tok.expires_at is not None and login_tok.expires_at < datetime.utcnow()
+    else:
+        needs_reconnect = instagram_auth_invalid_from_scope(token.scope)
 
     return {
         "connected": True,

@@ -54,7 +54,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 _GRAPH_BASE = "https://graph.instagram.com"
 _OAUTH_AUTHORIZE_BASE = "https://www.instagram.com/oauth/authorize"
 _OAUTH_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
-OAUTH_SCOPES = "instagram_business_basic,instagram_business_manage_messages"
+OAUTH_SCOPES = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_insights"
 
 
 class InstagramLoginError(Exception):

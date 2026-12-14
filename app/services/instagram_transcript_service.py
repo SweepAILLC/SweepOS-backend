@@ -11,7 +11,9 @@ content_studio_bundle's angle/ideation block can pull transcript text alongside 
 """
 from __future__ import annotations
 
+import contextvars
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -30,7 +32,26 @@ WHISPER_PRICE_PER_MINUTE_USD = 0.006
 # OpenAI's hard per-file limit for whisper-1 (no audio-extraction step here, so the
 # whole mp4 counts against it).
 OPENAI_AUDIO_MAX_BYTES = 25 * 1024 * 1024
-DOWNLOAD_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
+DOWNLOAD_TIMEOUT = httpx.Timeout(30.0, connect=15.0)
+# httpx timeouts are per read: a CDN trickling bytes never trips them. Cap the whole download.
+DOWNLOAD_DEADLINE_SEC = 90.0
+# Wall-clock cap for the transcription pass after one sync (all posts together). Posts
+# not reached stay untouched (transcribed_at unset) and are picked up by the next sync.
+TRANSCRIBE_PASS_BUDGET_SEC = 240.0
+
+_pass_deadline: "contextvars.ContextVar[Optional[float]]" = contextvars.ContextVar(
+    "instagram_transcribe_deadline", default=None
+)
+
+
+def start_transcribe_pass(budget_sec: float = TRANSCRIBE_PASS_BUDGET_SEC) -> None:
+    """Called by the sync before its transcription steps: bounds them together."""
+    _pass_deadline.set(time.monotonic() + max(0.0, budget_sec))
+
+
+def _out_of_time() -> bool:
+    deadline = _pass_deadline.get()
+    return deadline is not None and time.monotonic() > deadline
 TRANSCRIBE_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
 
 
@@ -48,7 +69,10 @@ def _download_media(url: str) -> bytes:
             )
         chunks = []
         total = 0
+        deadline = time.monotonic() + DOWNLOAD_DEADLINE_SEC
         for chunk in resp.iter_bytes():
+            if time.monotonic() > deadline:
+                raise TranscriptUnavailableError("Reel download took too long")
             total += len(chunk)
             if total > OPENAI_AUDIO_MAX_BYTES:
                 raise TranscriptUnavailableError("Reel file exceeds Whisper's 25MB limit")
@@ -158,6 +182,8 @@ def auto_transcribe_new_posts(
     )
     count = 0
     for row in rows:
+        if _out_of_time():
+            break  # the rest wait for the next sync, untouched
         try:
             transcribe_media(db, org_id, row.id)
             count += 1
@@ -225,6 +251,8 @@ def auto_transcribe_top_performers(db: Session, org_id: uuid.UUID, *, days: int 
     )
     count = 0
     for row in rows:
+        if _out_of_time():
+            break  # the rest wait for the next sync, untouched
         try:
             transcribe_media(db, org_id, row.id)
             count += 1
@@ -262,6 +290,8 @@ def auto_transcribe_priority_reference_posts(db: Session, org_id: uuid.UUID, *, 
     )
     count = 0
     for row in rows:
+        if _out_of_time():
+            break  # the rest wait for the next sync, untouched
         try:
             transcribe_media(db, org_id, row.id)
             count += 1
