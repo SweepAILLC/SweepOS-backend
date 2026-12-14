@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.core.encryption import encrypt_token
 from app.models.instagram_conversation import InstagramConversation
 from app.models.instagram_dm_event import InstagramDmEvent
+from app.services.instagram_dm_pipeline import has_booking_link, mark_pitched
 
 logger = logging.getLogger(__name__)
 
@@ -315,4 +316,7 @@ def ingest_messaging_event(
     if result.first() is None:
         logger.info("instagram_dm ingest: duplicate message org=%s", org_id)
         return None
+    if outbound and isinstance(text, str) and has_booking_link(text):
+        mark_pitched(convo, sent_at)
+        db.flush()
     return db.get(InstagramDmEvent, event_id)
