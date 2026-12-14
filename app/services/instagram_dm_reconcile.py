@@ -16,6 +16,7 @@ MANUAL_MIN_INTERVAL_SEC per org. Message text is never logged.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -30,6 +31,10 @@ logger = logging.getLogger(__name__)
 MAX_THREADS = 10
 MESSAGES_PER_THREAD = 25
 MANUAL_MIN_INTERVAL_SEC = 120
+# Threads per run whose history (messages from before the webhook saw them) is read once.
+HISTORY_PER_RUN = 5
+# The worker job stops starting orgs after this long (its RQ timeout is 900 s).
+ALL_ORGS_BUDGET_SEC = 600
 _MESSAGE_FIELDS = "id,created_time,from,to,message,attachments{image_data,video_data,file_url,mime_type}"
 
 
@@ -135,8 +140,6 @@ def _why(e: Exception) -> str:
 
 def reconcile_org(db: Session, org_id: uuid.UUID, *, max_threads: int = MAX_THREADS) -> Dict[str, int]:
     """Store messages Meta has that we do not, for the most recently active threads. Commits."""
-    from app.services.instagram_dm_ingest import ingest_messaging_event
-
     owner, business_id, get, token = _owner_and_get(db, org_id)
     try:
         listing = get(
@@ -177,23 +180,85 @@ def reconcile_org(db: Session, org_id: uuid.UUID, *, max_threads: int = MAX_THRE
             continue
         fetched += 1
         msgs = ((data.get("messages") or {}).get("data")) or []
-        for msg in reversed(msgs):  # oldest first, so the thread's first message decides its source
-            event = to_messaging_event(msg, business_id, lead_id)
-            if event and ingest_messaging_event(db, org_id, business_id, event) is not None:
-                stored += 1
-        username = (lead.get("username") or "").strip()
-        if username:
-            row = ours or (
-                db.query(InstagramConversation)
-                .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == lead_id)
-                .first()
-            )
-            if row is not None and not row.participant_username:
+        stored += _store(db, org_id, business_id, lead_id, msgs)
+        row = ours or _thread(db, org_id, lead_id)
+        if row is not None:
+            username = (lead.get("username") or "").strip()
+            if username and not row.participant_username:
                 row.participant_username = username[:255]
+            row.history_checked_at = datetime.now(timezone.utc)
         db.commit()
+    history = _check_history(db, org_id, owner, business_id, get, token)
+    stored += history
     if stored:
         logger.info("instagram_dm reconcile org=%s stored=%d threads_fetched=%d", org_id, stored, fetched)
     return {"checked": checked, "fetched": fetched, "stored": stored}
+
+
+def _thread(db: Session, org_id: uuid.UUID, lead_id: str) -> Optional[InstagramConversation]:
+    return (
+        db.query(InstagramConversation)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == lead_id)
+        .first()
+    )
+
+
+def _store(db: Session, org_id: uuid.UUID, business_id: str, lead_id: str, msgs: List[Dict[str, Any]]) -> int:
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    stored = 0
+    for msg in reversed(msgs):  # oldest first, so the thread's first message decides its source
+        event = to_messaging_event(msg, business_id, lead_id)
+        if event and ingest_messaging_event(db, org_id, business_id, event) is not None:
+            stored += 1
+    return stored
+
+
+def _check_history(db: Session, org_id: uuid.UUID, owner: str, business_id: str, get, token: str) -> int:
+    """Read the recent history of threads first seen through a webhook, once each.
+
+    Without it, a thread that started before the account connected looks new on the day the
+    lead next writes. Reading it moves first_message_at back to the real start (as far as the
+    last MESSAGES_PER_THREAD messages reach).
+    """
+    rows = (
+        db.query(InstagramConversation)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.history_checked_at.is_(None),
+            InstagramConversation.ig_participant_id.isnot(None),
+        )
+        .order_by(InstagramConversation.last_message_at.desc().nullslast())
+        .limit(HISTORY_PER_RUN)
+        .all()
+    )
+    stored = 0
+    for row in rows:
+        try:
+            data = get(
+                f"{owner}/conversations",
+                {
+                    "platform": "instagram",
+                    "user_id": row.ig_participant_id,
+                    "fields": f"messages.limit({MESSAGES_PER_THREAD}){{{_MESSAGE_FIELDS}}}",
+                    "access_token": token,
+                },
+            )
+        except Exception as e:
+            if _throttled(e):
+                break
+            status = getattr(e, "status_code", None) or 0
+            if 400 <= status < 500:
+                # Meta will not show this thread (deleted account, no consent): stop asking.
+                row.history_checked_at = datetime.now(timezone.utc)
+                db.commit()
+            continue
+        threads = data.get("data") or []
+        msgs = ((threads[0].get("messages") or {}).get("data") or []) if threads else []
+        stored += _store(db, org_id, business_id, str(row.ig_participant_id), msgs)
+        row.history_checked_at = datetime.now(timezone.utc)
+        db.commit()
+    return stored
 
 
 def reconcile_all_orgs(db: Session) -> Dict[str, int]:
@@ -201,8 +266,12 @@ def reconcile_all_orgs(db: Session) -> Dict[str, int]:
         r.org_id
         for r in db.query(OAuthToken.org_id).filter(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).distinct().all()
     ]
+    started = time.monotonic()
     done = failed = stored = 0
     for org_id in org_ids:
+        if time.monotonic() - started > ALL_ORGS_BUDGET_SEC:
+            logger.warning("instagram_dm reconcile: time budget reached after %d of %d orgs", done + failed, len(org_ids))
+            break
         try:
             stored += reconcile_org(db, org_id)["stored"]
             done += 1

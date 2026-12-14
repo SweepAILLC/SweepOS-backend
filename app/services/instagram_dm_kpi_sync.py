@@ -67,6 +67,20 @@ def closeloop_connected(db: Session, org_id: uuid.UUID) -> bool:
     )
 
 
+def connected_on(db: Session, org_id: uuid.UUID, tz) -> Optional[date]:
+    """Org-local day Instagram DMs were connected (the token row's creation)."""
+    created = (
+        db.query(OAuthToken.created_at)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .order_by(OAuthToken.created_at)
+        .limit(1)
+        .scalar()
+    )
+    if created is None:
+        return None
+    return _aware(created).astimezone(tz).date()
+
+
 def _empty() -> Dict[str, int]:
     return {f: 0 for f in INSTAGRAM_OWNED_FIELDS}
 
@@ -77,12 +91,15 @@ def count_dm_days(
     tz,
     start: date,
     end: date,
+    history_known: Optional[Set[uuid.UUID]] = None,
 ) -> Dict[date, Dict[str, int]]:
     """Count the message-driven fields per org-local day from every event of the lead threads.
 
     `events` rows carry conversation_id, direction and sent_at, for whole threads (older
     messages decide what a newer one is: a reply, a follow-up). Days outside [start, end]
-    are dropped after counting.
+    are dropped after counting. A thread's start (new conversation or outreach, and the
+    outreach's first reply) counts only for threads in `history_known` (None: all of them):
+    a thread first seen through a webhook may have started long before.
     """
     by_thread: Dict[uuid.UUID, List[Any]] = defaultdict(list)
     for e in events:
@@ -97,8 +114,10 @@ def count_dm_days(
     for cid, rows in by_thread.items():
         rows.sort(key=lambda r: _aware(r.sent_at))
         first = rows[0]
-        outreach = first.direction == "outbound"
-        days[day_of(first.sent_at)]["outreach_sent" if outreach else "new_conversations"] += 1
+        known = history_known is None or cid in history_known
+        outreach = known and first.direction == "outbound"
+        if known:
+            days[day_of(first.sent_at)]["outreach_sent" if outreach else "new_conversations"] += 1
         lead_has_written = False
         # The business's last message since the lead last wrote (None: the lead wrote last).
         last_out_unanswered: Optional[datetime] = None
@@ -169,7 +188,12 @@ def compute_org_days(
     tz = tz or _org_tz(db, org_id)
     window_start_utc = datetime.combine(start, datetime.min.time(), tzinfo=tz).astimezone(timezone.utc)
     convs = (
-        db.query(InstagramConversation.id, InstagramConversation.pitched_at, InstagramConversation.client_id)
+        db.query(
+            InstagramConversation.id,
+            InstagramConversation.pitched_at,
+            InstagramConversation.client_id,
+            InstagramConversation.history_checked_at,
+        )
         .filter(
             InstagramConversation.org_id == org_id,
             InstagramConversation.is_lead.is_(True),
@@ -187,7 +211,8 @@ def compute_org_days(
         .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id.in_(ids))
         .all()
     )
-    days = count_dm_days(events, {c.id: c.pitched_at for c in convs}, tz, start, end)
+    known = {c.id for c in convs if c.history_checked_at is not None}
+    days = count_dm_days(events, {c.id: c.pitched_at for c in convs}, tz, start, end, known)
     clients = {c.client_id for c in convs if c.client_id}
     for d, n in _bookings_by_day(db, org_id, clients, tz, start, end).items():
         days.setdefault(d, _empty())["inbound_bookings"] = n
@@ -203,6 +228,13 @@ def sync_instagram_dm_kpis_for_org(
     tz = _org_tz(db, org_id)
     end = today or datetime.now(tz).date()
     start = end - timedelta(days=max(1, window_days) - 1)
+    # Days before Instagram was connected keep whatever was logged by hand.
+    connected = connected_on(db, org_id, tz)
+    if connected is None:
+        return {"skipped": "not_connected"}
+    start = max(start, connected)
+    if start > end:
+        return {"written": 0, "created": 0, "days": 0}
     counted = compute_org_days(db, org_id, start, end, tz)
 
     existing = {

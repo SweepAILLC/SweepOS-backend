@@ -251,6 +251,10 @@ def test_sync_writes_the_org_row_counts_only_leads_and_eods_add_on_top(db):
     ingest(db, org.id, IG, _msg("f1", "sup cuz", sender=LEAD_2, ts=_at_ms(noon - timedelta(minutes=2))))
     db.commit()
     db.query(InstagramConversation).filter(InstagramConversation.ig_thread_id == LEAD_2).update({"is_lead": False})
+    # The refresh job has read this thread's history, so its first message is its start.
+    db.query(InstagramConversation).filter(InstagramConversation.ig_thread_id == LEAD).update(
+        {"history_checked_at": datetime.now(timezone.utc)}
+    )
     # A manual day before any DM activity stays as entered.
     db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=today - timedelta(days=3), outreach_sent=40))
     db.commit()
