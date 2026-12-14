@@ -12,6 +12,7 @@ import time
 
 import httpx
 import pytest
+from datetime import datetime, timedelta
 
 from app.api import instagram_dm_webhooks as W
 from app.core.config import settings
@@ -459,3 +460,64 @@ def test_lookup_uses_the_api_matching_the_connection(monkeypatch):
     assert P._lookup("instagram_login", "s1", "t") == "a"
     assert P._lookup("facebook_login_for_business", "s2", "t") == "B"
     assert seen == [("ig", "s1", "name,username"), ("fb", "s2", "name,username")]
+
+
+def _ig_token(db, org, *, expires_in_days, login_type="instagram_login", age_days=30):
+    from app.core.encryption import encrypt_token
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    now = datetime.utcnow()
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    row = OAuthToken(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM, account_id=IG,
+                     access_token=encrypt_token("old"), scope=f"username:biz|login_type:{login_type}|subscribed:1",
+                     expires_at=now + timedelta(days=expires_in_days), created_at=now - timedelta(days=age_days))
+    db.add(row)
+    db.flush()
+    return row
+
+
+@pg
+def test_token_due_soon_is_refreshed_for_another_60_days(monkeypatch, db):
+    from app.core.encryption import decrypt_token
+    from app.services import instagram_dm_token_refresh as R
+    import app.services.instagram_login_client as ig_login
+
+    org = _org(db)
+    row = _ig_token(db, org, expires_in_days=10)
+    seen = []
+    monkeypatch.setattr(ig_login, "refresh_long_lived_token",
+                        lambda t: seen.append(t) or {"access_token": "new", "expires_in": 60 * 86400})
+    assert R.refresh_expiring_tokens(db) == 1
+    assert seen == ["old"] and decrypt_token(row.access_token) == "new"
+    assert row.expires_at > datetime.utcnow() + timedelta(days=59)
+
+
+@pg
+def test_tokens_not_due_expired_or_page_login_are_left_alone(monkeypatch, db):
+    from app.services import instagram_dm_token_refresh as R
+    import app.services.instagram_login_client as ig_login
+
+    monkeypatch.setattr(ig_login, "refresh_long_lived_token", lambda t: pytest.fail("refreshed"))
+    for kwargs in ({"expires_in_days": 40}, {"expires_in_days": -1}, {"expires_in_days": 5, "login_type": "facebook_login"}):
+        org = _org(db)
+        _ig_token(db, org, **kwargs)
+        assert R.refresh_expiring_tokens(db) == 0
+
+
+@pg
+def test_failed_refresh_keeps_the_token_and_retries_later(monkeypatch, db):
+    from app.core.encryption import decrypt_token
+    from app.services import instagram_dm_token_refresh as R
+    import app.services.instagram_login_client as ig_login
+
+    org = _org(db)
+    _ig_token(db, org, expires_in_days=3)
+    calls = []
+
+    def boom(t):
+        calls.append(t)
+        raise ig_login.InstagramLoginError("Meta down")
+
+    monkeypatch.setattr(ig_login, "refresh_long_lived_token", boom)
+    # Raised before the row is touched, then rolled back: the stored token stays as it was.
+    assert R.refresh_expiring_tokens(db) == 0 and calls == ["old"]

@@ -137,6 +137,7 @@ def _dispatcher_loop() -> None:
         threading.Thread(target=_target, daemon=True, name=f"{name}-catchup").start()
 
     last_instagram_sync = 0.0
+    last_ig_token_refresh = 0.0
     last_meta_ads_sync = 0.0
     # 0.0 so the first tick after boot runs it — a deploy applies the rule immediately.
     last_follow_up_sweep = 0.0
@@ -390,6 +391,21 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("instagram sync enqueue failed")
                     last_instagram_sync = now
+                if now - last_ig_token_refresh >= 6 * 3600:
+                    # Instagram Login tokens last 60 days; refresh those due within 15 days.
+                    try:
+                        from app.services.instagram_dm_token_refresh import refresh_expiring_tokens
+
+                        n = refresh_expiring_tokens(db)
+                        if n:
+                            LOG.info("instagram token refresh: refreshed %d token(s)", n)
+                    except Exception:
+                        LOG.exception("instagram token refresh failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    last_ig_token_refresh = now
                 if (
                     meta_ads_sync_check_interval > 0
                     and now - last_meta_ads_sync >= meta_ads_sync_check_interval

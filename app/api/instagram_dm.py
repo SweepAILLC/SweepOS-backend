@@ -580,21 +580,13 @@ def refresh_instagram_dm_token(
             detail="Token refresh only applies to the Instagram Login flow (this org used Facebook Login for Business).",
         )
 
-    current_token = decrypt_token(token.access_token)
+    from app.services.instagram_dm_token_refresh import TokenRefreshError, refresh_token_row
+
     try:
-        refreshed = ig_login.refresh_long_lived_token(current_token)
-    except ig_login.InstagramLoginError as e:
+        refresh_token_row(db, token)
+    except TokenRefreshError as e:
         logger.warning("instagram_dm refresh failed org=%s: %s", org_id, e)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Token refresh failed.")
-
-    new_token = refreshed.get("access_token")
-    if not new_token:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Meta did not return a refreshed token.")
-
-    token.access_token = encrypt_token(new_token)
-    if refreshed.get("expires_in"):
-        token.expires_at = datetime.utcnow() + timedelta(seconds=int(refreshed["expires_in"]))
-    db.commit()
 
     return BootstrapResponse(connected=True, ig_business_id=token.account_id, ig_username=scope.get("username"))
 
