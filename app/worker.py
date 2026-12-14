@@ -173,6 +173,11 @@ def _dispatcher_loop() -> None:
         )
     # Check every 15 min for due orgs; per-org freshness uses CLOSELOOP_SYNC_INTERVAL_SEC (1 h).
     last_closeloop_sync = 0.0
+    # Instagram DMs Meta has that a webhook missed (Conversations API, rate-guarded).
+    last_instagram_dm_reconcile = 0.0
+    instagram_dm_reconcile_interval = float(
+        getattr(settings, "INSTAGRAM_DM_RECONCILE_INTERVAL_SEC", 900) or 900
+    )
     # Instagram DM activity -> KPI rows (no EOD needed); cheap DB-only recount.
     last_instagram_dm_kpi_sync = 0.0
     instagram_dm_kpi_sync_interval = float(
@@ -482,6 +487,18 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("closeloop sync enqueue failed")
                     last_closeloop_sync = now
+                if (
+                    instagram_dm_reconcile_interval > 0
+                    and now - last_instagram_dm_reconcile >= instagram_dm_reconcile_interval
+                ):
+                    try:
+                        from app.long_jobs import schedule_background_work
+                        from app.services.instagram_dm_reconcile import reconcile_all_orgs_job
+
+                        schedule_background_work(reconcile_all_orgs_job, None, prefer_rq=True, job_timeout=900)
+                    except Exception:
+                        LOG.exception("instagram dm reconcile enqueue failed")
+                    last_instagram_dm_reconcile = now
                 if (
                     instagram_dm_kpi_sync_interval > 0
                     and now - last_instagram_dm_kpi_sync >= instagram_dm_kpi_sync_interval

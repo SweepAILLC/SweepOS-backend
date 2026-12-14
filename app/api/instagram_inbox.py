@@ -595,6 +595,40 @@ def _thread_summary(db: Session, org_id: uuid.UUID, conv: InstagramConversation)
     return _summary(conv, last, int(count), datetime.now(timezone.utc), _client_state(db, org_id, conv))
 
 
+class RefreshResponse(BaseModel):
+    # False when this org refreshed within the last couple of minutes (nothing was called).
+    refreshed: bool
+    stored: int = 0
+
+
+@router.post("/refresh", response_model=RefreshResponse)
+def refresh_from_instagram(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pull recently active threads from Meta and store any message a webhook missed.
+
+    At most once per couple of minutes per org; a call inside that window returns
+    refreshed=false without calling Meta, so the inbox can ask every time it opens.
+    """
+    from app.services import instagram_dm_reconcile as reconcile
+
+    org_id = _org_id(current_user)
+    try:
+        check_sliding_window(
+            f"ig_dm_refresh_{org_id}", 1, reconcile.MANUAL_MIN_INTERVAL_SEC, endpoint_name="instagram_dm_refresh"
+        )
+    except HTTPException as e:
+        if e.status_code == 429:
+            return RefreshResponse(refreshed=False)
+        raise
+    try:
+        out = reconcile.reconcile_org(db, org_id)
+    except reconcile.ReconcileError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return RefreshResponse(refreshed=True, stored=out["stored"])
+
+
 @router.get("/tags", response_model=TagsResponse)
 def list_tags(
     db: Session = Depends(get_db),
