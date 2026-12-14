@@ -42,7 +42,9 @@ REFRESH_EVERY = timedelta(seconds=30)
 FAILED_REFRESH_EVERY = timedelta(minutes=10)
 # Session-level lock so a second worker replica does not poll the same rows.
 SETTER_REFRESH_LOCK_KEY = 813527
-_REF_PREFIX = "ss1."
+# Stripe keeps a Payment Link / Buy Button client_reference_id only if it is letters, digits,
+# "-" and "_" (up to 200 chars) and silently drops anything else, so no dots here.
+_REF_PREFIX = "ss1_"
 
 
 def client_host(slug: str) -> str:
@@ -60,7 +62,7 @@ def client_reference_for_org(org_id: uuid.UUID) -> str:
     """Signed checkout reference for this org. The buy button must use this, not the raw org id."""
     org_s = str(org_id)
     sig = hmac.new(_signing_key(), f"sweep-setter-checkout:{org_s}".encode(), hashlib.sha256).hexdigest()[:32]
-    return f"{_REF_PREFIX}{org_s}.{sig}"
+    return f"{_REF_PREFIX}{org_s}_{sig}"
 
 
 def org_id_from_client_reference(raw: Any) -> Optional[uuid.UUID]:
@@ -68,7 +70,7 @@ def org_id_from_client_reference(raw: Any) -> Optional[uuid.UUID]:
     text = str(raw or "")
     if not text.startswith(_REF_PREFIX):
         return None
-    org_s, dot, sig = text[len(_REF_PREFIX):].rpartition(".")
+    org_s, dot, sig = text[len(_REF_PREFIX):].rpartition("_")
     if not dot or not org_s:
         return None
     expected = hmac.new(_signing_key(), f"sweep-setter-checkout:{org_s}".encode(), hashlib.sha256).hexdigest()[:32]
@@ -190,46 +192,59 @@ def refresh_provisioning_accounts(db: Session) -> Dict[str, int]:
     """
     from sqlalchemy import text
 
-    acquired = bool(
-        db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY}).scalar()
-    )
-    if not acquired:
-        return {"checked": 0}
-    checked = 0
-    try:
-        rows = (
-            db.query(SweepSetterAccount)
-            .filter(
-                SweepSetterAccount.status.in_(
-                    (SweepSetterStatus.PROVISIONING, SweepSetterStatus.FAILED)
-                )
-            )
-            .all()
-        )
-        now = datetime.utcnow()
-        for acct in rows:
-            if (
-                acct.status == SweepSetterStatus.FAILED
-                and acct.last_checked_at
-                and now - acct.last_checked_at < FAILED_REFRESH_EVERY
-            ):
-                continue
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    if engine.dialect.name != "postgresql":
+        return _refresh_setter_rows(db)
+    # The lock lives on its own connection: refresh_account commits per row, which hands the
+    # session's connection back to the pool, so a lock taken there could not be released.
+    with engine.connect() as lock_conn:
+        if not lock_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY}).scalar():
+            return {"checked": 0}
+        try:
+            return _refresh_setter_rows(db)
+        finally:
             try:
-                refresh_account(db, acct, force=True)
-                checked += 1
-            except CloseloopApiError as e:
-                if e.status_code == 429:
-                    LOG.warning(
-                        "sweep setter rate limited after %s account(s); pausing this sweep", checked
-                    )
-                    break
-                db.rollback()
-                LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY})
+                lock_conn.commit()
             except Exception:
-                db.rollback()
-                LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
-    finally:
-        db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": SETTER_REFRESH_LOCK_KEY})
+                # Never let a stuck session lock go back into the pool.
+                lock_conn.invalidate()
+
+
+def _refresh_setter_rows(db: Session) -> Dict[str, int]:
+    checked = 0
+    rows = (
+        db.query(SweepSetterAccount)
+        .filter(
+            SweepSetterAccount.status.in_(
+                (SweepSetterStatus.PROVISIONING, SweepSetterStatus.FAILED)
+            )
+        )
+        .all()
+    )
+    now = datetime.utcnow()
+    for acct in rows:
+        if (
+            acct.status == SweepSetterStatus.FAILED
+            and acct.last_checked_at
+            and now - acct.last_checked_at < FAILED_REFRESH_EVERY
+        ):
+            continue
+        try:
+            refresh_account(db, acct, force=True)
+            checked += 1
+        except CloseloopApiError as e:
+            if e.status_code == 429:
+                LOG.warning(
+                    "sweep setter rate limited after %s account(s); pausing this sweep", checked
+                )
+                break
+            db.rollback()
+            LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
+        except Exception:
+            db.rollback()
+            LOG.exception("sweep setter refresh crashed org=%s", acct.org_id)
     return {"checked": checked}
 
 

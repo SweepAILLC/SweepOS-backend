@@ -535,3 +535,42 @@ def test_demo_endpoints_owner_only(monkeypatch):
         with pytest.raises(api.HTTPException) as e:
             fn(db=_Db(), current_user=user)
         assert e.value.status_code == 403
+
+
+def test_checkout_reference_only_uses_characters_stripe_keeps():
+    # Stripe silently drops a Payment Link / Buy Button client_reference_id with any other
+    # character, which would leave the purchase with no org.
+    import re
+
+    ref = svc.client_reference_for_org(ORG_ID)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,200}", ref)
+    assert svc.org_id_from_client_reference(ref) == ORG_ID
+
+
+from tests.test_instagram_dm_ingest import db, pg  # noqa: E402,F401  (fixtures)
+
+
+@pg
+def test_worker_refresh_releases_its_lock_and_skips_while_held(db, monkeypatch):
+    from sqlalchemy import create_engine, text
+
+    from tests.test_instagram_dm_ingest import PG_URL
+
+    monkeypatch.setattr(svc, "_refresh_setter_rows", lambda _db: {"checked": 7})
+    other = create_engine(PG_URL)
+    try:
+        with other.connect() as holder:
+            key = {"k": svc.SETTER_REFRESH_LOCK_KEY}
+            assert holder.execute(text("select pg_try_advisory_lock(:k)"), key).scalar()
+            assert svc.refresh_provisioning_accounts(db) == {"checked": 0}
+            holder.execute(text("select pg_advisory_unlock(:k)"), key)
+            holder.commit()
+        assert svc.refresh_provisioning_accounts(db) == {"checked": 7}
+        # Released after the run: another connection can take it, and a second run works.
+        with other.connect() as probe:
+            assert probe.execute(text("select pg_try_advisory_lock(:k)"), key).scalar()
+            probe.execute(text("select pg_advisory_unlock(:k)"), key)
+            probe.commit()
+        assert svc.refresh_provisioning_accounts(db) == {"checked": 7}
+    finally:
+        other.dispose()
