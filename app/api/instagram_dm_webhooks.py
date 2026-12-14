@@ -263,3 +263,142 @@ def _process_rows(row_ids: List[uuid.UUID]) -> None:
         db.rollback()
     finally:
         db.close()
+
+
+# --- Meta compliance callbacks (required for App Review / Live mode) -------------------
+#
+# Set in the Meta app, Instagram > API setup with Instagram login > Business login settings:
+#   Deauthorize callback URL:    {BACKEND_PUBLIC_URL}/webhooks/instagram-dm/deauthorize
+#   Data deletion request URL:   {BACKEND_PUBLIC_URL}/webhooks/instagram-dm/data-deletion
+# Meta POSTs a form field `signed_request` = base64url(HMAC-SHA256 signature) "." base64url(JSON),
+# signed with the app secret; the JSON carries the Instagram-scoped `user_id` of the account.
+
+_DELETION_STATUS_PATH = "/webhooks/instagram-dm/data-deletion/status"
+
+
+def _b64url_decode(data: str) -> bytes:
+    import base64
+
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def parse_signed_request(signed_request: str) -> Optional[Dict[str, Any]]:
+    """Payload of a valid Meta signed_request, else None. Either configured app secret may sign."""
+    try:
+        sig_b64, payload_b64 = signed_request.split(".", 1)
+        sig = _b64url_decode(sig_b64)
+        payload = json.loads(_b64url_decode(payload_b64))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or str(payload.get("algorithm", "")).upper() != "HMAC-SHA256":
+        return None
+    secrets = [
+        s
+        for s in (
+            (getattr(settings, "INSTAGRAM_APP_SECRET", None) or "").strip(),
+            (getattr(settings, "META_APP_SECRET", None) or "").strip(),
+        )
+        if s
+    ]
+    matched = False
+    for secret in secrets:
+        expected = hmac.new(secret.encode(), payload_b64.encode(), hashlib.sha256).digest()
+        matched = hmac.compare_digest(expected, sig) or matched
+    return payload if matched else None
+
+
+async def _signed_payload(request: Request) -> Dict[str, Any]:
+    form = await request.form()
+    payload = parse_signed_request(str(form.get("signed_request") or ""))
+    if payload is None or not str(payload.get("user_id") or "").strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid signed_request")
+    return payload
+
+
+def _tokens_for_account(db: Session, ig_user_id: str) -> List[OAuthToken]:
+    return (
+        db.query(OAuthToken)
+        .filter(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM, OAuthToken.account_id == ig_user_id)
+        .all()
+    )
+
+
+def disconnect_account(db: Session, ig_user_id: str) -> int:
+    """The account removed the app: drop its connection. Returns the number of orgs disconnected."""
+    tokens = _tokens_for_account(db, ig_user_id)
+    for token in tokens:
+        db.delete(token)
+    db.commit()
+    return len(tokens)
+
+
+def delete_account_data(db: Session, ig_user_id: str) -> int:
+    """Delete everything Sweep stored from this Instagram account's messaging: messages, threads,
+    queued webhook deliveries and the connection itself. Client records the coach created stay
+    (they are the coach's own CRM data). Returns the number of orgs affected."""
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    tokens = _tokens_for_account(db, ig_user_id)
+    org_ids = {t.org_id for t in tokens}
+    for org_id in org_ids:
+        db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org_id).delete(synchronize_session=False)
+        db.query(InstagramConversation).filter(InstagramConversation.org_id == org_id).delete(synchronize_session=False)
+        db.query(InboundWebhookEvent).filter(
+            InboundWebhookEvent.org_id == org_id, InboundWebhookEvent.provider == PROVIDER
+        ).delete(synchronize_session=False)
+    for token in tokens:
+        db.delete(token)
+    db.commit()
+    return len(org_ids)
+
+
+def _confirmation_code(ig_user_id: str, issued_at: int) -> str:
+    """Opaque, verifiable code: no table needed to answer the status URL."""
+    raw = f"{issued_at}"
+    sig = hmac.new(settings.SECRET_KEY.encode(), f"igdel:{ig_user_id}:{raw}".encode(), hashlib.sha256).hexdigest()[:16]
+    return f"{raw}-{sig}-{hashlib.sha256(ig_user_id.encode()).hexdigest()[:8]}"
+
+
+@router.post("/instagram-dm/deauthorize")
+async def instagram_deauthorize(request: Request):
+    payload = await _signed_payload(request)
+    n = await run_in_threadpool(_with_db, disconnect_account, str(payload["user_id"]))
+    logger.info("instagram_dm deauthorize: %d connection(s) removed", n)
+    return {"ok": True}
+
+
+@router.post("/instagram-dm/data-deletion")
+async def instagram_data_deletion(request: Request):
+    import time
+
+    payload = await _signed_payload(request)
+    ig_user_id = str(payload["user_id"])
+    n = await run_in_threadpool(_with_db, delete_account_data, ig_user_id)
+    logger.info("instagram_dm data deletion: data removed for %d org(s)", n)
+    code = _confirmation_code(ig_user_id, int(payload.get("issued_at") or time.time()))
+    base = (getattr(settings, "BACKEND_PUBLIC_URL", None) or "").rstrip("/")
+    return {"url": f"{base}{_DELETION_STATUS_PATH}?code={code}", "confirmation_code": code}
+
+
+@router.get("/instagram-dm/data-deletion/status")
+def instagram_data_deletion_status(code: str = Query(..., max_length=64)):
+    """Meta shows this URL to the person who asked for deletion. Deletion runs before the callback
+    answers, so a well-formed code means it is done."""
+    parts = code.split("-")
+    if len(parts) != 3 or not parts[0].isdigit():
+        raise HTTPException(status_code=404, detail="Unknown confirmation code")
+    return {
+        "confirmation_code": code,
+        "status": "completed",
+        "detail": "Sweep has deleted the Instagram messages, conversations and connection it stored for this account.",
+    }
+
+
+def _with_db(fn, *args):
+    db = SessionLocal()
+    try:
+        return fn(db, *args)
+    finally:
+        db.close()

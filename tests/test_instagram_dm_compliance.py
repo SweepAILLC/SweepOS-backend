@@ -534,3 +534,64 @@ def test_failed_refresh_keeps_the_token_and_retries_later(monkeypatch, db):
     monkeypatch.setattr(ig_login, "refresh_long_lived_token", boom)
     # Raised before the row is touched, then rolled back: the stored token stays as it was.
     assert R.refresh_expiring_tokens(db) == 0 and calls == ["old"]
+
+
+def _signed_request(payload, secret=SECRET):
+    import base64
+
+    enc = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")
+    body = enc(json.dumps(payload).encode())
+    sig = enc(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
+    return f"{sig}.{body}"
+
+
+def test_signed_request_is_checked_against_the_app_secret(monkeypatch):
+    monkeypatch.setattr(settings, "META_APP_SECRET", SECRET)
+    monkeypatch.setattr(settings, "INSTAGRAM_APP_SECRET", None)
+    good = {"algorithm": "HMAC-SHA256", "issued_at": 1765400000, "user_id": IG}
+    assert W.parse_signed_request(_signed_request(good))["user_id"] == IG
+    assert W.parse_signed_request(_signed_request(good, secret="wrong")) is None
+    assert W.parse_signed_request(_signed_request({**good, "algorithm": "none"})) is None
+    assert W.parse_signed_request("garbage") is None and W.parse_signed_request("") is None
+
+
+@pg
+def test_deauthorize_removes_only_that_accounts_connection(monkeypatch, db):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    monkeypatch.setattr(settings, "META_APP_SECRET", SECRET)
+    monkeypatch.setattr(W, "SessionLocal", lambda: db)
+    org, other = _org(db), _org(db, "OTHER")
+    c = _client()
+    assert c.post("/webhooks/instagram-dm/deauthorize", data={"signed_request": "bad.sig"}).status_code == 400
+    r = c.post("/webhooks/instagram-dm/deauthorize",
+               data={"signed_request": _signed_request({"algorithm": "HMAC-SHA256", "user_id": IG})})
+    assert r.status_code == 200
+    q = lambda o: db.query(OAuthToken).filter_by(org_id=o.id, provider=OAuthProvider.INSTAGRAM_DM).count()
+    assert q(org) == 0 and q(other) == 1
+
+
+@pg
+def test_data_deletion_removes_messages_threads_and_connection_and_returns_a_status_url(monkeypatch, db):
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org, other = _org(db), _org(db, "OTHER")
+    _post(monkeypatch, db, {"object": "instagram", "entry": [
+        {"id": IG, "messaging": [_msg("m1", "hello")]},
+        {"id": "OTHER", "messaging": [_msg("o1", "keep me", recipient="OTHER")]},
+    ]})
+    assert len(_events(db, org)) == 1 and len(_events(db, other)) == 1
+    monkeypatch.setattr(settings, "BACKEND_PUBLIC_URL", "https://api.example.test")
+    r = _client().post("/webhooks/instagram-dm/data-deletion",
+                       data={"signed_request": _signed_request({"algorithm": "HMAC-SHA256", "issued_at": 1765400000, "user_id": IG})})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["url"].startswith("https://api.example.test/webhooks/instagram-dm/data-deletion/status?code=")
+    assert body["confirmation_code"] and body["confirmation_code"] in body["url"]
+    assert _events(db, org) == [] and db.query(InstagramConversation).filter_by(org_id=org.id).count() == 0
+    assert db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).count() == 0
+    assert len(_events(db, other)) == 1  # another account's data is untouched
+    s = _client().get("/webhooks/instagram-dm/data-deletion/status", params={"code": body["confirmation_code"]})
+    assert s.status_code == 200 and s.json()["status"] == "completed"
+    assert _client().get("/webhooks/instagram-dm/data-deletion/status", params={"code": "nope"}).status_code == 404
