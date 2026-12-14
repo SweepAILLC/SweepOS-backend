@@ -601,13 +601,17 @@ def submit_close_survey(
     except Exception as e:
         LOG.warning("apply sales outcome failed for %s: %s", client.id, e)
 
+    from app.services import no_close
+
     if outcome == "yes":
         _force_active(client)
+        no_close.clear_no_close(client)
     elif outcome == "no_show":
         enter_lead_stage(client, LifecycleState.NO_SHOW)
     else:
-        # No Close → engaged; call flags left empty above.
+        # No Close → engaged + "no close" tag on the card; call flags left empty above.
         enter_lead_stage(client, LifecycleState.ENGAGED)
+        no_close.mark_from_close_survey(client)
 
     # 3) Offer enrollment — capture prior contract so KPI revenue uses a delta
     # (avoids double-counting when drawer already synced the same amount).
