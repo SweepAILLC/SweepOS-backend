@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, String
+from sqlalchemy import Column, DateTime, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.session import Base
@@ -12,6 +12,13 @@ from app.db.session import Base
 
 class InstagramConversation(Base):
     __tablename__ = "instagram_conversations"
+    # Same indexes as migration 141, so a schema built from the models (CI) matches production;
+    # ingest upserts rely on the unique one (ON CONFLICT (org_id, ig_thread_id)).
+    __table_args__ = (
+        Index("uq_instagram_conversations_org_thread", "org_id", "ig_thread_id", unique=True),
+        Index("ix_instagram_conversations_org_last_inbound", "org_id", "last_inbound_at"),
+        Index("ix_instagram_conversations_org_last_message", "org_id", "last_message_at"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(

@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.session import Base
@@ -18,6 +18,12 @@ from app.db.session import Base
 
 class InstagramDmEvent(Base):
     __tablename__ = "instagram_dm_events"
+    # Same indexes as migration 141 (CI builds the schema from the models). The unique one makes
+    # each Instagram message id land once per org (ON CONFLICT (org_id, raw_ig_message_id)).
+    __table_args__ = (
+        Index("uq_instagram_dm_events_org_message", "org_id", "raw_ig_message_id", unique=True),
+        Index("ix_instagram_dm_events_conversation_sent", "conversation_id", "sent_at"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(
