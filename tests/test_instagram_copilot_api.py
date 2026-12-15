@@ -131,6 +131,54 @@ def test_ticks_update_the_checklist_and_the_thread_list(db, llm):
 
 
 @pg
+def test_lead_toggle_off_and_closed_leads_spend_no_tokens(db, llm):
+    from app.services.instagram_dm_ingest import ingest_messaging_event as ingest
+
+    org = _org(db)
+    tid = _thread_id(db, org)
+    c = _client(db, org.id)
+    llm["reply"] = _raw()
+    c.post(f"{BASE}/threads/{tid}/copilot/refresh")
+    for st in ("unaware", "problem", "solution", "product"):
+        for i in range(2):
+            c.put(f"{BASE}/threads/{tid}/copilot/items/{st}:{i}", json={"met": True})
+    assert c.get(f"{BASE}/threads").json()["items"][0]["pitch_ready"] is True
+    calls = len(llm["calls"])
+
+    # Lead toggle off: stored summary stays readable, but nothing runs and nothing is offered.
+    assert c.put(f"{BASE}/threads/{tid}/lead", json={"is_lead": False}).status_code == 200
+    ingest(db, org.id, IG, _msg("c3", "june 12", sender=LEAD, ts=_now_ms(0)))
+    got = c.get(f"{BASE}/threads/{tid}/copilot").json()
+    assert got["paused"] == "not_lead" and not got["stale"] and got["suggestions"] == []
+    assert not got["pitch_ready"] and got["summary"][0].startswith("Bride")
+    forced = c.post(f"{BASE}/threads/{tid}/copilot/refresh?force=true").json()
+    assert forced["paused"] == "not_lead" and forced["error"] is None
+    assert c.post(f"{BASE}/threads/{tid}/copilot/suggestions", json={"text": "hi"}).status_code == 409
+    assert c.get(f"{BASE}/threads?filter=not_leads").json()["items"][0]["pitch_ready"] is False
+    assert len(llm["calls"]) == calls
+
+    # Back on: the new message makes it stale again and a refresh runs the model.
+    c.put(f"{BASE}/threads/{tid}/lead", json={"is_lead": True})
+    back = c.get(f"{BASE}/threads/{tid}/copilot").json()
+    assert back["paused"] is None and back["stale"]
+    c.post(f"{BASE}/threads/{tid}/copilot/refresh")
+    assert len(llm["calls"]) == calls + 1
+
+    # Closed stage: paused the same way.
+    assert c.put(f"{BASE}/threads/{tid}/stage", json={"stage": "closed"}).status_code == 200
+    ingest(db, org.id, IG, _msg("c4", "paid!", sender=LEAD, ts=_now_ms(0)))
+    closed = c.post(f"{BASE}/threads/{tid}/copilot/refresh?force=true").json()
+    assert closed["paused"] == "closed" and not closed["stale"] and closed["suggestions"] == []
+    assert c.post(f"{BASE}/threads/{tid}/copilot/suggestions", json={"text": "hi"}).status_code == 409
+    assert c.get(f"{BASE}/threads").json()["items"][0]["pitch_ready"] is False
+    assert len(llm["calls"]) == calls + 1
+
+    # Moved back to an open stage: runs again.
+    c.put(f"{BASE}/threads/{tid}/stage", json={"stage": "booked"})
+    assert c.get(f"{BASE}/threads/{tid}/copilot").json()["paused"] is None
+
+
+@pg
 def test_variants_endpoint(db, llm, monkeypatch):
     from app.services import llm_client
 

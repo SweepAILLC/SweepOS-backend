@@ -368,7 +368,8 @@ def list_threads(
     items = [_summary(conv, ev, counts.get(conv.id, 0), now, state) for conv, ev, state in rows]
     ready = _pitch_ready_ids(db, org_id, [conv.id for conv, _, _ in rows])
     for item in items:
-        item.pitch_ready = uuid.UUID(item.id) in ready
+        # Not-a-lead and closed threads never show "Ready to pitch" (the copilot is off).
+        item.pitch_ready = uuid.UUID(item.id) in ready and item.is_lead and item.stage != "closed"
     return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
 
 

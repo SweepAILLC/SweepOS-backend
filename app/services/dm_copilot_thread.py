@@ -571,6 +571,33 @@ class CopilotUnavailable(Exception):
     """No model configured, the org's LLM budget is spent, or the call failed."""
 
 
+class CopilotPaused(Exception):
+    """The thread is not a lead, or the lead is closed: no model calls for it."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def paused_reason(db: Session, conv: InstagramConversation) -> Optional[str]:
+    """Why the copilot spends nothing on this thread: "not_lead" (lead toggle off) or
+    "closed" (its pipeline card is in the Closed stage). None when it runs."""
+    if conv.is_lead is False:
+        return "not_lead"
+    if conv.client_id is not None:
+        from app.models.client import Client
+        from app.services.instagram_dm_pipeline import stage_for_state
+
+        state = (
+            db.query(Client.lifecycle_state)
+            .filter(Client.id == conv.client_id, Client.org_id == conv.org_id)
+            .scalar()
+        )
+        if stage_for_state(state) == "closed":
+            return "closed"
+    return None
+
+
 def analyze_thread(
     db: Session,
     conv: InstagramConversation,
@@ -583,6 +610,9 @@ def analyze_thread(
     ran). Raises CopilotBusy / CopilotUnavailable; the stored analysis is kept on failure."""
     from app.services.llm_client import chat_json, llm_available
 
+    reason = paused_reason(db, conv)
+    if reason:
+        raise CopilotPaused(reason)
     now = now or datetime.now(timezone.utc)
     row = _get_or_create_row(db, conv)
     newest = newest_event_id(db, conv)
@@ -685,7 +715,10 @@ def serialize(
     stale: bool,
     has_playbook: bool,
     voice_samples: int,
+    paused: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Paused threads keep their stored summary and checklist (free to show) but get no
+    suggestions and never read as stale, so the panel asks for no refresh."""
     analysis = read_analysis(row) or {}
     stages = []
     for s in analysis.get("stages") or []:
@@ -707,12 +740,13 @@ def serialize(
         "suggestions": [
             {**sg, "intent": settle_intent(str(sg.get("intent") or ""), str(sg.get("text") or ""))}
             for sg in (analysis.get("suggestions") or [])
-            if isinstance(sg, dict)
+            if isinstance(sg, dict) and not paused
         ],
-        "pitch_ready": bool(row.pitch_ready) if row is not None else False,
+        "pitch_ready": bool(row.pitch_ready) if row is not None and not paused else False,
         "pitched": conv.pitched_at is not None,
         "analyzed_at": _aware(row.analyzed_at).isoformat() if row is not None and row.analyzed_at else None,
-        "stale": stale,
+        "stale": stale and not paused,
+        "paused": paused,
         "has_analysis": bool(analysis),
         "has_playbook": has_playbook,
         "voice_samples": voice_samples,
@@ -739,6 +773,9 @@ def suggestion_variants(
     chosen = (chosen or "").strip()[:SUGGESTION_CHARS]
     if not chosen:
         raise ValueError("empty suggestion")
+    reason = paused_reason(db, conv)
+    if reason:
+        raise CopilotPaused(reason)
     if not llm_available():
         raise CopilotUnavailable("no model")
     intent = intent if intent in INTENTS else "follow_up"

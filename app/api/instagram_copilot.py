@@ -62,6 +62,8 @@ class CopilotResponse(BaseModel):
     analyzed_at: Optional[str] = None
     # True when the thread has messages the analysis has not read yet.
     stale: bool
+    # "not_lead" or "closed": the copilot makes no model calls for this thread.
+    paused: Optional[str] = None
     has_analysis: bool
     has_playbook: bool
     voice_samples: int
@@ -124,13 +126,15 @@ def _can_edit(user: User, db: Session) -> bool:
 def _thread_response(db: Session, conv, *, error: Optional[str] = None) -> CopilotResponse:
     row = copilot.get_row(db, conv)
     pb_row = playbooks.get_row(db, conv.org_id)
-    stale = copilot.is_stale(row, copilot.newest_event_id(db, conv))
+    paused = copilot.paused_reason(db, conv)
+    stale = False if paused else copilot.is_stale(row, copilot.newest_event_id(db, conv))
     data = copilot.serialize(
         row,
         conv,
         stale=stale,
         has_playbook=pb_row is not None and bool(pb_row.playbook),
         voice_samples=_voice_samples(pb_row),
+        paused=paused,
     )
     return CopilotResponse(**data, error=error)
 
@@ -177,6 +181,8 @@ def refresh_thread_copilot(
     error = None
     try:
         copilot.analyze_thread(db, conv, force=force, background_tasks=background_tasks)
+    except copilot.CopilotPaused:
+        pass  # the response's `paused` says why
     except copilot.CopilotBusy:
         error = "busy"
     except copilot.CopilotUnavailable:
@@ -213,6 +219,8 @@ def suggestion_variants(
         items = copilot.suggestion_variants(db, conv, body.text, body.intent)
     except ValueError:
         raise HTTPException(status_code=422, detail="Suggestion text is empty")
+    except copilot.CopilotPaused:
+        raise HTTPException(status_code=409, detail="Copilot is off for this thread")
     except copilot.CopilotUnavailable:
         raise HTTPException(status_code=503, detail="Suggestions are unavailable right now")
     return VariantsResponse(suggestions=items)
