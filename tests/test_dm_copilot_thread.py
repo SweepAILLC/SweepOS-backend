@@ -453,3 +453,18 @@ def test_effective_playbook_blanks_filler_from_old_builds():
     pb = P.effective_playbook(Row())
     assert pb["offer"]["one_liner"] == "" and pb["offer"]["call_name"] == "call"
     assert pb["voice"].get("description", "") == ""
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Y sent links and a call link too early", "You sent links and a call link too early"),
+        ("last y msg gave a light tip", "last you msg gave a light tip"),
+        ("L asked about pricing, Y answered", "The lead asked about pricing, you answered"),
+        ("Lead wants Y-shaped growth", "Lead wants Y-shaped growth"),
+        ("they say y'all are legit", "they say y'all are legit"),
+        ("", ""),
+    ],
+)
+def test_speak_replaces_prompt_labels(text, expected):
+    assert T._speak(text) == expected
