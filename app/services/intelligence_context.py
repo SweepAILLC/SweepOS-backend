@@ -29,6 +29,7 @@ TASK_BUDGET_TOKENS = {
     "recommendation_email": 2000,
     "call_analysis": 1200,
     "content": 2000,
+    "dm_copilot": 1500,
 }
 
 # Which sections' documents each task reads, most useful first.
@@ -37,6 +38,7 @@ TASK_SECTIONS = {
     "recommendation_email": ("offers", "voice", "sales", "business"),
     "call_analysis": ("sales", "offers"),
     "content": ("brand", "business", "voice", "offers"),
+    "dm_copilot": ("voice", "sales", "offers", "templates", "business"),
 }
 
 # Share of each task budget documents always get, however much the typed fields use.
