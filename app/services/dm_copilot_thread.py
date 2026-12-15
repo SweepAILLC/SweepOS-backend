@@ -219,7 +219,8 @@ Rules:
 - Facts under <rep_marked> were confirmed by the setter: treat them as true or false as given.
 - Suggestions answer the latest message (or follow up if Y spoke last), move the lead to the
   next unmet stage, and sound exactly like <playbook>.voice: same length, casing, emoji,
-  punctuation and openers as its examples. One question at most per reply. Never invent
+  punctuation and openers as its examples, and no characters the examples never use (such as
+  em dashes). One question at most per reply. Never invent
   prices, guarantees, links or facts about the lead. Invite to a call only when the playbook's
   call rules are met.
 - Lower "confidence" when the thread is too short or unclear to judge.
