@@ -105,18 +105,23 @@ def upgrade() -> None:
             SELECT r.id, r.org_id, r.start_date, r.duration_months, r.target_monthly_revenue_cents,
                    o.program_end_date
             FROM client_roadmaps r JOIN organizations o ON o.id = r.org_id
+            -- The roadmap the app shows (published first, then newest) comes first in each
+            -- org, so it is the one that sets a missing program end date.
+            ORDER BY r.org_id, (r.status = 'published') DESC, r.updated_at DESC
             """
         )
     ).mappings().all()
 
+    backfilled = {}  # org id -> end date written this run (an org can hold drafts too)
     for r in roadmaps:
         start = _as_date(r["start_date"])
-        org_end = _as_date(r["program_end_date"])
+        org_end = backfilled.get(r["org_id"]) or _as_date(r["program_end_date"])
         if org_end is not None and org_end >= start:
             end = org_end
         else:
             end = _old_end(start, int(r["duration_months"] or 6))
             if org_end is None:
+                backfilled[r["org_id"]] = end
                 bind.execute(
                     sa.text("UPDATE organizations SET program_end_date = :end WHERE id = :org"),
                     {"end": end, "org": r["org_id"]},
