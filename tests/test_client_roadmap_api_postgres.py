@@ -69,7 +69,15 @@ def _app(db, user):
     return TestClient(app)
 
 
-START = date.today() - timedelta(days=20)
+# Months follow the calendar; starting on the 1st keeps every month whole.
+START = date.today().replace(day=1)
+
+
+def _months_ago(n: int) -> date:
+    """The 1st of the month ``n`` months before this one."""
+    from app.services import client_roadmap as rm
+
+    return rm.add_months(date.today().replace(day=1), -n)
 
 
 def _build(db, world, publish=True):
@@ -322,7 +330,7 @@ def test_changing_goal_rescales_only_current_and_future_months(db, world):
     org, user = world["a"]
     coach = _app(db, user)
     base = f"/admin/organizations/{org.id}/roadmap"
-    start = date.today() - timedelta(days=70)  # months 1-2 are over
+    start = _months_ago(2)  # months 1-2 are over
     v = coach.put(base, json={"start_date": start.isoformat(), "baseline_monthly_revenue_cents": 1_000_000, "target_monthly_revenue_cents": 3_000_000}).json()
     # Created with starting content, no template step needed.
     assert v["months"][0]["phase_name"] and v["months"][0]["phase_name"] != "Month 1"
@@ -347,7 +355,7 @@ def test_months_report_cash_collected(db, world):
     org, user = world["a"]
     coach = _app(db, user)
     base = f"/admin/organizations/{org.id}/roadmap"
-    start = date.today() - timedelta(days=45)  # month 1 is over, month 2 in progress
+    start = _months_ago(1)  # month 1 is over, month 2 in progress
     coach.put(base, json={"start_date": start.isoformat(), "target_monthly_revenue_cents": 3_000_000})
     for d, cash in ((start, 1000), (start + timedelta(days=10), 500), (date.today(), 250)):
         db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=d, cash_collected=cash))
@@ -505,7 +513,7 @@ def test_stale_future_goals_follow_the_monthly_goal_on_read(db, world):
     org, user = world["a"]
     coach = _app(db, user)
     base = f"/admin/organizations/{org.id}/roadmap"
-    start = date.today() - timedelta(days=45)  # month 1 over, month 2 current
+    start = _months_ago(1)  # month 1 over, month 2 current
     coach.put(base, json={"start_date": start.isoformat(), "target_monthly_revenue_cents": 3_000_000})
     assert coach.post(f"{base}/publish").json()["status"] == "published"
     rows = db.query(ClientRoadmapMonth).filter(ClientRoadmapMonth.org_id == org.id).order_by(ClientRoadmapMonth.month_index).all()
@@ -520,3 +528,39 @@ def test_stale_future_goals_follow_the_monthly_goal_on_read(db, world):
     assert [m.revenue_goal_cents for m in rows][1:] == [3_000_000] * (len(rows) - 1)
     # Coach view agrees.
     assert [m["revenue_goal_cents"] for m in coach.get(base).json()["months"]] == goals
+
+
+def test_mid_month_start_opens_and_closes_with_partial_months(db, world):
+    """Months are calendar months: a program that starts on the 15th opens with the rest
+    of that month and closes with the first days of its last month. Those partial months
+    are named by their dates, need their days' share of the goal, and the full months
+    between are numbered from 1."""
+    from app.services import client_roadmap as rm
+
+    org, user = world["a"]
+    coach = _app(db, user)
+    base = f"/admin/organizations/{org.id}/roadmap"
+    start = _months_ago(2).replace(day=15)
+    v = coach.put(base, json={"start_date": start.isoformat(), "target_monthly_revenue_cents": 3_100_000}).json()
+    end = rm.roadmap_end(start, 6)
+    assert v["roadmap"]["end_date"] == end.isoformat()
+    months = v["months"]
+    assert len(months) == 7
+    lead, tail = months[0], months[-1]
+    assert lead["kind"] == "lead_in" and lead["number"] is None
+    assert lead["start"] == start.isoformat() and lead["end"] == rm.month_end(start).isoformat()
+    assert lead["label"].startswith(f"{start:%b} 15")
+    assert tail["kind"] == "tail" and tail["end"] == end.isoformat()
+    assert tail["start"] == end.replace(day=1).isoformat()
+    assert [m["number"] for m in months[1:-1]] == [1, 2, 3, 4, 5]
+    assert [m["label"] for m in months[1:-1]] == [f"Month {i}" for i in range(1, 6)]
+    assert all(m["start"].endswith("-01") for m in months[1:])
+    # One monthly goal; the partial months need their days' share of it.
+    assert {m["revenue_goal_cents"] for m in months} == {3_100_000}
+    days = (rm.month_end(start) - start).days + 1
+    assert lead["period_goal_cents"] == round(3_100_000 * days / rm.month_end(start).day)
+    assert all(m["period_goal_cents"] == 3_100_000 for m in months[1:-1])
+    assert tail["period_goal_cents"] < 3_100_000
+    # Every month holds at least one week, and weeks fall in their Monday's month.
+    for m in months:
+        assert any(w["month_index"] == m["month_index"] for w in v["weeks"])

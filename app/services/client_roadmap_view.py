@@ -55,14 +55,28 @@ def roadmap_span(db: Session, roadmap: ClientRoadmap) -> Tuple[date, date, int]:
 
     The org's program dates (set on the client card) are the source of truth: the
     end can be any day, so pausing or extending a program is just moving the end
-    date. Without one, the roadmap's own month count decides the end.
+    date. Without one, the program runs through the end of its last calendar month.
+    Months are calendar months (see ``rm.month_buckets``).
     """
     start = roadmap.start_date
     org_end = _as_date(
         db.query(Organization.program_end_date).filter(Organization.id == roadmap.org_id).scalar()
     )
-    end = org_end if org_end and org_end >= start else rm.roadmap_end(start, roadmap.duration_months)
+    end = org_end if org_end and org_end >= start else rm.month_bounds(start, roadmap.duration_months)[1]
     return start, end, rm.months_covering(start, end)
+
+
+def month_label(start: date, end: date, month_index: int) -> Dict[str, Any]:
+    """How a month is named: full months are numbered from 1; the partial lead-in and
+    tail a mid-month program starts and ends on are named by their dates."""
+    kind = rm.month_kind(start, end, month_index)
+    first, last = rm.month_bounds(start, month_index, end)
+    if kind == rm.MONTH_FULL:
+        has_lead = rm.month_kind(start, end, 1) == rm.MONTH_LEAD_IN
+        number = month_index - 1 if has_lead else month_index
+        return {"kind": kind, "number": number, "label": f"Month {number}"}
+    span = f"{first:%b} {first.day}" if first == last else f"{first:%b} {first.day}\u2013{last.day}"
+    return {"kind": kind, "number": None, "label": span}
 
 
 def sync_months(db: Session, r: ClientRoadmap) -> None:
@@ -81,7 +95,7 @@ def sync_months(db: Session, r: ClientRoadmap) -> None:
                     roadmap_id=r.id,
                     org_id=r.org_id,
                     month_index=i,
-                    phase_name=f"Month {i}",
+                    phase_name="",
                     focus="",
                     revenue_goal_cents=goals[i - 1],
                     rate_overrides={},
@@ -247,7 +261,9 @@ def build_view(
     by_index = {m.month_index: m for m in months}
     # A month without a row yet (program extended, not re-synced) runs at the monthly goal.
     goal = int(roadmap.target_monthly_revenue_cents or 0)
-    month_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else goal for i in range(1, n + 1)]
+    monthly_goals = [int(by_index[i].revenue_goal_cents) if i in by_index else goal for i in range(1, n + 1)]
+    # A partial lead-in or tail month carries its days' share of the monthly goal.
+    month_goals = [int(round(g * rm.month_goal_share(start, end, i))) for i, g in enumerate(monthly_goals, start=1)]
 
     weeks = rm.build_weeks(start, n, end)
     week_rows = {
@@ -435,12 +451,16 @@ def build_view(
         month_payload.append(
             {
                 "month_index": i,
+                **month_label(start, end, i),
                 "start": first,
                 "end": last,
                 "state": _month_state(first, last, today),
                 "phase_name": m.phase_name if m else "",
                 "focus": m.focus if m else "",
-                "revenue_goal_cents": month_goals[i - 1],
+                # The month's goal as set (a monthly rate), and what this month needs:
+                # a partial lead-in or tail month needs its days' share of it.
+                "revenue_goal_cents": monthly_goals[i - 1],
+                "period_goal_cents": month_goals[i - 1],
                 "cash_collected_cents": collected,
                 "rate_overrides": (m.rate_overrides if m else {}) or {},
                 "intangible_goals": (m.intangible_goals if m else []) or [],
