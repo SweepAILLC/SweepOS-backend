@@ -375,6 +375,13 @@ class Settings(BaseSettings):
 
     # Call Library LLM (sales coaching reports — separate tuning for speed/cost)
     CALL_LIBRARY_LLM_MODEL: Optional[str] = None  # defaults to HEALTH_SCORE_LLM_MODEL
+    # DM copilot (Conversations inbox): the per-thread call wants a stronger model for voice
+    # matching; the rare playbook build can run on the cheap default. Both default to
+    # HEALTH_SCORE_LLM_MODEL and must name a model of the configured provider.
+    DM_COPILOT_LLM_MODEL: Optional[str] = None
+    DM_COPILOT_PLAYBOOK_MODEL: Optional[str] = None
+    # Thread reads + "More like this" calls per org per rolling 24 h (0 = no cap).
+    DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG: int = 800
     # Raised for schema v2 (combined narrative+score sections, intentionality/emotional
     # critique, weaknesses root-cause) — deeper analysis needs more transcript in and
     # more room to write out, vs. the old compact per-dimension mini-verdicts.

@@ -58,6 +58,7 @@ from app.models.instagram_media import InstagramMedia
 from app.models.instagram_account_snapshot import InstagramAccountSnapshot
 from app.models.instagram_conversation import InstagramConversation
 from app.models.instagram_dm_event import InstagramDmEvent
+from app.models.dm_copilot import DmCopilotPlaybook, InstagramConversationInsight
 from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.pipeline_notification import PipelineNotification
 from app.models.integration_connection_health import IntegrationConnectionHealth
@@ -118,6 +119,8 @@ __all__ = [
     "InstagramAccountSnapshot",
     "InstagramConversation",
     "InstagramDmEvent",
+    "DmCopilotPlaybook",
+    "InstagramConversationInsight",
     "FunnelLeadNotification",
     "PipelineNotification",
     "FunnelSimulatorScenario",

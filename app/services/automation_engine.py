@@ -1179,6 +1179,8 @@ def seed_default_rules(db: Session, org_id: uuid.UUID) -> List[AutomationRule]:
 def resolve_ai_profile_context(
     db: Session,
     org_id: uuid.UUID,
+    *,
+    task: str = "automation_email",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Return (ai_profile_for_llm, offer_ladder) using the org's primary intelligence user.
 
@@ -1227,14 +1229,14 @@ def resolve_ai_profile_context(
         )
         if candidate:
             profile = attach_document_context(
-                db, candidate, org_id=org_id, user_id=row.id, task="automation_email"
+                db, candidate, org_id=org_id, user_id=row.id, task=task
             )
             break
     if profile is None:
         # No typed Intelligence yet: uploaded documents alone still inform the draft.
         owner_id = document_owner_for_org(db, org_id)
         if owner_id is not None:
-            profile = attach_document_context(db, None, org_id=org_id, user_id=owner_id, task="automation_email")
+            profile = attach_document_context(db, None, org_id=org_id, user_id=owner_id, task=task)
     ladder = (profile or {}).get("offer_ladder") if profile else None
     if not ladder:
         ladder = resolve_org_offer_ladder(db, org_id)

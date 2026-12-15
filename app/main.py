@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents, integration_health, org_reports, instagram_dm, instagram_dm_webhooks, instagram_inbox
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents, integration_health, org_reports, instagram_dm, instagram_dm_webhooks, instagram_inbox, instagram_copilot
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -181,6 +181,7 @@ app.include_router(onboarding_survey.router, prefix="/onboarding-survey", tags=[
 app.include_router(instagram.router, prefix="/instagram", tags=["instagram"])
 # Specific prefix before /instagram-dm (see ROUTING_GUIDELINES.md).
 app.include_router(instagram_inbox.router, prefix="/instagram-dm/inbox", tags=["instagram-inbox"])
+app.include_router(instagram_copilot.router, prefix="/instagram-dm/inbox", tags=["instagram-copilot"])
 app.include_router(instagram_dm.router, prefix="/instagram-dm", tags=["instagram-dm"])
 app.include_router(instagram_dm_webhooks.router, prefix="/webhooks", tags=["instagram-dm-webhooks"])
 app.include_router(meta_ads.router, prefix="/marketing-intel/ads", tags=["meta-ads"])

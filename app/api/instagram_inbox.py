@@ -95,6 +95,8 @@ class ThreadSummary(BaseModel):
     unread: bool = False
     # Off for friends and family: no pipeline card, left out of stats and automatic KPIs.
     is_lead: bool = True
+    # Every awareness stage of the DM copilot checklist is met.
+    pitch_ready: bool = False
 
 
 class ThreadListResponse(BaseModel):
@@ -281,6 +283,20 @@ def _message_counts(db: Session, org_id: uuid.UUID, conversation_ids: List[uuid.
     return {cid: int(n) for cid, n in rows}
 
 
+def _pitch_ready_ids(db: Session, org_id: uuid.UUID, conversation_ids: List[uuid.UUID]) -> set:
+    """Threads on one page whose copilot checklist is complete (one query)."""
+    if not conversation_ids:
+        return set()
+    from app.models.dm_copilot import InstagramConversationInsight as Insight
+
+    rows = (
+        db.query(Insight.conversation_id)
+        .filter(Insight.org_id == org_id, Insight.conversation_id.in_(conversation_ids), Insight.pitch_ready.is_(True))
+        .all()
+    )
+    return {r[0] for r in rows}
+
+
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     filter: str = Query("all"),
@@ -350,6 +366,10 @@ def list_threads(
     )
     counts = _message_counts(db, org_id, [conv.id for conv, _, _ in rows])
     items = [_summary(conv, ev, counts.get(conv.id, 0), now, state) for conv, ev, state in rows]
+    ready = _pitch_ready_ids(db, org_id, [conv.id for conv, _, _ in rows])
+    for item in items:
+        # Not-a-lead and closed threads never show "Ready to pitch" (the copilot is off).
+        item.pitch_ready = uuid.UUID(item.id) in ready and item.is_lead and item.stage != "closed"
     return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
