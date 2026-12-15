@@ -13,7 +13,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, false
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, false, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.session import Base
@@ -30,9 +30,9 @@ class DmCopilotPlaybook(Base):
         unique=True,
     )
     # The distilled playbook: stage criteria, process, voice, objection plays.
-    playbook = Column(JSONB, nullable=False, default=dict)
+    playbook = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     # Coach edits, applied over `playbook` and kept across rebuilds.
-    overrides = Column(JSONB, nullable=False, default=dict)
+    overrides = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     # Hash of the inputs the playbook was built from; rebuild only when it changes.
     inputs_hash = Column(String(64), nullable=True)
     prompt_version = Column(String(16), nullable=True)
@@ -63,10 +63,10 @@ class InstagramConversationInsight(Base):
     # JSON {summary, stages, suggestions}, Fernet-encrypted: it quotes the lead.
     analysis_encrypted = Column(Text, nullable=True)
     # {"unaware": bool, "problem": bool, "solution": bool, "product": bool} (no PII).
-    stage_flags = Column(JSONB, nullable=False, default=dict)
+    stage_flags = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     pitch_ready = Column(Boolean, nullable=False, default=False, server_default=false())
     # Rep ticks / unticks by item key, fed to the next analysis as fact.
-    overrides = Column(JSONB, nullable=False, default=dict)
+    overrides = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     # Newest message the analysis read; no call while nothing is newer.
     last_event_id = Column(UUID(as_uuid=True), nullable=True)
     analyzed_at = Column(DateTime(timezone=True), nullable=True)

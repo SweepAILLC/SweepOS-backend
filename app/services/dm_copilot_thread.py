@@ -461,12 +461,14 @@ def _get_or_create_row(db: Session, conv: InstagramConversation) -> InstagramCon
     row = get_row(db, conv)
     if row is not None:
         return row
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    # ORM insert construct: the model's Python defaults (empty JSON, timestamps) are applied,
+    # so this works whether the table came from the migration or from the models.
     db.execute(
-        text(
-            "insert into instagram_conversation_insights (id, org_id, conversation_id) "
-            "values (:id, :org, :conv) on conflict (conversation_id) do nothing"
-        ),
-        {"id": uuid.uuid4(), "org": conv.org_id, "conv": conv.id},
+        pg_insert(InstagramConversationInsight)
+        .values(id=uuid.uuid4(), org_id=conv.org_id, conversation_id=conv.id)
+        .on_conflict_do_nothing(index_elements=["conversation_id"])
     )
     db.flush()
     return get_row(db, conv)  # type: ignore[return-value]
