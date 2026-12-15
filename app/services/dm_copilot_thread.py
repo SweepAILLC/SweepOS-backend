@@ -556,9 +556,13 @@ def org_playbook(db: Session, org_id: uuid.UUID, background_tasks: Any = None) -
     built = row is not None and bool(row.playbook)
     if not built:
         try:
+            from app.core.rate_limit import sliding_window_try_acquire
             from app.long_jobs import schedule_background_work
 
-            schedule_background_work(playbooks.build_playbook_job, background_tasks, str(org_id))
+            # Many threads opened before the first build lands queue one build, not one each
+            # (and a build that keeps failing is retried at most every 10 minutes).
+            if sliding_window_try_acquire(f"dm_copilot_pb_queue:{org_id}", 1, 600):
+                schedule_background_work(playbooks.build_playbook_job, background_tasks, str(org_id))
         except Exception:
             logger.info("dm copilot: could not queue playbook build org=%s", org_id)
     return playbooks.effective_playbook(row), built
@@ -570,6 +574,21 @@ class CopilotBusy(Exception):
 
 class CopilotUnavailable(Exception):
     """No model configured, the org's LLM budget is spent, or the call failed."""
+
+
+class CopilotLimited(CopilotUnavailable):
+    """The org used its daily copilot allowance (DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG)."""
+
+
+def consume_daily_allowance(org_id: uuid.UUID) -> bool:
+    """Count one copilot model call against the org's rolling 24 h cap (shared by web
+    workers through Redis). False means the cap is reached: make no call."""
+    from app.core.rate_limit import sliding_window_try_acquire
+
+    cap = int(getattr(settings, "DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG", 800) or 0)
+    if cap <= 0:
+        return True
+    return sliding_window_try_acquire(f"dm_copilot_day:{org_id}", cap, 86400)
 
 
 class CopilotPaused(Exception):
@@ -635,6 +654,9 @@ def analyze_thread(
     db.commit()  # end the transaction: no row locks held across the model call
     if not _try_lock(conv.id):
         raise CopilotBusy()
+    if not consume_daily_allowance(conv.org_id):
+        _unlock(conv.id)
+        raise CopilotLimited("daily cap")
     try:
         system = system_prompt(playbook)
         user = user_prompt(
@@ -783,6 +805,8 @@ def suggestion_variants(
         raise CopilotPaused(reason)
     if not llm_available():
         raise CopilotUnavailable("no model")
+    if not consume_daily_allowance(conv.org_id):
+        raise CopilotLimited("daily cap")
     intent = intent if intent in INTENTS else "follow_up"
     playbook, _ = org_playbook(db, conv.org_id)
     msgs = load_messages(db, conv)[-VARIANT_CONTEXT_MESSAGES:]

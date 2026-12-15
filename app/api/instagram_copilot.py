@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import get_current_user, get_db, require_admin_or_owner
+from app.core.rate_limit import sliding_window_try_acquire
 from app.api.instagram_inbox import _get_conv, _org_id
 from app import long_jobs
 from app.models.user import User
@@ -68,7 +69,8 @@ class CopilotResponse(BaseModel):
     has_playbook: bool
     voice_samples: int
     learning_voice: bool
-    # Set when a refresh could not run; the stored analysis is still returned.
+    # Set when a refresh could not run ("busy", "unavailable", "limit": the org's daily
+    # copilot allowance is used); the stored analysis is still returned.
     error: Optional[str] = None
 
 
@@ -105,6 +107,16 @@ class RebuildResponse(BaseModel):
 
 
 # ----- helpers ------------------------------------------------------------------------------
+
+
+# Per-user request caps (per minute). The model itself is also capped per org per day.
+REFRESH_PER_MIN = 30
+VARIANTS_PER_MIN = 10
+
+
+def _throttle(user: User, name: str, per_minute: int) -> None:
+    if not sliding_window_try_acquire(f"dm_copilot_{name}:{user.id}", per_minute, 60):
+        raise HTTPException(status_code=429, detail="Too many requests. Try again in a minute.")
 
 
 def _voice_samples(row) -> int:
@@ -177,6 +189,7 @@ def refresh_thread_copilot(
 ):
     """Analyse the thread if it has new messages (or `force`). On failure the stored
     analysis comes back with `error` set, so the panel never goes blank."""
+    _throttle(current_user, "refresh", REFRESH_PER_MIN)
     conv = _get_conv(db, _org_id(current_user), thread_id)
     error = None
     try:
@@ -185,6 +198,8 @@ def refresh_thread_copilot(
         pass  # the response's `paused` says why
     except copilot.CopilotBusy:
         error = "busy"
+    except copilot.CopilotLimited:
+        error = "limit"
     except copilot.CopilotUnavailable:
         error = "unavailable"
     return _thread_response(db, conv, error=error)
@@ -214,6 +229,7 @@ def suggestion_variants(
     current_user: User = Depends(get_current_user),
 ):
     """Three rewrites of one suggestion ("More like this")."""
+    _throttle(current_user, "variants", VARIANTS_PER_MIN)
     conv = _get_conv(db, _org_id(current_user), thread_id)
     try:
         items = copilot.suggestion_variants(db, conv, body.text, body.intent)
@@ -221,6 +237,8 @@ def suggestion_variants(
         raise HTTPException(status_code=422, detail="Suggestion text is empty")
     except copilot.CopilotPaused:
         raise HTTPException(status_code=409, detail="Copilot is off for this thread")
+    except copilot.CopilotLimited:
+        raise HTTPException(status_code=429, detail="Daily copilot limit reached. It resets over the next 24 hours.")
     except copilot.CopilotUnavailable:
         raise HTTPException(status_code=503, detail="Suggestions are unavailable right now")
     return VariantsResponse(suggestions=items)

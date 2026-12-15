@@ -251,3 +251,54 @@ def test_routes_are_registered_on_the_app():
     assert f"{BASE}/threads/{{thread_id}}/copilot" in paths
     assert f"{BASE}/copilot/playbook" in paths
     assert f"{BASE}/copilot/playbook/rebuild" in paths
+
+
+@pg
+def test_daily_allowance_caps_model_calls_per_org(db, llm, monkeypatch):
+    from app.core.config import settings
+    from app.services.instagram_dm_ingest import ingest_messaging_event as ingest
+
+    monkeypatch.setattr(settings, "DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG", 1)
+    org = _org(db)
+    tid = _thread_id(db, org)
+    c = _client(db, org.id)
+    llm["reply"] = _raw()
+    assert c.post(f"{BASE}/threads/{tid}/copilot/refresh").json()["error"] is None
+    ingest(db, org.id, IG, _msg("c3", "june", sender=LEAD, ts=_now_ms(0)))
+    capped = c.post(f"{BASE}/threads/{tid}/copilot/refresh").json()
+    assert capped["error"] == "limit" and capped["summary"] and capped["stale"]
+    r = c.post(f"{BASE}/threads/{tid}/copilot/suggestions", json={"text": "hi"})
+    assert r.status_code == 429 and "Daily" in r.json()["detail"]
+    assert len(llm["calls"]) == 1
+    # The lock is released when the cap stops a read, so the next allowed read is not "busy".
+    monkeypatch.setattr(settings, "DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG", 0)
+    assert c.post(f"{BASE}/threads/{tid}/copilot/refresh").json()["error"] is None
+    assert len(llm["calls"]) == 2
+
+
+@pg
+def test_variants_and_refresh_are_rate_limited_per_user(db, llm):
+    org = _org(db)
+    tid = _thread_id(db, org)
+    c = _client(db, org.id)
+    llm["reply"] = {"suggestions": [{"text": "when's the wedding?", "intent": "rapport", "confidence": 0.9}]}
+    codes = [c.post(f"{BASE}/threads/{tid}/copilot/suggestions", json={"text": "when?"}).status_code for _ in range(11)]
+    assert codes[:10] == [200] * 10 and codes[10] == 429
+    llm["reply"] = _raw()
+    codes = [c.post(f"{BASE}/threads/{tid}/copilot/refresh").status_code for _ in range(31)]
+    assert codes[:30] == [200] * 30 and codes[30] == 429
+    # Another user in the same org has their own allowance.
+    assert _client(db, org.id).post(f"{BASE}/threads/{tid}/copilot/refresh").status_code == 200
+
+
+def test_playbook_build_is_queued_once_per_window(monkeypatch):
+    from app import long_jobs
+
+    queued = []
+    monkeypatch.setattr(long_jobs, "schedule_background_work", lambda fn, bt, *a: queued.append(a))
+    monkeypatch.setattr(T.playbooks, "get_row", lambda db, org_id: None)
+    org_id = uuid.uuid4()
+    for _ in range(5):
+        pb, built = T.org_playbook(None, org_id)
+        assert not built and pb
+    assert queued == [(str(org_id),)]
