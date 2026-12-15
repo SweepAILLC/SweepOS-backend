@@ -203,7 +203,7 @@ Return ONE JSON object, no prose:
   "confidence": 0-1
 }
 Each stage item: {"text": if met, the lead's actual answer in a few words (e.g. "Goal: 10kg
-before June wedding"); if not met, what is still missing, "met": true|false, "evidence":
+before June wedding"); if not met, "", "met": true|false, "evidence":
 "m<id>" of the message that proves it or null, "ask": if not met, the one question that would
 meet it, else ""}.
 
@@ -361,7 +361,8 @@ def normalize_analysis(
                 {
                     "key": f"{stage}:{i}",
                     "criterion": criterion,
-                    "text": _speak(_clean(it.get("text"), ITEM_CHARS)) or criterion,
+                    # Unmet items show the criterion; only a proven answer replaces it.
+                    "text": (_speak(_clean(it.get("text"), ITEM_CHARS)) if ai_met else "") or criterion,
                     "met": ai_met,
                     "ai_met": ai_met,
                     "evidence_message_id": str(ev.event_id) if ai_met else None,
@@ -728,7 +729,11 @@ def serialize(
                 "label": s.get("label"),
                 "met": bool(s.get("met")),
                 "items": [
-                    {k: it.get(k) for k in ("key", "criterion", "text", "met", "ask", "evidence_message_id", "source")}
+                    {
+                        **{k: it.get(k) for k in ("key", "criterion", "met", "ask", "evidence_message_id", "source")},
+                        # Older reads stored filler like "missing" for unmet items.
+                        "text": (it.get("text") if it.get("ai_met") else None) or it.get("criterion") or it.get("text"),
+                    }
                     for it in s.get("items") or []
                 ],
             }

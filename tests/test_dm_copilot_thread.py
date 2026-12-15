@@ -106,6 +106,36 @@ def test_normalize_requires_real_evidence_and_aligns_items_with_criteria():
     assert [i["key"] for i in so["items"]] == ["solution:0", "solution:1"]
     assert so["items"][0]["text"] == P.DEFAULT_STAGE_CRITERIA["solution"][0]
     assert not any(s["met"] for s in a["stages"])
+    # Unmet items (no proof, or not met) show the criterion, never the model's filler.
+    crit = PB.get("stage_criteria") or P.DEFAULT_STAGE_CRITERIA
+    assert un["items"][1]["text"] == crit["unaware"][1]
+    assert pr["items"][1]["text"] == crit["problem"][1]
+    assert un["items"][0]["text"] == "Goal: 10kg by June wedding"
+
+
+def test_serialize_shows_the_criterion_for_unmet_items_from_older_reads():
+    from types import SimpleNamespace
+
+    a = T.normalize_analysis(_raw(), msgs=THREAD, playbook=PB, overrides={})
+    item = a["stages"][1]["items"][1]
+    item["text"] = "missing"  # what older reads stored
+    row = SimpleNamespace(pitch_ready=False, analyzed_at=None)
+    conv = SimpleNamespace(id="t", pitched_at=None)
+    orig = T.read_analysis
+    T.read_analysis = lambda r: a
+    try:
+        out = T.serialize(row, conv, stale=False, has_playbook=False, voice_samples=0)
+    finally:
+        T.read_analysis = orig
+    assert out["stages"][1]["items"][1]["text"] == item["criterion"]
+    assert out["stages"][0]["items"][0]["text"] == "Goal: 10kg by June wedding"
+    paused = None
+    T.read_analysis = lambda r: a
+    try:
+        paused = T.serialize(row, conv, stale=True, has_playbook=False, voice_samples=0, paused="closed")
+    finally:
+        T.read_analysis = orig
+    assert paused["paused"] == "closed" and not paused["stale"] and paused["suggestions"] == []
 
 
 def test_normalize_filters_suggestions():
