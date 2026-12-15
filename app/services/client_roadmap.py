@@ -82,39 +82,109 @@ def monday_of(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
-def month_bounds(start: date, month_index: int, end: Optional[date] = None) -> Tuple[date, date]:
-    """Inclusive [first, last] day of roadmap month ``month_index`` (1-based).
-
-    ``end`` is the program end date: the last month stops there, so a program can
-    end (or be extended to) any day, not just a month boundary.
-    """
-    first = add_months(start, month_index - 1)
-    last = add_months(start, month_index) - timedelta(days=1)
-    if end is not None:
-        last = min(last, end)
-    return first, last
+def month_end(d: date) -> date:
+    """Last day of ``d``'s calendar month."""
+    return date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
 
 
 def roadmap_end(start: date, duration_months: int) -> date:
+    """Default program end: ``duration_months`` from the start day (a 6-month program
+    from Mar 15 ends Sep 14). Program length only; months are calendar months."""
     return add_months(start, duration_months) - timedelta(days=1)
 
 
 MAX_PROGRAM_MONTHS = 36
 
+MONTH_LEAD_IN = "lead_in"
+MONTH_FULL = "full"
+MONTH_TAIL = "tail"
+
+
+def month_buckets(start: date, end: date) -> List[Tuple[date, date]]:
+    """The program's months: calendar months, clipped to [start, end].
+
+    A program that starts mid-month opens with the days left in that month (a lead-in)
+    and closes with the days of its last month (a tail); the months between run 1st to
+    last day. A tail too short to hold a Monday has no week of its own, so it folds
+    into the month before it.
+    """
+    out: List[Tuple[date, date]] = []
+    first = start
+    while first <= end and len(out) <= MAX_PROGRAM_MONTHS:
+        last = min(month_end(first), end)
+        out.append((first, last))
+        first = last + timedelta(days=1)
+    if not out:
+        return [(start, start)]
+    if len(out) > 1:
+        f, l = out[-1]
+        if monday_of(l) < f:
+            out[-2] = (out[-2][0], l)
+            out.pop()
+    return out
+
+
+def _program_end(start: date, duration_months: int, end: Optional[date]) -> date:
+    if end is not None:
+        return end
+    # No end date: run through the last day of the program's final calendar month.
+    return month_end(add_months(date(start.year, start.month, 1), max(1, int(duration_months)) - 1))
+
+
+def month_bounds(start: date, month_index: int, end: Optional[date] = None) -> Tuple[date, date]:
+    """Inclusive [first, last] day of roadmap month ``month_index`` (1-based).
+
+    Months are calendar months; the first starts on ``start`` and the last stops at
+    ``end`` (see ``month_buckets``). Without ``end`` the month runs to its month end.
+    """
+    if end is None:
+        end = _program_end(start, month_index, None)
+    buckets = month_buckets(start, end)
+    if month_index <= len(buckets):
+        return buckets[month_index - 1]
+    # Past the program: the calendar month that would follow.
+    anchor = add_months(date(start.year, start.month, 1), month_index - 1)
+    return anchor, month_end(anchor)
+
+
+def month_kind(start: date, end: date, month_index: int) -> str:
+    """lead_in / tail for the partial months a mid-month program starts and ends on."""
+    buckets = month_buckets(start, end)
+    first, last = buckets[month_index - 1]
+    if month_index == 1 and len(buckets) > 1 and first.day != 1:
+        return MONTH_LEAD_IN
+    # Ends before its own calendar month does. (A month that took in a folded tail runs
+    # past its month end: still a full month.)
+    if month_index == len(buckets) and len(buckets) > 1 and last < month_end(first):
+        return MONTH_TAIL
+    return MONTH_FULL
+
+
+def month_goal_share(start: date, end: date, month_index: int) -> float:
+    """Share of the monthly goal a month carries: its days over a calendar month's.
+
+    Full months carry 1.0; a lead-in or tail carries its days' worth (a folded tail
+    can push the month before it a little over 1.0). A one-month program carries 1.0.
+    """
+    buckets = month_buckets(start, end)
+    if len(buckets) == 1:
+        return 1.0
+    first, last = buckets[month_index - 1]
+    days = (last - first).days + 1
+    cal = calendar.monthrange(first.year, first.month)[1]
+    return days / cal
+
 
 def months_covering(start: date, end: date) -> int:
-    """Number of roadmap months needed to reach ``end`` (the last may be partial)."""
-    n = 1
-    while roadmap_end(start, n) < end and n < MAX_PROGRAM_MONTHS:
-        n += 1
-    return n
+    """Number of roadmap months from ``start`` through ``end``."""
+    return len(month_buckets(start, end))
 
 
 def month_index_for(start: date, duration_months: int, d: date, end: Optional[date] = None) -> Optional[int]:
-    if d < start:
+    end = _program_end(start, duration_months, end)
+    if d < start or d > end:
         return None
-    for i in range(1, duration_months + 1):
-        first, last = month_bounds(start, i, end)
+    for i, (first, last) in enumerate(month_buckets(start, end), start=1):
         if first <= d <= last:
             return i
     return None
@@ -123,7 +193,7 @@ def month_index_for(start: date, duration_months: int, d: date, end: Optional[da
 def build_weeks(start: date, duration_months: int, end: Optional[date] = None) -> List[Dict[str, Any]]:
     """Monday-start weeks covering the roadmap. A week belongs to the month its
     Monday falls in; the first week (Monday before ``start``) belongs to month 1."""
-    end = end or roadmap_end(start, duration_months)
+    end = _program_end(start, duration_months, end)
     weeks: List[Dict[str, Any]] = []
     cursor = monday_of(start)
     per_month: Dict[int, int] = defaultdict(int)
@@ -311,7 +381,7 @@ def compute_pacing(
     end: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Pace the roadmap against plan; see PRD "Pacing" for the rules."""
-    end = end or roadmap_end(start, duration_months)
+    end = _program_end(start, duration_months, end)
     if as_of < start:
         return {"status": PACE_NOT_STARTED, "basis": None, "ratio": None, "reason": "Roadmap has not started yet."}
     as_of = min(as_of, end)

@@ -9,23 +9,69 @@ def test_add_months_clamps_month_end():
     assert rm.add_months(date(2026, 11, 15), 3) == date(2027, 2, 15)
 
 
-def test_month_bounds_and_end():
-    assert rm.month_bounds(date(2026, 4, 14), 1) == (date(2026, 4, 14), date(2026, 5, 13))
-    assert rm.month_bounds(date(2026, 4, 14), 6) == (date(2026, 9, 14), date(2026, 10, 13))
+def test_roadmap_end_keeps_program_length():
     assert rm.roadmap_end(date(2026, 4, 14), 6) == date(2026, 10, 13)
 
 
+def test_months_follow_the_calendar_with_lead_in_and_tail():
+    start, end = date(2026, 4, 14), date(2026, 10, 13)
+    buckets = rm.month_buckets(start, end)
+    assert buckets[0] == (date(2026, 4, 14), date(2026, 4, 30))
+    assert buckets[1] == (date(2026, 5, 1), date(2026, 5, 31))
+    assert buckets[-1] == (date(2026, 10, 1), date(2026, 10, 13))
+    assert len(buckets) == 7 == rm.months_covering(start, end)
+    assert rm.month_bounds(start, 2, end) == (date(2026, 5, 1), date(2026, 5, 31))
+    assert [rm.month_kind(start, end, i) for i in range(1, 8)] == (
+        [rm.MONTH_LEAD_IN] + [rm.MONTH_FULL] * 5 + [rm.MONTH_TAIL]
+    )
+    assert rm.month_index_for(start, 7, date(2026, 4, 30), end) == 1
+    assert rm.month_index_for(start, 7, date(2026, 5, 1), end) == 2
+    assert rm.month_index_for(start, 7, date(2026, 10, 14), end) is None
+
+
+def test_program_starting_on_the_first_has_only_full_months():
+    start, end = date(2026, 3, 1), date(2026, 8, 31)
+    assert rm.month_buckets(start, end) == [
+        (date(2026, m, 1), rm.month_end(date(2026, m, 1))) for m in range(3, 9)
+    ]
+    assert {rm.month_kind(start, end, i) for i in range(1, 7)} == {rm.MONTH_FULL}
+    assert all(rm.month_goal_share(start, end, i) == 1.0 for i in range(1, 7))
+
+
+def test_tail_without_a_monday_folds_into_the_month_before():
+    # Oct 1 2026 is a Thursday: Oct 1-3 holds no Monday.
+    start, end = date(2026, 4, 14), date(2026, 10, 3)
+    buckets = rm.month_buckets(start, end)
+    assert buckets[-1] == (date(2026, 9, 1), date(2026, 10, 3))
+    assert len(buckets) == 6
+    # The month that took the days in is still a full month, not a tail.
+    assert rm.month_kind(start, end, 6) == rm.MONTH_FULL
+
+
+def test_partial_months_carry_their_share_of_the_goal():
+    start, end = date(2026, 4, 14), date(2026, 10, 13)
+    assert rm.month_goal_share(start, end, 1) == 17 / 30
+    assert rm.month_goal_share(start, end, 2) == 1.0
+    assert rm.month_goal_share(start, end, 7) == 13 / 31
+    # One short program month carries the whole goal.
+    assert rm.month_goal_share(date(2026, 4, 14), date(2026, 4, 30), 1) == 1.0
+
+
 def test_build_weeks_are_mondays_and_cover_program():
-    weeks = rm.build_weeks(date(2026, 4, 14), 6)  # a Tuesday
+    start, end = date(2026, 4, 14), date(2026, 10, 13)  # a Tuesday
+    weeks = rm.build_weeks(start, 7, end)
     assert weeks[0]["week_start"] == date(2026, 4, 13)
     assert weeks[0]["month_index"] == 1
     assert all(w["week_start"].weekday() == 0 for w in weeks)
-    assert weeks[-1]["week_start"] <= date(2026, 10, 13) <= weeks[-1]["week_end"]
-    assert {w["month_index"] for w in weeks} == {1, 2, 3, 4, 5, 6}
+    assert weeks[-1]["week_start"] <= end <= weeks[-1]["week_end"]
+    assert {w["month_index"] for w in weeks} == set(range(1, 8))
     for w in weeks:
         same = [x for x in weeks if x["month_index"] == w["month_index"]]
         assert w["weeks_in_month"] == len(same)
-        assert 4 <= len(same) <= 5
+        first, last = rm.month_bounds(start, w["month_index"], end)
+        assert first <= max(w["week_start"], start) <= last
+    # A full month holds 4 or 5 Mondays.
+    assert all(4 <= w["weeks_in_month"] <= 5 for w in weeks if 2 <= w["month_index"] <= 6)
 
 
 def test_flat_month_goals_put_the_goal_on_every_month():
