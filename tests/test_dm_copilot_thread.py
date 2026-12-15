@@ -419,6 +419,7 @@ def test_variants_rewrite_one_suggestion(db, llm, monkeypatch):
         ("invite", "love that bro", "rapport"),
         ("invite", "wanna hop on a quick call this week?", "invite"),
         ("invite", "i can send you the link to book", "invite"),
+        ("invite", "if i mapped out where you're at, would that help", "invite"),
         ("pain", "what's been the hardest part?", "pain"),
         ("bogus", "hey", "follow_up"),
     ],

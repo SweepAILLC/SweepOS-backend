@@ -291,7 +291,7 @@ def user_prompt(
 # A reply labelled "invite" has to actually ask for a call; the model sometimes tags an
 # opener that way.
 _INVITE_RE = re.compile(
-    r"\b(call|calls|chat|hop on|jump on|zoom|meet|link|book|booking|calendar|calendly|slot|time to talk)\b",
+    r"\b(call|calls|chat|hop on|jump on|zoom|meet|link|book|booking|calendar|calendly|slot|time to talk|map(?:ped)? (?:it |this |that )?out|walk you through|show you how)\b",
     re.IGNORECASE,
 )
 
