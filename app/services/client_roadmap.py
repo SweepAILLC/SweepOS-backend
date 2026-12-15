@@ -153,7 +153,9 @@ def month_kind(start: date, end: date, month_index: int) -> str:
     first, last = buckets[month_index - 1]
     if month_index == 1 and len(buckets) > 1 and first.day != 1:
         return MONTH_LEAD_IN
-    if month_index == len(buckets) and len(buckets) > 1 and last < month_end(last):
+    # Ends before its own calendar month does. (A month that took in a folded tail runs
+    # past its month end: still a full month.)
+    if month_index == len(buckets) and len(buckets) > 1 and last < month_end(first):
         return MONTH_TAIL
     return MONTH_FULL
 

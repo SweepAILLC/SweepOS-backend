@@ -44,6 +44,8 @@ def test_tail_without_a_monday_folds_into_the_month_before():
     buckets = rm.month_buckets(start, end)
     assert buckets[-1] == (date(2026, 9, 1), date(2026, 10, 3))
     assert len(buckets) == 6
+    # The month that took the days in is still a full month, not a tail.
+    assert rm.month_kind(start, end, 6) == rm.MONTH_FULL
 
 
 def test_partial_months_carry_their_share_of_the_goal():
