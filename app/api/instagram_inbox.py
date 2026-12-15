@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
+from app.models.client_checkin import ClientCheckIn
 from app.core.encryption import decrypt_token
 from app.core.rate_limit import check_sliding_window
 from app.models.client import Client
@@ -32,6 +33,8 @@ from app.models.user import User
 from app.services import instagram_dm_pipeline as pipeline
 from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
+from app.services import instagram_dm_assignment as assignment
+from app.services.org_user_context import user_can_manage_org_integrations
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -98,6 +101,8 @@ class ThreadSummary(BaseModel):
     is_lead: bool = True
     # Every awareness stage of the DM copilot checklist is met.
     pitch_ready: bool = False
+    # The teammate who owns (sets) this thread; None = unassigned.
+    assignee_user_id: Optional[str] = None
 
 
 class ThreadListResponse(BaseModel):
@@ -127,11 +132,18 @@ class Message(BaseModel):
     transcript: Optional[str] = None
 
 
+class Attribution(BaseModel):
+    # Setter credit on the pipeline card (owner at booking) and the closer of record.
+    setter_user_id: Optional[str] = None
+    closer_user_id: Optional[str] = None
+
+
 class ThreadDetailResponse(BaseModel):
     thread: ThreadSummary
     messages: List[Message]
     # Older messages exist before the first one returned: ask again with before=<its id>.
     has_more: bool = False
+    attribution: Optional[Attribution] = None
 
 
 class InboxStatsResponse(BaseModel):
@@ -193,6 +205,7 @@ def _summary(
         stage=pipeline.stage_for_state(client_state) if conv.client_id else None,
         client_id=str(conv.client_id) if conv.client_id else None,
         tags=list(conv.tags or []),
+        assignee_user_id=str(conv.assigned_rep_user_id) if conv.assigned_rep_user_id else None,
     )
 
 
@@ -303,6 +316,18 @@ def _pitch_ready_ids(db: Session, org_id: uuid.UUID, conversation_ids: List[uuid
 MAX_TAG_FILTERS = 20
 
 
+def _parse_assignee(assignee: Optional[str], user: User) -> Optional[uuid.UUID]:
+    """'me' -> the caller, a UUID -> that teammate, 'unassigned' / None -> no id."""
+    if not assignee or assignee == "unassigned":
+        return None
+    if assignee == "me":
+        return user.id if isinstance(user.id, uuid.UUID) else uuid.UUID(str(user.id))
+    try:
+        return uuid.UUID(assignee)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="assignee must be 'me', 'unassigned' or a user id")
+
+
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     filter: str = Query("all"),
@@ -310,6 +335,7 @@ def list_threads(
     stage: Optional[str] = Query(None),
     # Repeat to filter by several tags: a thread matches if it has any of them.
     tag: List[str] = Query([]),
+    assignee: Optional[str] = Query(None, max_length=36),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -325,6 +351,7 @@ def list_threads(
             status_code=422,
             detail=f"Filter by at most {MAX_TAG_FILTERS} tags of {pipeline.MAX_TAG_CHARS} characters.",
         )
+    assignee_id = _parse_assignee(assignee, current_user)
     org_id = _org_id(current_user)
     now = datetime.now(timezone.utc)
     last = _last_event_lateral()
@@ -359,6 +386,10 @@ def list_threads(
         query = query.filter(Client.lifecycle_state.in_(pipeline.states_for_stage(stage)))
     if tags:
         query = query.filter(InstagramConversation.tags.has_any(array(tags)))
+    if assignee == "unassigned":
+        query = query.filter(InstagramConversation.assigned_rep_user_id.is_(None))
+    elif assignee_id is not None:
+        query = query.filter(InstagramConversation.assigned_rep_user_id == assignee_id)
     q = (q or "").strip()
     if q:
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -461,6 +492,36 @@ def get_thread(
         thread=_summary(conv, latest, int(count), now, _client_state(db, org_id, conv)),
         messages=[_message(e) for e in events],
         has_more=has_more,
+        attribution=_attribution(db, org_id, conv),
+    )
+
+
+def _attribution(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Optional[Attribution]:
+    """Setter and closer of the thread's pipeline card; None while it has no card."""
+    if not conv.client_id:
+        return None
+    client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+    if client is None:
+        return None
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    post_sales = meta.get("post_sales") if isinstance(meta.get("post_sales"), dict) else {}
+    closer = post_sales.get("closer_user_id")
+    if not closer:
+        host = (
+            db.query(ClientCheckIn.host_user_id)
+            .filter(
+                ClientCheckIn.org_id == org_id,
+                ClientCheckIn.client_id == client.id,
+                ClientCheckIn.is_sales_call.is_(True),
+                ClientCheckIn.host_user_id.isnot(None),
+            )
+            .order_by(ClientCheckIn.start_time.desc())
+            .first()
+        )
+        closer = host[0] if host else None
+    return Attribution(
+        setter_user_id=str(client.setter_user_id) if client.setter_user_id else None,
+        closer_user_id=str(closer) if closer else None,
     )
 
 
@@ -602,6 +663,37 @@ def set_thread_stage(
         raise HTTPException(status_code=422, detail=str(e))
     db.refresh(conv)
     return _summary(conv, None, 0, datetime.now(timezone.utc), client.lifecycle_state)
+
+
+class AssigneeRequest(BaseModel):
+    user_id: Optional[uuid.UUID] = None
+
+
+@router.put("/threads/{thread_id}/assignee", response_model=ThreadSummary)
+def set_thread_assignee(
+    thread_id: uuid.UUID,
+    body: AssigneeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Give the thread an owner (its setter), or clear it with null. Admins can assign anyone;
+    members can claim an unassigned thread and release only their own."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    actor_id = current_user.id if isinstance(current_user.id, uuid.UUID) else uuid.UUID(str(current_user.id))
+    try:
+        assignment.assign(
+            db,
+            org_id,
+            conv,
+            body.user_id,
+            actor_id=actor_id,
+            is_admin=user_can_manage_org_integrations(current_user, db),
+        )
+    except assignment.AssignmentError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    db.refresh(conv)
+    return _thread_summary(db, org_id, conv)
 
 
 @router.put("/threads/{thread_id}/tags", response_model=TagsResponse)

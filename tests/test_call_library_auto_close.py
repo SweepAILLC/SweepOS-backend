@@ -173,3 +173,44 @@ class TestSupersedeAutoPaymentIfMatched:
         assert result is True
         assert auto_row.superseded_at is not None
         db.commit.assert_called_once()
+
+
+class TestSetterWhoAlsoClosed:
+    def test_one_person_who_set_and_closed_is_credited_once(self):
+        org_id = uuid.uuid4()
+        client_id = uuid.uuid4()
+        fathom_id = uuid.uuid4()
+        rep_id = uuid.uuid4()
+        rec = SimpleNamespace(id=fathom_id, org_id=org_id, client_id=client_id, meeting_at=datetime.now(timezone.utc))
+        client = SimpleNamespace(id=client_id, org_id=org_id)
+        check_in = SimpleNamespace(host_user_id=rep_id, start_time=datetime.now(timezone.utc))
+        db = MagicMock()
+
+        def query_side_effect(model):
+            q = MagicMock()
+            name = getattr(model, "__name__", "")
+            if name == "FathomCallRecord":
+                q.filter.return_value.first.return_value = rec
+            elif name == "Client":
+                q.filter.return_value.first.return_value = client
+            elif name == "ClientCheckIn":
+                q.filter.return_value.order_by.return_value.first.return_value = check_in
+            return q
+
+        db.query.side_effect = query_side_effect
+        with patch(
+            "app.services.client_automation.find_matching_real_payment", return_value=False
+        ), patch(
+            "app.services.client_automation.mark_latest_sales_call_closed",
+            return_value=datetime.now(timezone.utc),
+        ), patch(
+            "app.services.client_automation.move_client_to_active_on_payment", return_value=True
+        ), patch(
+            "app.services.kpi_integration_sync.find_setter_claim_for_client", return_value=rep_id
+        ):
+            result = attempt_auto_close_from_call_library_report(
+                db, org_id, fathom_id, uuid.uuid4(), _deal(amount=500.0),
+            )
+        assert result == "closed"
+        added = [call.args[0] for call in db.add.call_args_list]
+        assert [getattr(a, "rep_role", None) for a in added[1:]] == ["closer"]

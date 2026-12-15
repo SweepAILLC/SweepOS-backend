@@ -32,7 +32,15 @@ class TestFindSetterClaimForClient:
         db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [row]
         assert find_setter_claim_for_client(db, uuid.uuid4(), cid) == rep_id
 
-    def test_returns_none_when_not_claimed(self):
+    def test_returns_none_when_not_claimed_and_no_dm_owner(self):
         db = MagicMock()
         db.query.return_value.filter.return_value.order_by.return_value.all.return_value = []
+        db.query.return_value.filter.return_value.scalar.return_value = None
         assert find_setter_claim_for_client(db, uuid.uuid4(), uuid.uuid4()) is None
+
+    def test_falls_back_to_the_dm_owner_at_booking(self):
+        owner = uuid.uuid4()
+        db = MagicMock()
+        db.query.return_value.filter.return_value.order_by.return_value.all.return_value = []
+        db.query.return_value.filter.return_value.scalar.return_value = owner
+        assert find_setter_claim_for_client(db, uuid.uuid4(), uuid.uuid4()) == owner

@@ -114,6 +114,11 @@ def set_stage(db: Session, org_id: uuid.UUID, conv: InstagramConversation, stage
     prev = stage_for_state(client.lifecycle_state)
     prev_value = getattr(client.lifecycle_state, "value", client.lifecycle_state)
     entered_dead = new_state == LifecycleState.DEAD and prev_value != LifecycleState.DEAD.value
+    # Owner-at-booking: stamp setter credit from the current owner before the card can
+    # leave the pre-booking columns, so a move to Booked freezes it on this owner.
+    from app.services.instagram_dm_assignment import sync_setter
+
+    sync_setter(client, conv.assigned_rep_user_id)
     apply_manual_lifecycle_change(client, new_state)
     conv.client_id = client.id
     if entered_dead:

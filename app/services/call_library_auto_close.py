@@ -146,7 +146,8 @@ def attempt_auto_close_from_call_library_report(
             call_library_report_id=call_library_report_id,
         )
     )
-    if setter_id is not None:
+    # One person who both set and closed the lead gets the close once, as closer.
+    if setter_id is not None and setter_id != closer_id:
         db.add(
             SalesActivityEvent(
                 org_id=org_id,

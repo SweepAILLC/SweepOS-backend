@@ -657,6 +657,24 @@ def submit_close_survey(
             source="close_survey",
         )
     )
+    # Setter credit for the same outcome: EOD claim, else the DM owner at booking.
+    # Skipped when the closer also set the lead, so one person isn't credited twice.
+    from app.services.kpi_integration_sync import find_setter_claim_for_client
+
+    setter_id = find_setter_claim_for_client(db, org.id, client.id)
+    if setter_id is not None and str(setter_id) != (closer_user_id_str or ""):
+        db.add(
+            SalesActivityEvent(
+                org_id=org.id,
+                entry_date=entry_day,
+                rep_user_id=setter_id,
+                rep_role="setter",
+                client_id=client.id,
+                cash_collected_cents=cash_cents,
+                is_closed=is_closed,
+                source="close_survey",
+            )
+        )
 
     # 5) Notes
     _append_notes(
