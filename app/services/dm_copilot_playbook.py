@@ -429,10 +429,18 @@ def _lines(val: Any, n: int, size: int = 120) -> List[str]:
     return out
 
 
+# Filler a model writes when a source lacks the value: stored as empty instead.
+_FILLER_RE = re.compile(
+    r"^(n/?a|none|null|unknown|tbd|-+|\(none\)|not (present|provided|available|specified|stated|mentioned|found)\b.*)$",
+    re.IGNORECASE,
+)
+
+
 def _text(val: Any, size: int) -> str:
     if isinstance(val, (dict, list)):
         return ""
-    return re.sub(r"\s+", " ", str(val or "")).strip()[:size]
+    s = re.sub(r"\s+", " ", str(val or "")).strip()
+    return "" if _FILLER_RE.match(s) else s[:size]
 
 
 def default_playbook(inputs: Dict[str, Any]) -> Dict[str, Any]:

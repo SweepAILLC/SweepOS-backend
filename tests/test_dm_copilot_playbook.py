@@ -409,3 +409,13 @@ def test_unreadable_and_duplicate_messages_are_skipped(db, monkeypatch):
     assert total == 3 and len(samples) == 2
     monkeypatch.setattr(encryption, "decrypt_token", lambda enc: (_ for _ in ()).throw(ValueError("bad key")))
     assert P.load_voice_samples(db, org.id) == ([], 3)
+
+
+def test_filler_values_from_the_model_are_stored_empty():
+    pb = P.normalize_playbook(
+        {"offer": {"name": "N/A", "one_liner": "not present in the source data", "call_name": "strategy call"},
+         "voice": {"description": "unknown"}, "confidence": 0.9},
+        _inputs(),
+    )
+    assert pb["offer"] == {"name": "", "one_liner": "", "call_name": "strategy call"}
+    assert pb["voice"]["description"] == ""

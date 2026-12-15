@@ -201,13 +201,20 @@ Return ONE JSON object, no prose:
   "suggestions": [up to 3 {"text": reply, "intent": one of INTENTS, "confidence": 0-1}],
   "confidence": 0-1
 }
-Each stage item: {"text": the criterion made specific to this lead (or what is still
-missing), "met": true|false, "evidence": "m<id>" of the message that proves it or null,
-"ask": if not met, the one question that would meet it, else ""}.
+Each stage item: {"text": if met, the lead's actual answer in a few words (e.g. "Goal: 10kg
+before June wedding"); if not met, what is still missing, "met": true|false, "evidence":
+"m<id>" of the message that proves it or null, "ask": if not met, the one question that would
+meet it, else ""}.
+
+Intents: rapport = build connection; goal = learn what they want; pain = dig into the problem;
+tried = learn what they tried; position = frame the offer as the fix for their stated pain;
+objection = answer a concern they raised; invite = invite to a call; follow_up = nudge after
+silence.
 
 Rules:
 - Summary lines under 100 characters, plain words, no fluff, facts from the thread only.
-- "met" only with an evidence id from <thread> or <older>; no evidence means not met.
+- "met" only when the cited message itself states the fact; no evidence means not met.
+  Small talk or a question about the business does not meet a goal, pain or interest item.
 - A product item is met only when Y positioned the offer as the fix for the lead's stated pain.
 - Facts under <rep_marked> were confirmed by the setter: treat them as true or false as given.
 - Suggestions answer the latest message (or follow up if Y spoke last), move the lead to the
