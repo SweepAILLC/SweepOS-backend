@@ -695,7 +695,22 @@ def effective_playbook(row: Optional[DmCopilotPlaybook]) -> Dict[str, Any]:
             if val in ("", [], None):
                 continue
             target[field] = val
-    return base
+    return _scrub_filler(base)
+
+
+def _scrub_filler(pb: Dict[str, Any]) -> Dict[str, Any]:
+    """Blank placeholder text ("not present in the source data", "n/a") wherever it sits, so a
+    playbook built before the filler filter, or a coach's paste, never reaches the UI or prompt."""
+    for section in ("offer", "voice"):
+        sec = pb.get(section)
+        if not isinstance(sec, dict):
+            continue
+        for key, val in list(sec.items()):
+            if isinstance(val, str):
+                sec[key] = "" if _FILLER_RE.match(val.strip()) else val
+            elif isinstance(val, list):
+                sec[key] = [v for v in val if not (isinstance(v, str) and _FILLER_RE.match(v.strip()))]
+    return pb
 
 
 def compact_for_prompt(playbook: Dict[str, Any]) -> str:

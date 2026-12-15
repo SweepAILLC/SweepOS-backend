@@ -288,6 +288,21 @@ def user_prompt(
 # ---------------------------------------------------------------------------
 
 
+# A reply labelled "invite" has to actually ask for a call; the model sometimes tags an
+# opener that way.
+_INVITE_RE = re.compile(
+    r"\b(call|calls|chat|hop on|jump on|zoom|meet|link|book|booking|calendar|calendly|slot|time to talk)\b",
+    re.IGNORECASE,
+)
+
+
+def settle_intent(intent: str, text: str, fallback: str = "follow_up") -> str:
+    intent = intent if intent in INTENTS else fallback
+    if intent == "invite" and not _INVITE_RE.search(text):
+        return "goal" if "?" in text else "rapport"
+    return intent
+
+
 def _clean(val: Any, size: int) -> str:
     if isinstance(val, (dict, list)) or val is None:
         return ""
@@ -362,7 +377,7 @@ def normalize_analysis(
             {
                 "id": f"s{len(suggestions) + 1}",
                 "text": body,
-                "intent": intent if intent in INTENTS else "follow_up",
+                "intent": settle_intent(intent, body),
                 "confidence": conf,
             }
         )
@@ -676,7 +691,11 @@ def serialize(
         "thread_id": str(conv.id),
         "summary": analysis.get("summary") or [],
         "stages": stages,
-        "suggestions": analysis.get("suggestions") or [],
+        "suggestions": [
+            {**sg, "intent": settle_intent(str(sg.get("intent") or ""), str(sg.get("text") or ""))}
+            for sg in (analysis.get("suggestions") or [])
+            if isinstance(sg, dict)
+        ],
         "pitch_ready": bool(row.pitch_ready) if row is not None else False,
         "pitched": conv.pitched_at is not None,
         "analyzed_at": _aware(row.analyzed_at).isoformat() if row is not None and row.analyzed_at else None,
@@ -744,7 +763,7 @@ def suggestion_variants(
         seen.add(norm)
         it = _clean(s.get("intent"), 16).lower()
         out.append(
-            {"id": f"v{len(out) + 1}", "text": body, "intent": it if it in INTENTS else intent,
+            {"id": f"v{len(out) + 1}", "text": body, "intent": settle_intent(it, body, intent),
              "confidence": _conf(s.get("confidence"))}
         )
         if len(out) >= SUGGESTIONS_MAX:

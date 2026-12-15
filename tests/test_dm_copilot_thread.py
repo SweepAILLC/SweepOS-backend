@@ -409,3 +409,46 @@ def test_variants_rewrite_one_suggestion(db, llm, monkeypatch):
     monkeypatch.setattr(llm_client, "llm_available", lambda: False)
     with pytest.raises(T.CopilotUnavailable):
         T.suggestion_variants(db, conv, "hi")
+
+
+
+@pytest.mark.parametrize(
+    "intent,text,expected",
+    [
+        ("invite", "what kinda biz are you in?", "goal"),
+        ("invite", "love that bro", "rapport"),
+        ("invite", "wanna hop on a quick call this week?", "invite"),
+        ("invite", "i can send you the link to book", "invite"),
+        ("pain", "what's been the hardest part?", "pain"),
+        ("bogus", "hey", "follow_up"),
+    ],
+)
+def test_settle_intent(intent, text, expected):
+    assert T.settle_intent(intent, text) == expected
+
+
+@pg
+def test_stored_invite_without_a_call_is_relabelled_on_read(db, llm):
+    org = _org(db)
+    conv = _thread(db, org)
+    raw = _raw()
+    raw["suggestions"] = [{"text": "what kinda biz you in?", "intent": "invite", "confidence": 0.9}]
+    llm["reply"] = raw
+    row, _ = T.analyze_thread(db, conv)
+    assert T.read_analysis(row)["suggestions"][0]["intent"] == "goal"
+    # An older row stored before the guard is fixed when served.
+    stored = T.read_analysis(row)
+    stored["suggestions"][0]["intent"] = "invite"
+    row.analysis_encrypted = T._encrypt(stored)
+    out = T.serialize(row, conv, stale=False, has_playbook=True, voice_samples=30)
+    assert out["suggestions"][0]["intent"] == "goal"
+
+
+def test_effective_playbook_blanks_filler_from_old_builds():
+    class Row:
+        playbook = {**P.default_playbook({}), "offer": {"name": "", "one_liner": "not present in the source data", "call_name": "call"}}
+        overrides = {"voice": {"description": "N/A"}}
+
+    pb = P.effective_playbook(Row())
+    assert pb["offer"]["one_liner"] == "" and pb["offer"]["call_name"] == "call"
+    assert pb["voice"].get("description", "") == ""
