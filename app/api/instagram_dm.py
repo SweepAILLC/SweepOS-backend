@@ -682,6 +682,11 @@ def disconnect_instagram_dm(
                 meta.unsubscribe_page(page_id, decrypt_token(token.access_token))
             except Exception:
                 logger.warning("instagram_dm disconnect: could not unsubscribe page")
+        if token.account_id:
+            from app.api.instagram_dm_webhooks import record_disconnect
+
+            # A data deletion request for this account must still find this org later.
+            record_disconnect(db, org_id, str(token.account_id))
         db.delete(token)
         db.commit()
     return {"ok": True, "connected": False}
