@@ -19,7 +19,7 @@ import bisect
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -208,24 +208,19 @@ def _local_day(ts: datetime, tz) -> date:
     return ts.astimezone(tz).date()
 
 
-def load_payments(db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz) -> List[Payment]:
-    """Client-linked cash in the naive-UTC window [lo, hi), one query per source.
-
-    Same rules as Finances / KPI cash: Stripe succeeded with a stripe_id (unique; refunds flip
-    the row to `refunded`, so they drop out), Whop paid statuses, manual not superseded.
-    """
+def _real_payments(
+    db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz, client_ids: Optional[List[uuid.UUID]] = None
+) -> List[Payment]:
+    """Processor cash: Stripe succeeded with a stripe_id (unique; refunds flip the row to
+    `refunded`, so they drop out) and Whop paid statuses. Optionally only some clients."""
     from app.services.whop_sync import WHOP_PAID_STATUSES, stored_or_raw_amount_cents
 
     out: List[Payment] = []
-
-    for pid, cid, ts, cents in (
-        db.query(
-            StripePayment.id,
-            StripePayment.client_id,
-            StripePayment.created_at,
-            StripePayment.amount_cents,
-        )
-        .filter(
+    chunks = [None] if client_ids is None else [client_ids[i : i + _CHUNK] for i in range(0, len(client_ids), _CHUNK)]
+    for chunk in chunks:
+        q = db.query(
+            StripePayment.id, StripePayment.client_id, StripePayment.created_at, StripePayment.amount_cents
+        ).filter(
             StripePayment.org_id == org_id,
             StripePayment.status == "succeeded",
             StripePayment.client_id.isnot(None),
@@ -234,26 +229,88 @@ def load_payments(db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz
             StripePayment.created_at >= lo,
             StripePayment.created_at < hi,
         )
-    ):
-        if not cents:
-            continue
-        out.append(Payment("stripe", str(pid), cid, _local_day(ts, tz), int(cents)))
+        if chunk is not None:
+            q = q.filter(StripePayment.client_id.in_(chunk))
+        for pid, cid, ts, cents in q:
+            if cents:
+                out.append(Payment("stripe", str(pid), cid, _local_day(ts, tz), int(cents)))
 
-    for row in db.query(WhopPayment).filter(
-        WhopPayment.org_id == org_id,
-        WhopPayment.client_id.isnot(None),
-        func.lower(WhopPayment.status).in_(sorted(WHOP_PAID_STATUSES)),
-        WhopPayment.created_at >= lo,
-        WhopPayment.created_at < hi,
-    ):
-        cents = stored_or_raw_amount_cents(row)
-        if cents and row.created_at is not None:
-            out.append(Payment("whop", str(row.id), row.client_id, _local_day(row.created_at, tz), int(cents)))
+        wq = db.query(WhopPayment).filter(
+            WhopPayment.org_id == org_id,
+            WhopPayment.client_id.isnot(None),
+            func.lower(WhopPayment.status).in_(sorted(WHOP_PAID_STATUSES)),
+            WhopPayment.created_at >= lo,
+            WhopPayment.created_at < hi,
+        )
+        if chunk is not None:
+            wq = wq.filter(WhopPayment.client_id.in_(chunk))
+        for row in wq:
+            cents = stored_or_raw_amount_cents(row)
+            if cents and row.created_at is not None:
+                out.append(Payment("whop", str(row.id), row.client_id, _local_day(row.created_at, tz), int(cents)))
+    return out
+
+
+# Same matching rule the payment webhooks use to supersede an auto-detected row.
+_AUTO_SOURCE = "call_library_auto"
+_AUTO_MATCH_DAYS = 7
+_AUTO_MATCH_TOLERANCE_PCT = 15.0
+
+
+def _drop_auto_rows_covered_by_real_cash(
+    db: Session, org_id: uuid.UUID, auto: List[Payment], lo: datetime, hi: datetime, tz
+) -> List[Payment]:
+    """A Call Library auto-detected payment is a stand-in until the real charge lands; the
+    Stripe/Whop webhook marks it superseded. When that didn't happen (e.g. the charge was
+    linked to the client later), the stand-in would pay commission twice. Drop any stand-in
+    that a real payment for the same client covers (same rule as the webhook), each real
+    payment covering at most one stand-in. Real payments up to a week outside the window
+    count, so a stand-in and its charge on either side of a month boundary still match."""
+    from app.services.client_automation import _amount_and_date_match
+
+    if not auto:
+        return auto
+    pad = timedelta(days=_AUTO_MATCH_DAYS + 1)
+    real = _real_payments(db, org_id, lo - pad, hi + pad, tz, sorted({p.client_id for p in auto}))
+    by_client: Dict[uuid.UUID, List[Payment]] = {}
+    for r in real:
+        by_client.setdefault(r.client_id, []).append(r)
+    kept: List[Payment] = []
+    for a in sorted(auto, key=lambda p: (p.day, p.payment_id)):
+        pool = by_client.get(a.client_id, [])
+        a_at = datetime.combine(a.day, datetime.min.time())
+        hit = next(
+            (
+                r
+                for r in pool
+                if _amount_and_date_match(
+                    a.cents, a_at, r.cents, datetime.combine(r.day, datetime.min.time()),
+                    window_days=_AUTO_MATCH_DAYS, tolerance_pct=_AUTO_MATCH_TOLERANCE_PCT,
+                )
+            ),
+            None,
+        )
+        if hit is None:
+            kept.append(a)
+        else:
+            pool.remove(hit)
+            logger.info("commissions: auto payment %s covered by %s %s, not counted", a.payment_id, hit.source, hit.payment_id)
+    return kept
+
+
+def load_payments(db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz) -> List[Payment]:
+    """Client-linked cash in the naive-UTC window [lo, hi), one query per source.
+
+    Same rules as Finances / KPI cash (processor cash above; manual rows not superseded), plus
+    one guard: an auto-detected stand-in that a real charge already covers is not counted.
+    """
+    out = _real_payments(db, org_id, lo, hi, tz)
 
     lo_tz, hi_tz = lo.replace(tzinfo=timezone.utc), hi.replace(tzinfo=timezone.utc)
     paid_at = func.coalesce(ManualPayment.payment_date, ManualPayment.created_at)
-    for pid, cid, ts, cents in db.query(
-        ManualPayment.id, ManualPayment.client_id, paid_at, ManualPayment.amount_cents
+    auto: List[Payment] = []
+    for pid, cid, ts, cents, source in db.query(
+        ManualPayment.id, ManualPayment.client_id, paid_at, ManualPayment.amount_cents, ManualPayment.source
     ).filter(
         ManualPayment.org_id == org_id,
         ManualPayment.superseded_at.is_(None),
@@ -261,8 +318,9 @@ def load_payments(db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz
         paid_at < hi_tz,
     ):
         if cents and ts is not None:
-            out.append(Payment("manual", str(pid), cid, _local_day(ts, tz), int(cents)))
-    return out
+            p = Payment("manual", str(pid), cid, _local_day(ts, tz), int(cents))
+            (auto if source == _AUTO_SOURCE else out).append(p)
+    return out + _drop_auto_rows_covered_by_real_cash(db, org_id, auto, lo, hi, tz)
 
 
 # --- Attribution -------------------------------------------------------------------------------

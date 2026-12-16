@@ -157,8 +157,8 @@ def _whop(db, org, client, at, cents, status="paid"):
     db.flush()
 
 
-def _manual(db, org, client, at, cents, superseded=False):
-    db.add(ManualPayment(org_id=org.id, client_id=client.id, amount_cents=cents, payment_date=at,
+def _manual(db, org, client, at, cents, superseded=False, source="manual"):
+    db.add(ManualPayment(org_id=org.id, client_id=client.id, amount_cents=cents, payment_date=at, source=source,
                          superseded_at=(at if superseded else None)))
     db.flush()
 
@@ -429,3 +429,34 @@ def test_deleted_reps_and_zero_amounts_are_skipped(monkeypatch, db):
     ghost = User(id=uuid.uuid4(), org_id=org.id, email="ghost@example.test")  # never saved
     body = _api(db, org, ghost, monkeypatch, admin=False).get("/sc", params={"end": "2026-01-31"}).json()
     assert body["reps"] == []
+
+
+@pg
+def test_auto_detected_payment_already_covered_by_a_real_charge_is_not_paid_twice(db):
+    org = _org(db)
+    cl, other = _client(db, org), _client(db, org)
+    auto = "call_library_auto"
+    # Stand-in + its real Stripe charge the same day (webhook never superseded it): count once.
+    _manual(db, org, cl, datetime(2026, 1, 10, 16, tzinfo=timezone.utc), 70_000, source=auto)
+    _stripe(db, org, cl, _utc(2026, 1, 10, 17), 70_000)
+    # Stand-in at month end, real charge 3 days later in February: still matched.
+    _manual(db, org, cl, datetime(2026, 1, 30, tzinfo=timezone.utc), 50_000, source=auto)
+    _stripe(db, org, cl, _utc(2026, 2, 2), 48_000)  # within 15%
+    # One real charge covers one stand-in only; the second stand-in stays.
+    _manual(db, org, other, datetime(2026, 1, 5, tzinfo=timezone.utc), 10_000, source=auto)
+    _manual(db, org, other, datetime(2026, 1, 6, tzinfo=timezone.utc), 10_000, source=auto)
+    _whop(db, org, other, _utc(2026, 1, 7), 10_000)
+    # Different amount: not the same money, both count. Plain manual rows are never dropped.
+    _manual(db, org, other, datetime(2026, 1, 20, tzinfo=timezone.utc), 99_000, source=auto)
+    _manual(db, org, other, datetime(2026, 1, 21, tzinfo=timezone.utc), 10_000)
+    got = sorted(
+        (p.source, p.cents, p.day.isoformat())
+        for p in sc.load_payments(db, org.id, datetime(2026, 1, 1), datetime(2026, 2, 1), timezone.utc)
+    )
+    assert got == [
+        ("manual", 10_000, "2026-01-06"),
+        ("manual", 10_000, "2026-01-21"),
+        ("manual", 99_000, "2026-01-20"),
+        ("stripe", 70_000, "2026-01-10"),
+        ("whop", 10_000, "2026-01-07"),
+    ]
