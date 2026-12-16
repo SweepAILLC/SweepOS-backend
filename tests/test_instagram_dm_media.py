@@ -331,3 +331,71 @@ def test_only_instagram_pages_become_links():
     assert M._normalize({"type": "share", "url": "https://evil.com/x"}) == {"type": "share"}
     assert M._normalize({"type": "share", "url": "https://instagram.com.evil.com/x"}) == {"type": "share"}
     assert M._normalize({"type": "share", "url": CDN}) == {"type": "share", "url": CDN}
+
+
+def _blank(db, org, mid):
+    """A message the history import stored empty (shares, stories and link cards were not asked for)."""
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    ingest(db, org.id, IG, _media_msg(mid, [{"type": "image", "payload": {"url": CDN}}]))
+    db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org.id).update(
+        {"attachments_encrypted": None, "message_type": "unknown"})
+    db.commit()
+
+
+@pg
+def test_a_blank_history_message_becomes_the_shared_reel_it_was(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _blank(db, org, "h1")
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(M.meta, "_get", lambda path, params: {
+        "shares": {"data": [{"link": "https://www.instagram.com/reel/abc/"}]}})
+    _, _, msgs = _open(db, org)
+    assert msgs[0]["message_type"] == "share"
+    assert msgs[0]["attachments"] == [
+        {"index": 0, "type": "share", "title": None, "link": "https://www.instagram.com/reel/abc/", "has_media": False}]
+
+
+@pg
+def test_a_blank_history_message_meta_will_not_share_is_marked_and_not_asked_again(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+
+    org = _org(db)
+    _blank(db, org, "h2")
+    calls = []
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(M.meta, "_get", lambda path, params: calls.append(1) or {"is_unsupported": True})
+    c, t, msgs = _open(db, org)
+    assert msgs[0]["message_type"] == "unsupported" and msgs[0]["attachments"] == []
+    assert t["last_message_type"] in ("unknown", "unsupported")
+    _open(db, org)
+    assert calls == [1]
+
+
+@pg
+def test_messages_with_text_are_never_looked_up(monkeypatch, db):
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    org = _org(db)
+    ingest(db, org.id, IG, _msg("t9", "hello", sender=LEAD, ts=int((time.time() - 60) * 1000)))
+    db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org.id).update({"message_type": "unknown"})
+    db.commit()
+    assert not M.needs_backfill(_events(db, org)[0])
+
+
+def test_graph_shares_stories_and_unsupported(monkeypatch):
+    story = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=9"
+    monkeypatch.setattr(M.ig_login, "_get", lambda path, params: {
+        "shares": {"data": [{"link": "https://www.instagram.com/p/xyz/"}, {"link": "https://evil.example/p"}]},
+        "story": {"reply_to": {"link": story, "id": "1"}},
+    })
+    assert M.graph_items("instagram_login", "tok", "mid") == [
+        {"type": "share", "link": "https://www.instagram.com/p/xyz/"},
+        {"type": "story", "url": story},
+    ]
+    monkeypatch.setattr(M.ig_login, "_get", lambda path, params: {"story": {"mention": {"link": "not a url"}}})
+    assert M.graph_items("instagram_login", "tok", "mid") == [{"type": "story_mention"}]
+    monkeypatch.setattr(M.ig_login, "_get", lambda path, params: {"is_unsupported": True})
+    assert M.graph_items("instagram_login", "tok", "mid") == [{"type": "unsupported"}]

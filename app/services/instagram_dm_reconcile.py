@@ -35,7 +35,13 @@ MANUAL_MIN_INTERVAL_SEC = 120
 HISTORY_PER_RUN = 5
 # The worker job stops starting orgs after this long (its RQ timeout is 900 s).
 ALL_ORGS_BUDGET_SEC = 600
-_MESSAGE_FIELDS = "id,created_time,from,to,message,attachments{image_data,video_data,file_url,mime_type}"
+# shares (posts and reels), story (replies and mentions), generic_template (link cards) and
+# is_unsupported (kinds Meta won't hand out) are separate fields: without them those messages
+# arrive empty.
+_MESSAGE_FIELDS = (
+    "id,created_time,from,to,message,is_unsupported,shares,story,"
+    "attachments{image_data,video_data,file_url,mime_type,generic_template}"
+)
 
 
 class ReconcileError(Exception):
@@ -79,6 +85,8 @@ def _graph_attachments(raw: Any) -> List[Dict[str, Any]]:
         elif a.get("file_url"):
             kind = "audio" if mime.startswith("audio") else "video" if mime.startswith("video") else "file"
             out.append({"type": kind, "payload": {"url": a["file_url"]}})
+        elif isinstance(a.get("generic_template"), dict):
+            out.append({"type": "template", "payload": a["generic_template"]})
         else:
             out.append({"type": "file", "payload": {}})
     return out
@@ -96,8 +104,21 @@ def to_messaging_event(msg: Dict[str, Any], business_id: str, lead_id: str) -> O
     if isinstance(msg.get("message"), str) and msg["message"]:
         message["text"] = msg["message"]
     attachments = _graph_attachments(msg.get("attachments"))
+    for share in ((msg.get("shares") or {}).get("data") or []) if isinstance(msg.get("shares"), dict) else []:
+        # A shared post or reel: an instagram.com page link, kept as a link.
+        if isinstance(share, dict) and isinstance(share.get("link"), str):
+            attachments.append({"type": "share", "payload": {"url": share["link"]}})
+    story = msg.get("story") if isinstance(msg.get("story"), dict) else {}
+    reply_to = story.get("reply_to") if isinstance(story.get("reply_to"), dict) else None
+    mention = story.get("mention") if isinstance(story.get("mention"), dict) else None
+    if reply_to:
+        message["reply_to"] = {"story": {"url": reply_to.get("link"), "id": reply_to.get("id")}}
+    if mention:
+        attachments.append({"type": "story_mention", "payload": {"url": mention.get("link")}})
     if attachments:
         message["attachments"] = attachments
+    if msg.get("is_unsupported"):
+        message["is_unsupported"] = True
     if outbound:
         message["is_echo"] = True
     return {

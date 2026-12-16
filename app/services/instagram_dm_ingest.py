@@ -92,6 +92,9 @@ def _attachments(message: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def _message_type(message: Dict[str, Any]) -> str:
+    if message.get("is_unsupported"):
+        # A kind Meta won't hand to apps (some reels, polls, stickers...): only Instagram shows it.
+        return "unsupported"
     if (message.get("reply_to") or {}).get("story"):
         return "story_reply"
     if message.get("text"):
@@ -285,7 +288,7 @@ def ingest_messaging_event(
         # The lead deleted it on Instagram: drop our copy of the text too.
         _wipe_deleted(db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at)
         return None
-    if not mid or message.get("is_unsupported"):
+    if not mid:
         return None
 
     convo = upsert_conversation(

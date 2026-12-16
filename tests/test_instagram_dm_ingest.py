@@ -322,3 +322,16 @@ def test_an_account_owned_by_another_org_is_refused(db):
     assert api._owned_by_other_org(db, b.id, "IG_A")
     assert not api._owned_by_other_org(db, a.id, "IG_A")
     assert not api._owned_by_other_org(db, b.id, "IG_NEW")
+
+
+@pg
+def test_a_message_meta_will_not_share_is_still_kept_in_the_thread(db):
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db)
+    m = _msg("u1", None, sender="990000000000401")
+    m["message"].pop("text", None)
+    m["message"]["is_unsupported"] = True
+    ingest_messaging_event(db, org.id, IG, m)
+    db.commit()
+    assert [e.message_type for e in _events(db, org)] == ["unsupported"]

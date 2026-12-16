@@ -145,3 +145,28 @@ def test_refresh_endpoint_calls_meta_at_most_every_couple_of_minutes(monkeypatch
     second = c.post("/inbox/refresh")
     assert second.status_code == 200 and second.json()["refreshed"] is False
     assert len(fake.calls) == 1
+
+
+def test_graph_shares_stories_link_cards_and_unsupported_are_kept():
+    from app.services.instagram_dm_ingest import _attachments, _message_type
+
+    def conv(extra):
+        msg = {"id": "m", "created_time": "2026-12-14T06:25:59+0000", "from": {"id": LEAD}, **extra}
+        return R.to_messaging_event(msg, IG, LEAD)["message"]
+
+    m = conv({"shares": {"data": [{"link": "https://www.instagram.com/reel/abc/"}]}})
+    assert _message_type(m) == "share" and _attachments(m) == [{"type": "share", "url": "https://www.instagram.com/reel/abc/"}]
+
+    story = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1"
+    m = conv({"message": "fire", "story": {"reply_to": {"link": story, "id": "1"}}})
+    assert _message_type(m) == "story_reply" and _attachments(m) == [{"type": "story", "url": story}]
+
+    m = conv({"story": {"mention": {"link": story, "id": "2"}}})
+    assert _message_type(m) == "story_mention"
+
+    m = conv({"attachments": {"data": [{"generic_template": {
+        "title": "Book", "cta": [{"title": "Go", "url": "https://cal.com/x", "type": "web_url"}]}}]}})
+    assert _message_type(m) == "template"
+    assert _attachments(m) == [{"type": "template", "title": "Book", "link": "https://cal.com/x"}]
+
+    assert _message_type(conv({"is_unsupported": True})) == "unsupported"
