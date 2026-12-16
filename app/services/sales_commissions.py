@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -435,7 +436,10 @@ def summarize(
     tz,
     viewer_id: uuid.UUID,
     is_admin: bool,
+    extra_rep_ids: Iterable[uuid.UUID] = (),
 ) -> dict:
+    """Per-rep cash, rates and payout. `extra_rep_ids` adds reps with no cash or rate yet
+    (e.g. closers who only have calls), admins only."""
     from app.models.user import User
     from app.services.org_members import user_display_name
 
@@ -471,6 +475,7 @@ def summarize(
             .filter(SalesActivityEvent.org_id == org_id, SalesActivityEvent.rep_user_id.isnot(None))
             .distinct()
         }
+        rep_ids |= set(extra_rep_ids)
     else:
         rep_ids = {viewer_id}
 
@@ -569,4 +574,101 @@ def lines_for_rep(
             }
             for ln in mine
         ],
+    }
+
+
+# --- Rep profiles (Rep Management tab) ---------------------------------------------------------
+
+
+def _norm_name(value: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _match_scorecards(cards: List[dict], members) -> Tuple[Dict[str, dict], List[dict]]:
+    """Scorecard per org member. A card is linked by the call's closer user id, else by the
+    audit's salesperson name when it equals exactly one member's name or email handle
+    ("Kai Louie-Badua" ~ kailouiebadua@...). Returns ({user_id: card}, unmatched cards)."""
+    member_ids = {m.id for m in members}
+    by_name: Dict[str, set] = {}
+    for m in members:
+        for key in {_norm_name(m.name), _norm_name((m.email or "").split("@")[0])}:
+            if key:
+                by_name.setdefault(key, set()).add(m.id)
+    matched: Dict[str, dict] = {}
+    unmatched: List[dict] = []
+    for card in cards:
+        uid = card.get("rep_user_id")
+        if not uid and not card.get("unassigned"):
+            hits = by_name.get(_norm_name(card.get("name")), set())
+            uid = next(iter(hits)) if len(hits) == 1 else None
+        if uid and uid in member_ids:
+            prev = matched.get(uid)
+            # A rep with both linked and name-only calls: keep the bigger card, never drop calls silently.
+            if prev is None or card["sales_calls"] > prev["sales_calls"]:
+                if prev is not None:
+                    unmatched.append(prev)
+                matched[uid] = card
+            else:
+                unmatched.append(card)
+        else:
+            unmatched.append(card)
+    return matched, unmatched
+
+
+def rep_profiles(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    start: Optional[date],
+    end: date,
+    lo: datetime,
+    hi: datetime,
+    tz,
+    viewer_id: uuid.UUID,
+    is_admin: bool,
+) -> dict:
+    """One profile per rep: cash attributed + payout (always) and closer scorecard (when the
+    rep closed calls in the range). Admins get every rep plus closers on calls that couldn't
+    be tied to a member; members get only their own profile."""
+    from app.services.org_members import list_org_member_options
+    from app.services.sales_dashboard_service import build_sales_dashboard
+
+    members = list_org_member_options(db, org_id)
+    dash = build_sales_dashboard(db, org_id, window=(lo, hi))
+    cards, unmatched = _match_scorecards(dash.get("reps") or [], members)
+
+    money = summarize(
+        db, org_id, start=start, end=end, lo=lo, hi=hi, tz=tz,
+        viewer_id=viewer_id, is_admin=is_admin,
+        extra_rep_ids=[uuid.UUID(uid) for uid in cards],
+    )
+    profiles = []
+    for row in money["reps"]:
+        card = cards.get(row["rep_user_id"])
+        roles = []
+        if card is not None or row["closer_clients"]:
+            roles.append("closer")
+        if row["setter_clients"]:
+            roles.append("setter")
+        profiles.append(
+            {
+                "rep_user_id": row["rep_user_id"],
+                "name": row["rep_name"],
+                "email": row["rep_email"],
+                "roles": roles,
+                "commission": row,
+                "scorecard": card,
+            }
+        )
+    profiles.sort(key=lambda p: (-p["commission"]["payout_cents"], -p["commission"]["cash_cents"],
+                                 -((p["scorecard"] or {}).get("sales_calls") or 0), p["name"].lower()))
+    return {
+        "range_start": money["range_start"],
+        "range_end": money["range_end"],
+        "currency": money["currency"],
+        "can_edit": is_admin,
+        "totals": money["totals"],
+        "profiles": profiles,
+        # Closers named on calls but not tied to a member (admins only).
+        "unmatched_closers": [c for c in unmatched if not c.get("unassigned")] if is_admin else [],
     }

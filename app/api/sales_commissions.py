@@ -1,6 +1,7 @@
 """Sales Dashboard: cash attributed to each rep and the commission it earns.
 
 GET  /sales-commissions                      per-rep cash, rates and payout for a date range
+GET  /sales-commissions/profiles              per-rep profiles: cash, payout and closer scorecard
 GET  /sales-commissions/lines                 the payments behind one rep's numbers
 GET  /sales-commissions/rates/{user_id}       a rep's rate history
 PUT  /sales-commissions/rates/{user_id}       set a rep's setter % / closer % (admins only)
@@ -74,6 +75,23 @@ def get_commissions(
         tz=tz,
         viewer_id=current_user.id,
         is_admin=user_can_manage_org_integrations(current_user, db),
+    )
+
+
+@router.get("/profiles")
+def get_rep_profiles(
+    start: Optional[str] = Query(None, max_length=10),
+    end: Optional[str] = Query(None, max_length=10),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Rep Management tab: each rep's cash attributed, payout and closer scorecard."""
+    _require_tab(db, current_user)
+    org_id = _org_id(current_user)
+    start_d, end_d, lo, hi, tz = _window(db, org_id, start, end)
+    return sc.rep_profiles(
+        db, org_id, start=start_d, end=end_d, lo=lo, hi=hi, tz=tz,
+        viewer_id=current_user.id, is_admin=user_can_manage_org_integrations(current_user, db),
     )
 
 

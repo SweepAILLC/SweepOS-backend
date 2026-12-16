@@ -461,3 +461,81 @@ def test_auto_detected_payment_already_covered_by_a_real_charge_is_not_paid_twic
         ("stripe", 70_000, "2026-01-10"),
         ("whop", 10_000, "2026-01-07"),
     ]
+
+
+# --- Rep profiles (Rep Management tab) ---------------------------------------------------------
+
+
+def _sales_call(db, org, *, salesperson, closer=None, closed=False, when=None, score=70):
+    from app.models.call_library_report import CallLibraryReport
+    from app.models.fathom_call_record import FathomCallRecord
+
+    when = when or datetime(2026, 1, 15, 15, tzinfo=timezone.utc)
+    rec = FathomCallRecord(org_id=org.id, fathom_recording_id=int(uuid.uuid4().int % 10**9), meeting_at=when,
+                           closer_user_id=closer.id if closer else None)
+    db.add(rec)
+    db.flush()
+    db.add(CallLibraryReport(
+        org_id=org.id, fathom_call_record_id=rec.id, status="complete", deal_closed=closed, call_score=score,
+        report_json={
+            "analysis_kind": "sales",
+            "call_context": {"salesperson": salesperson},
+            "discovery_audit": {"discovery_score": 60},
+            "pitching_audit": {"pitch_score": 70},
+            "objection_handling_audit": {"objection_score": 50, "objections": [
+                {"objection_label": "too_expensive", "surface_quote": "pricey"}]},
+            "weaknesses": [{"title": "Missed Emotional Probing"}],
+        },
+    ))
+    db.flush()
+
+
+@pg
+def test_profiles_join_cash_and_closer_scorecards(monkeypatch, db):
+    org, closer, setter, member = _seed_team(db)
+    _sales_call(db, org, salesperson="Whoever", closer=closer, closed=True)  # linked by closer user id
+    _sales_call(db, org, salesperson="Whoever", closer=closer)
+    handle = member.email.split("@")[0]  # e.g. "member-ab12cd"
+    _sales_call(db, org, salesperson=handle.replace("-", " ").title())  # name-matched to member
+    _sales_call(db, org, salesperson="Freelance Fred")  # nobody in the org
+    _sales_call(db, org, salesperson="")  # unassigned: never listed
+
+    body = _api(db, org, closer, monkeypatch, admin=True).get(
+        "/sc/profiles", params={"start": "2026-01-01", "end": "2026-01-31"}).json()
+    by = {p["rep_user_id"]: p for p in body["profiles"]}
+    assert set(by) == {str(closer.id), str(setter.id), str(member.id)}
+    c = by[str(closer.id)]
+    assert c["roles"] == ["closer"] and c["commission"]["payout_cents"] == 35_000
+    assert c["scorecard"]["sales_calls"] == 2 and c["scorecard"]["close_rate"] == 0.5
+    assert c["scorecard"]["objections_raised"] == 1  # only the call that didn't close
+    s = by[str(setter.id)]
+    assert s["roles"] == ["setter"] and s["scorecard"] is None
+    m = by[str(member.id)]
+    assert m["roles"] == ["closer"] and m["scorecard"]["sales_calls"] == 1 and m["commission"]["payout_cents"] == 0
+    assert [u["name"] for u in body["unmatched_closers"]] == ["Freelance Fred"]
+    assert body["profiles"][0]["rep_user_id"] == str(closer.id)  # biggest payout first
+
+
+@pg
+def test_member_gets_only_their_own_profile(monkeypatch, db):
+    org, closer, setter, member = _seed_team(db)
+    _sales_call(db, org, salesperson="x", closer=closer)
+    _sales_call(db, org, salesperson="Freelance Fred")
+    body = _api(db, org, setter, monkeypatch, admin=False).get("/sc/profiles", params={"end": "2026-01-31"}).json()
+    assert [p["rep_user_id"] for p in body["profiles"]] == [str(setter.id)]
+    assert body["unmatched_closers"] == [] and body["can_edit"] is False
+    assert body["totals"]["unattributed_cash_cents"] is None
+    assert _api(db, org, setter, monkeypatch, admin=False, tab=False).get("/sc/profiles").status_code == 403
+
+
+def test_name_matching_needs_exactly_one_member():
+    m = lambda i, name, email: SimpleNamespace(id=i, name=name, email=email)  # noqa: E731
+    members = [m("1", "kailouiebadua", "kailouiebadua@x.test"), m("2", "sam", "sam@x.test"), m("3", "sam", "sam@y.test")]
+    card = lambda name, uid=None, calls=1: {"name": name, "rep_user_id": uid, "unassigned": False, "sales_calls": calls}  # noqa: E731
+    matched, unmatched = sc._match_scorecards(
+        [card("Kai Louie-Badua"), card("Sam"), card("Ghost", uid="9"), card("Kai", uid="1", calls=5),
+         card("kailouiebadua", calls=2)],
+        members,
+    )
+    assert matched["1"]["sales_calls"] == 5  # the bigger card wins; the others stay visible as unmatched
+    assert sorted(c["name"] for c in unmatched) == ["Ghost", "Kai Louie-Badua", "Sam", "kailouiebadua"]
