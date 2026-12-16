@@ -609,6 +609,43 @@ def test_data_deletion_removes_messages_threads_and_connection_and_returns_a_sta
     assert _client().get("/webhooks/instagram-dm/data-deletion/status", params={"code": "nope"}).status_code == 404
 
 
+@pg
+def test_data_deletion_after_deauthorize_still_deletes_the_messages(monkeypatch, db):
+    """Meta sends deauthorize first; the deletion request arrives after the connection is gone."""
+    from app.models.instagram_conversation import InstagramConversation
+
+    org, other = _org(db), _org(db, "OTHER")
+    _post(monkeypatch, db, {"object": "instagram", "entry": [
+        {"id": IG, "messaging": [_msg("m1", "hello")]},
+        {"id": "OTHER", "messaging": [_msg("o1", "keep me", recipient="OTHER")]},
+    ]})
+    signed = _signed_request({"algorithm": "HMAC-SHA256", "issued_at": 1765400000, "user_id": IG})
+    assert _client().post("/webhooks/instagram-dm/deauthorize", data={"signed_request": signed}).status_code == 200
+    assert len(_events(db, org)) == 1  # removing the app alone keeps the history
+    r = _client().post("/webhooks/instagram-dm/data-deletion", data={"signed_request": signed})
+    assert r.status_code == 200
+    assert _events(db, org) == [] and db.query(InstagramConversation).filter_by(org_id=org.id).count() == 0
+    assert len(_events(db, other)) == 1
+
+
+@pg
+def test_data_deletion_after_the_coach_disconnected_still_deletes_the_messages(monkeypatch, db):
+    from app.api import instagram_dm as api
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    _post(monkeypatch, db, {"object": "instagram", "entry": [{"id": IG, "messaging": [_msg("m1", "hello")]}]})
+    token = db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).one()
+    monkeypatch.setattr(api.meta, "unsubscribe_page", lambda *a, **k: None)
+    monkeypatch.setattr(api.ig_login, "unsubscribe_from_webhooks", lambda *a, **k: None)
+    user = type("U", (), {"id": None, "org_id": org.id, "selected_org_id": org.id})()
+    api.disconnect_instagram_dm(db=db, current_user=user)
+    assert db.query(OAuthToken).filter_by(id=token.id).count() == 0
+    signed = _signed_request({"algorithm": "HMAC-SHA256", "issued_at": 1765400000, "user_id": IG})
+    assert _client().post("/webhooks/instagram-dm/data-deletion", data={"signed_request": signed}).status_code == 200
+    assert _events(db, org) == []
+
+
 def test_a_throttled_connection_stops_calling_meta_until_access_returns(monkeypatch):
     from app.services import meta_rate_guard as guard
 

@@ -323,10 +323,49 @@ def _tokens_for_account(db: Session, ig_user_id: str) -> List[OAuthToken]:
     )
 
 
+_DISCONNECT_RESOURCE = "instagram_dm_account"
+
+
+def account_ref(ig_user_id: str) -> str:
+    """Hash of an Instagram account id, as kept in the audit log after a disconnect."""
+    return hashlib.sha256(f"instagram_dm:{ig_user_id}".encode()).hexdigest()
+
+
+def record_disconnect(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
+    """Remember which org this account was connected to, in the same transaction as the
+    token delete. Meta usually sends the data deletion request after the deauthorize
+    callback, when the connection is already gone; this is how deletion still finds the org.
+    Raw SQL like app.core.audit (the native enum stores values, not names), but without
+    its commit and swallowed errors: the record must not be lost."""
+    from sqlalchemy import text
+
+    db.execute(
+        text(
+            "INSERT INTO audit_logs (id, org_id, event_type, resource_type, resource_id, created_at) "
+            "VALUES (:id, :org_id, CAST('oauth_disconnected' AS auditeventtype), :rt, :rid, NOW())"
+        ),
+        {"id": uuid.uuid4(), "org_id": org_id, "rt": _DISCONNECT_RESOURCE, "rid": account_ref(ig_user_id)},
+    )
+
+
+def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:
+    from sqlalchemy import text
+
+    rows = db.execute(
+        text(
+            "SELECT DISTINCT org_id FROM audit_logs WHERE event_type = CAST('oauth_disconnected' AS auditeventtype) "
+            "AND resource_type = :rt AND resource_id = :rid"
+        ),
+        {"rt": _DISCONNECT_RESOURCE, "rid": account_ref(ig_user_id)},
+    ).all()
+    return {r[0] for r in rows}
+
+
 def disconnect_account(db: Session, ig_user_id: str) -> int:
     """The account removed the app: drop its connection. Returns the number of orgs disconnected."""
     tokens = _tokens_for_account(db, ig_user_id)
     for token in tokens:
+        record_disconnect(db, token.org_id, ig_user_id)
         db.delete(token)
     db.commit()
     return len(tokens)
@@ -336,13 +375,17 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
     """Delete everything Sweep stored from this Instagram account: messages, threads, queued
     webhook deliveries, organic posts and insights read through this connection, and the
     connection itself. Client records the coach created stay
-    (they are the coach's own CRM data). Returns the number of orgs affected."""
+    (they are the coach's own CRM data). Returns the number of orgs affected.
+
+    Orgs the account was disconnected from earlier (deauthorize callback or the coach's
+    Disconnect) are found through the audit log. Their organic cache is not purged here:
+    it is the coach's own account history, kept by a separate connection."""
     from app.models.inbound_webhook_event import InboundWebhookEvent
     from app.models.instagram_conversation import InstagramConversation
     from app.models.instagram_dm_event import InstagramDmEvent
 
     tokens = _tokens_for_account(db, ig_user_id)
-    org_ids = {t.org_id for t in tokens}
+    org_ids = {t.org_id for t in tokens} | _disconnected_org_ids(db, ig_user_id)
     from app.services.instagram_organic_source import has_insights_grant
     from app.services.instagram_sync_service import purge_instagram_cache
 
