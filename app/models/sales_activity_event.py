@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.session import Base
@@ -21,6 +21,7 @@ class SalesActivityEvent(Base):
     """
 
     __tablename__ = "sales_activity_events"
+    __table_args__ = (Index("ix_sales_activity_events_org_client", "org_id", "client_id"),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(
