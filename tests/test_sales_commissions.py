@@ -331,6 +331,7 @@ def test_only_admins_change_rates_and_only_for_org_members(monkeypatch, db):
     assert admin.put(f"/sc/rates/{outsider.id}", json={"setter_pct": 1, "closer_pct": 1}).status_code == 422
     assert admin.put(f"/sc/rates/{setter.id}", json={"setter_pct": 101, "closer_pct": 1}).status_code == 422
     assert admin.put(f"/sc/rates/{setter.id}", json={"setter_pct": "1.234", "closer_pct": 1}).status_code == 422
+    assert admin.put(f"/sc/rates/{setter.id}", json={"setter_pct": "1" * 5000, "closer_pct": 1}).status_code == 422
     far = (date.today() + timedelta(days=4000)).isoformat()
     r = admin.put(f"/sc/rates/{setter.id}", json={"setter_pct": 1, "closer_pct": 1, "effective_from": far})
     assert r.status_code == 422

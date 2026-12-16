@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session
 
 from app.api.deps import check_tab_access, get_current_user, get_db
@@ -125,8 +125,8 @@ def get_rate_history(
 
 class RateBody(BaseModel):
     # Strings or numbers; validated to 0–100 with two decimals in the service.
-    setter_pct: float | str = Field(...)
-    closer_pct: float | str = Field(...)
+    setter_pct: float | Annotated[str, StringConstraints(max_length=12)] = Field(...)
+    closer_pct: float | Annotated[str, StringConstraints(max_length=12)] = Field(...)
     effective_from: Optional[date] = None
     all_history: bool = False
 
