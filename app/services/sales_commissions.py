@@ -327,6 +327,11 @@ def load_payments(db: Session, org_id: uuid.UUID, lo: datetime, hi: datetime, tz
 # --- Attribution -------------------------------------------------------------------------------
 
 
+# Stand-in rep id for the AI setter (SWEEP Setter / Closeloop) inside attribution. Never stored
+# and never returned: setter rows carry ai_setter=True with no rep. It earns cash, never commission.
+AI_SETTER = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
+
+
 @dataclass(frozen=True)
 class Close:
     day: date
@@ -342,12 +347,13 @@ def load_closes(
     ids = list({c for c in client_ids if c is not None})
     by_client_day: Dict[Tuple[uuid.UUID, date], Dict[str, Tuple[datetime, Optional[uuid.UUID]]]] = {}
     for i in range(0, len(ids), _CHUNK):
-        for cid, day, role, rep, created in db.query(
+        for cid, day, role, rep, created, ai in db.query(
             SalesActivityEvent.client_id,
             SalesActivityEvent.entry_date,
             SalesActivityEvent.rep_role,
             SalesActivityEvent.rep_user_id,
             SalesActivityEvent.created_at,
+            SalesActivityEvent.ai_setter,
         ).filter(
             SalesActivityEvent.org_id == org_id,
             SalesActivityEvent.is_closed.is_(True),
@@ -359,7 +365,7 @@ def load_closes(
             prev = slot.get(key)
             stamp = created or datetime.min
             if prev is None or stamp >= prev[0]:
-                slot[key] = (stamp, rep)
+                slot[key] = (stamp, AI_SETTER if (ai and key == "setter") else rep)
     out: Dict[uuid.UUID, List[Close]] = {}
     for (cid, day), slot in by_client_day.items():
         closer = slot.get("closer", (None, None))[1]
@@ -403,7 +409,11 @@ def attribute(
         if deal.closer is not None:
             lines.append(Line(p, deal.closer, "closer", deal.day, rates.pct(deal.closer, p.day, "closer")))
             credited = True
-        if deal.setter is not None and deal.setter != deal.closer:
+        if deal.setter == AI_SETTER:
+            # Set by the AI setter: the cash counts as attributed, nobody earns a setter cut.
+            lines.append(Line(p, AI_SETTER, "setter", deal.day, Decimal(0)))
+            credited = True
+        elif deal.setter is not None and deal.setter != deal.closer:
             lines.append(Line(p, deal.setter, "setter", deal.day, rates.pct(deal.setter, p.day, "setter")))
             credited = True
         if not credited:
@@ -460,7 +470,13 @@ def summarize(
             },
         )
 
+    ai_cash = 0
+    ai_clients: set = set()
     for ln in lines:
+        if ln.rep_user_id == AI_SETTER:
+            ai_cash += ln.payment.cents
+            ai_clients.add(ln.payment.client_id)
+            continue
         b = bucket(ln.rep_user_id)
         b[f"{ln.role}_cash"] += ln.payment.cents
         b[f"{ln.role}_pay"] += ln.payout
@@ -520,6 +536,9 @@ def summarize(
         "payout_cents": sum(r["payout_cents"] for r in reps),
         "attributed_cash_cents": attributed if is_admin else None,
         "unattributed_cash_cents": unattributed if is_admin else None,
+        # Cash from leads the AI setter booked (no setter commission on it).
+        "ai_set_cash_cents": ai_cash if is_admin else None,
+        "ai_set_clients": len(ai_clients) if is_admin else None,
     }
     return {
         "range_start": start.isoformat() if start else None,
@@ -615,6 +634,12 @@ def _match_scorecards(cards: List[dict], members) -> Tuple[Dict[str, dict], List
     return matched, unmatched
 
 
+def _ai_connected(db: Session, org_id: uuid.UUID) -> bool:
+    from app.services.sales_credit import ai_setter_connected
+
+    return ai_setter_connected(db, org_id)
+
+
 def rep_profiles(
     db: Session,
     org_id: uuid.UUID,
@@ -669,6 +694,8 @@ def rep_profiles(
         "can_edit": is_admin,
         "totals": money["totals"],
         "profiles": profiles,
+        # The org runs an AI setter (SWEEP Setter / Closeloop): admins see what it set.
+        "ai_setter_connected": _ai_connected(db, org_id) if is_admin else False,
         # Closers named on calls but not tied to a member (admins only).
         "unmatched_closers": [c for c in unmatched if not c.get("unassigned")] if is_admin else [],
     }

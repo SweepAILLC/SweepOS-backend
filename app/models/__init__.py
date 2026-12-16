@@ -68,6 +68,7 @@ from app.models.org_app_session import OrgAppSession
 from app.models.owner_org_notice import OwnerOrgNotice, OwnerOrgNoticeRead
 from app.models.sales_activity_event import SalesActivityEvent
 from app.models.rep_commission_rate import RepCommissionRate
+from app.models.sales_credit_change import SalesCreditChange
 from app.models.content_angle_map import ContentAngleMap
 from app.models.discord_channel_mapping import DiscordChannelMapping
 from app.models.ghl_calendar_sync_setting import GhlCalendarSyncSetting
@@ -130,6 +131,7 @@ __all__ = [
     "OwnerOrgNoticeRead",
     "SalesActivityEvent",
     "RepCommissionRate",
+    "SalesCreditChange",
     "ContentAngleMap",
     "MessagingAngle",
     "MessagingAngleSource",

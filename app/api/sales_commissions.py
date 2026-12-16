@@ -1,6 +1,8 @@
 """Sales Dashboard: cash attributed to each rep and the commission it earns.
 
 GET  /sales-commissions                      per-rep cash, rates and payout for a date range
+GET  /sales-commissions/credit                who closed / set one deal, plus its DM activity (admins)
+PUT  /sales-commissions/credit                fix who closed / set one deal (admins)
 GET  /sales-commissions/profiles              per-rep profiles: cash, payout and closer scorecard
 GET  /sales-commissions/lines                 the payments behind one rep's numbers
 GET  /sales-commissions/rates/{user_id}       a rep's rate history
@@ -177,3 +179,84 @@ def put_rate(
     except sc.CommissionError as e:
         _raise(e)
     return _history(db, org_id, user_id)
+
+
+# --- Fix credit (who closed / who set a deal) ---------------------------------------------------
+
+_WHO = r"^(none|ai|[0-9a-fA-F-]{36})$"
+
+
+class CreditBody(BaseModel):
+    """Leave a role out to keep it. "none" clears it; the setter also takes "ai" (the AI setter)."""
+
+    closer: Optional[Annotated[str, StringConstraints(pattern=_WHO, max_length=36)]] = None
+    setter: Optional[Annotated[str, StringConstraints(pattern=_WHO, max_length=36)]] = None
+    note: Optional[Annotated[str, StringConstraints(max_length=500)]] = None
+
+
+def _who(raw: Optional[str], *, allow_ai: bool):
+    from app.services.sales_credit import UNSET
+
+    if raw is None:
+        return UNSET
+    if raw == "none":
+        return None
+    if raw == "ai":
+        if not allow_ai:
+            raise HTTPException(status_code=422, detail="Only the setter can be the AI setter.")
+        return "ai"
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Pick someone on your team.")
+
+
+def _require_admin(db: Session, user: User) -> None:
+    _require_tab(db, user)
+    if not user_can_manage_org_integrations(user, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an admin can change deal credit.")
+
+
+@router.get("/credit")
+def get_credit(
+    client_id: uuid.UUID,
+    close_day: date,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Who closed and set one deal, the Instagram (SWEEP Setter) activity behind it, and the
+    setter the rules would pick. Admins only."""
+    from app.services import sales_credit as cr
+
+    _require_admin(db, current_user)
+    try:
+        return cr.get_credit(db, _org_id(current_user), client_id, close_day)
+    except cr.CreditError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@router.put("/credit")
+def put_credit(
+    client_id: uuid.UUID,
+    close_day: date,
+    body: CreditBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Fix who closed and/or set one deal. Every payment from that deal moves with it."""
+    from app.services import sales_credit as cr
+
+    _require_admin(db, current_user)
+    try:
+        return cr.fix_credit(
+            db,
+            _org_id(current_user),
+            client_id,
+            close_day,
+            actor_id=current_user.id,
+            closer=_who(body.closer, allow_ai=False),
+            setter=_who(body.setter, allow_ai=True),
+            note=body.note,
+        )
+    except cr.CreditError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
