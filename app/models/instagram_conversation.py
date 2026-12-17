@@ -18,6 +18,7 @@ class InstagramConversation(Base):
         Index("uq_instagram_conversations_org_thread", "org_id", "ig_thread_id", unique=True),
         Index("ix_instagram_conversations_org_last_inbound", "org_id", "last_inbound_at"),
         Index("ix_instagram_conversations_org_last_message", "org_id", "last_message_at"),
+        Index("ix_instagram_conversations_org_assignee", "org_id", "assigned_rep_user_id"),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

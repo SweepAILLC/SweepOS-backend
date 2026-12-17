@@ -114,6 +114,7 @@ LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
 
 class Client(Base):
     __tablename__ = "clients"
+    __table_args__ = (Index("ix_clients_org_setter", "org_id", "setter_user_id"),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False, index=True)
@@ -134,6 +135,9 @@ class Client(Base):
     # sets both when the client came from a tracked funnel), not asked for later.
     source_channel = Column(String, nullable=True, default="organic")  # "organic" | "paid"
     source_funnel_id = Column(UUID(as_uuid=True), ForeignKey("funnels.id"), nullable=True)
+    # Setter credit: the DM owner, kept in step while the lead is pre-booking and frozen
+    # once it books (instagram_dm_assignment.sync_setter).
+    setter_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     # When the lead opted in, if later than created_at (GHL sync, re-attribution).
     # Funnel opt-in counts use coalesce(opted_in_at, created_at).
     opted_in_at = Column(DateTime(timezone=True), nullable=True)

@@ -703,10 +703,10 @@ def find_setter_claim_for_client(
     client_id: uuid.UUID,
 ) -> Optional[uuid.UUID]:
     """
-    Which setter (rep_user_id) claimed this client via the EOD picker, if any —
-    the most recent per-rep daily-entry row whose setter_booked_client_ids
-    contains this client. Used to prefill setter_user_id on the client's close
-    event (Close Survey / auto-close); not wired into either yet.
+    The client's setter: an explicit EOD-picker claim first (the most recent per-rep
+    daily-entry row whose setter_booked_client_ids contains this client), else the
+    DM owner-at-booking stamped on the client (Client.setter_user_id). Used by the
+    Close Survey and Call Library auto-close to write the setter SalesActivityEvent.
     """
     rows = (
         db.query(OrgKpiDailyEntry)
@@ -723,7 +723,11 @@ def find_setter_claim_for_client(
         ids = row.setter_booked_client_ids or []
         if cid_str in ids:
             return row.rep_user_id
-    return None
+    return (
+        db.query(Client.setter_user_id)
+        .filter(Client.id == client_id, Client.org_id == org_id)
+        .scalar()
+    )
 
 
 def has_calendar_source(db: Session, org_id: uuid.UUID) -> bool:
