@@ -234,3 +234,18 @@ def test_close_survey_credits_the_dm_setter_and_the_closer_once_each(db):
         by_client.setdefault(r.client_id, []).append((r.rep_role, r.rep_user_id, r.is_closed))
     assert sorted(by_client[lead.id]) == [("closer", closer.id, True), ("setter", setter.id, True)]
     assert by_client[solo.id] == [("closer", closer.id, True)]  # set and closed it: credited once
+
+
+@pg
+def test_attribution_never_reads_a_card_from_another_org(monkeypatch, db):
+    org, other = _org(db), _org(db)
+    a = _user(db, org)
+    _threads(db, org, n=1)
+    c = _api(db, org, a, monkeypatch, admin=True)
+    tid = next(iter(_ids(c)))
+    assert c.put(f"/inbox/threads/{tid}/stage", json={"stage": "booked"}).status_code == 200
+    card_id = uuid.UUID(c.get(f"/inbox/threads/{tid}").json()["thread"]["client_id"])
+    # The card moved to another org (or a bad link): the thread shows no attribution.
+    db.query(Client).filter(Client.id == card_id).update({Client.org_id: other.id})
+    db.commit()
+    assert c.get(f"/inbox/threads/{tid}").json()["attribution"] is None
