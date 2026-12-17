@@ -92,6 +92,9 @@ def _attachments(message: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def _message_type(message: Dict[str, Any]) -> str:
+    if message.get("is_unsupported"):
+        # A kind Meta won't hand to apps (some reels, polls, stickers...): only Instagram shows it.
+        return "unsupported"
     if (message.get("reply_to") or {}).get("story"):
         return "story_reply"
     if message.get("text"):
@@ -106,6 +109,32 @@ def _message_type(message: Dict[str, Any]) -> str:
 
 def encrypt_attachments(items: List[Dict[str, str]]) -> Optional[str]:
     return encrypt_token(json.dumps(items)) if items else None
+
+
+# Kinds stored when the history import read a message Meta's Graph API won't describe.
+_BLANK_TYPES = ("unknown", "unsupported", "unavailable")
+
+
+def _upgrade_blank(db: Session, org_id: uuid.UUID, mid: str, message: Dict[str, Any], text_encrypted: Optional[str]) -> None:
+    """The history import got here first and stored the message empty (the Graph API returns
+    voice notes as unsupported, with no file). The webhook carries the real content: keep it."""
+    attachments = _attachments(message)
+    if not attachments and not text_encrypted:
+        return
+    db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id,
+        InstagramDmEvent.raw_ig_message_id == mid,
+        InstagramDmEvent.message_type.in_(_BLANK_TYPES),
+        InstagramDmEvent.attachments_encrypted.is_(None),
+        InstagramDmEvent.text_encrypted.is_(None),
+    ).update(
+        {
+            "message_type": _message_type({**message, "is_unsupported": False}),
+            "attachments_encrypted": encrypt_attachments(attachments),
+            "text_encrypted": text_encrypted,
+        },
+        synchronize_session=False,
+    )
 
 
 def _clean_referral(raw: Any) -> Optional[Dict[str, Any]]:
@@ -285,7 +314,7 @@ def ingest_messaging_event(
         # The lead deleted it on Instagram: drop our copy of the text too.
         _wipe_deleted(db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at)
         return None
-    if not mid or message.get("is_unsupported"):
+    if not mid:
         return None
 
     convo = upsert_conversation(
@@ -314,6 +343,7 @@ def ingest_messaging_event(
         .returning(InstagramDmEvent.__table__.c.id)
     )
     if result.first() is None:
+        _upgrade_blank(db, org_id, str(mid)[:255], message, text_encrypted)
         logger.info("instagram_dm ingest: duplicate message org=%s", org_id)
         return None
     if outbound and isinstance(text, str) and has_booking_link(text):

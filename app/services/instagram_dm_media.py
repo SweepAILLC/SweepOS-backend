@@ -114,6 +114,14 @@ def is_legacy_media(event: InstagramDmEvent) -> bool:
     return not event.attachments_encrypted and event.message_type == "media"
 
 
+def needs_backfill(event: InstagramDmEvent) -> bool:
+    """Legacy media, or a message the history import stored empty (shares, stories, link cards
+    and unsupported kinds were not asked for then)."""
+    if is_legacy_media(event):
+        return True
+    return event.message_type == "unknown" and not event.attachments_encrypted and not event.text_encrypted
+
+
 def public_attachments(event: InstagramDmEvent) -> List[Dict[str, Any]]:
     """What the inbox may see: type and title per attachment, never the CDN link."""
     items = read_attachments(event)
@@ -189,9 +197,16 @@ def _first_url(node: Any) -> Optional[str]:
     return None
 
 
+UNSUPPORTED = "unsupported"
+
+
 def graph_items(login_type: str, token: str, mid: str) -> Optional[List[Dict[str, str]]]:
-    """The message's attachments as the Graph API returns them now (None if it could not be read)."""
-    params = {"fields": "attachments", "access_token": token}
+    """The message's attachments as the Graph API returns them now (None if it could not be read).
+
+    Order matches what ingest stores: attachments, then shared posts, then the story. A message
+    Meta won't hand to apps comes back as a single {"type": "unsupported"} item.
+    """
+    params = {"fields": "attachments,shares,story,is_unsupported", "access_token": token}
     try:
         if login_type == "instagram_login":
             data = ig_login._get(f"{ig_login._graph_version()}/{mid}", params)
@@ -218,6 +233,21 @@ def graph_items(login_type: str, token: str, mid: str) -> Optional[List[Dict[str
         if url:
             item["url"] = url
         out.append(item)
+    shares = data.get("shares") if isinstance(data, dict) else None
+    for share in (shares.get("data") or []) if isinstance(shares, dict) else []:
+        page = instagram_page_link(share.get("link")) if isinstance(share, dict) else None
+        if page:
+            out.append({"type": "share", "link": page})
+    story = data.get("story") if isinstance(data, dict) and isinstance(data.get("story"), dict) else {}
+    for key, kind in (("mention", "story_mention"), ("reply_to", "story")):
+        node = story.get(key)
+        if isinstance(node, dict):
+            item = {"type": kind}
+            if allowed_url(node.get("link")):
+                item["url"] = node["link"]
+            out.append(item)
+    if not out and isinstance(data, dict) and data.get("is_unsupported"):
+        return [{"type": UNSUPPORTED}]
     return out
 
 
@@ -227,11 +257,12 @@ def fresh_urls(login_type: str, token: str, mid: str) -> List[Optional[str]]:
 
 
 def backfill_legacy(db: Session, org_id: uuid.UUID, events: List[InstagramDmEvent]) -> None:
-    """Fill in attachments for media stored before links were kept. Best effort, bounded."""
+    """Fill in attachments for media stored before links were kept, and for messages the history
+    import stored empty. Best effort, bounded."""
     from app.services.instagram_dm_profiles import _allowed
     from app.services.instagram_dm_send import SendError, _connection
 
-    legacy = [e for e in events if is_legacy_media(e)][:BACKFILL_PER_VIEW]
+    legacy = [e for e in events if needs_backfill(e)][:BACKFILL_PER_VIEW]
     if not legacy:
         return
     try:
@@ -246,8 +277,12 @@ def backfill_legacy(db: Session, org_id: uuid.UUID, events: List[InstagramDmEven
             # Not readable through this connection (or gone): stop asking.
             event.message_type = "unavailable"
             continue
+        if items[0]["type"] == UNSUPPORTED:
+            event.message_type = UNSUPPORTED
+            continue
         event.attachments_encrypted = encrypt_attachments(items)
-        event.message_type = items[0]["type"]
+        kinds = [i["type"] for i in items]
+        event.message_type = "story_reply" if "story" in kinds else kinds[0]
     db.commit()
 
 

@@ -322,3 +322,53 @@ def test_an_account_owned_by_another_org_is_refused(db):
     assert api._owned_by_other_org(db, b.id, "IG_A")
     assert not api._owned_by_other_org(db, a.id, "IG_A")
     assert not api._owned_by_other_org(db, b.id, "IG_NEW")
+
+
+@pg
+def test_a_message_meta_will_not_share_is_still_kept_in_the_thread(db):
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db)
+    m = _msg("u1", None, sender="990000000000401")
+    m["message"].pop("text", None)
+    m["message"]["is_unsupported"] = True
+    ingest_messaging_event(db, org.id, IG, m)
+    db.commit()
+    assert [e.message_type for e in _events(db, org)] == ["unsupported"]
+
+
+@pg
+def test_a_voice_note_the_history_import_stored_empty_is_filled_in_by_the_webhook(db):
+    from app.models.instagram_dm_event import InstagramDmEvent
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db)
+    blank = _msg("v9", None, sender="990000000000401")
+    blank["message"].pop("text", None)
+    blank["message"]["is_unsupported"] = True  # how the Graph API returns a voice note
+    ingest_messaging_event(db, org.id, IG, blank)
+    db.commit()
+    live = _msg("v9", None, sender="990000000000401")
+    live["message"].pop("text", None)
+    live["message"]["attachments"] = [{"type": "audio", "payload": {"url": "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=7"}}]
+    assert ingest_messaging_event(db, org.id, IG, live) is None  # still a duplicate: no double count
+    db.commit()
+    ev = _events(db, org)[0]
+    assert ev.message_type == "audio" and ev.attachments_encrypted
+    assert db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org.id).count() == 1
+
+
+@pg
+def test_a_stored_message_with_content_is_never_overwritten(db):
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db)
+    ingest_messaging_event(db, org.id, IG, _msg("k1", "original"))
+    db.commit()
+    other = _msg("k1", None)
+    other["message"].pop("text", None)
+    other["message"]["attachments"] = [{"type": "image", "payload": {"url": "https://lookaside.fbsbx.com/x"}}]
+    ingest_messaging_event(db, org.id, IG, other)
+    db.commit()
+    ev = _events(db, org)[0]
+    assert ev.message_type == "text" and ev.attachments_encrypted is None
