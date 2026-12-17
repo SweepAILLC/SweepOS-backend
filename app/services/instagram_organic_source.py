@@ -32,6 +32,7 @@ MEDIA_FIELDS = (
     "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,"
     "timestamp,like_count,comments_count"
 )
+STORY_FIELDS = "id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp"
 
 
 class InstagramRateLimited(ComposioToolError):
@@ -124,10 +125,19 @@ def _login_execute(src: LoginSource, slug: str, args: Dict[str, Any]) -> Any:
         if args.get("after"):
             params["after"] = args["after"]
         return igl._get("me/media", params)
+    if slug == "INSTAGRAM_GET_IG_USER_STORIES":
+        # Only stories still live (posted in the last 24 hours) are listed.
+        return igl._get("me/stories", {"fields": STORY_FIELDS, "access_token": tok})
     if slug == "INSTAGRAM_GET_IG_MEDIA_INSIGHTS":
         media_id = str(args.get("ig_media_id") or "").strip()
         if not media_id.isdigit():
             raise ComposioToolError("Invalid media id", slug=slug)
+        if args.get("breakdown"):
+            # A breakdown applies to one metric (story navigation); no unsupported-metric retry.
+            return igl._get(
+                f"{media_id}/insights",
+                {"metric": _csv(args.get("metric")), "breakdown": str(args["breakdown"]), "access_token": tok},
+            )
         return _media_insights(media_id, args.get("metric") or [], tok)
     if slug == "INSTAGRAM_GET_USER_INSIGHTS":
         params = {k: args[k] for k in ("period", "since", "until", "metric_type") if args.get(k) is not None}

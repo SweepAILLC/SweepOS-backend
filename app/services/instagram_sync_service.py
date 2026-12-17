@@ -965,6 +965,16 @@ def _sync_instagram_for_org(
         if new_transcripts_since(db, org_id, transcribe_started):
             queue_matrix_refresh(db, org_id)
 
+    stories: Dict[str, Any] = {}
+    if not throttled["hit"]:
+        try:
+            from app.services.instagram_story_service import capture_stories_for_org
+
+            stories = capture_stories_for_org(db, org_id)
+        except Exception:
+            logger.exception("instagram story capture failed org=%s", org_id)
+            db.rollback()
+
     caps = resolve_capabilities(
         followers_count=followers,
         insights_ok_count=insights_ok,
@@ -984,6 +994,7 @@ def _sync_instagram_for_org(
         "insights_attempted": insights_attempted,
         "concepts_linked": linked,
         "transcribed": transcribed,
+        "stories": stories,
         "capabilities": caps,
         "last_synced_at": now.isoformat(),
         "full": full,
@@ -1029,10 +1040,9 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     skipped_no_creds = 0
     skipped_auth_invalid = 0
     skipped_needs_reconnect = 0
+    stories_captured = 0
     for tok in tokens:
-        if tok.last_sync_at and tok.last_sync_at > cutoff:
-            skipped_fresh += 1
-            continue
+        fresh = bool(tok.last_sync_at and tok.last_sync_at > cutoff)
         if time.monotonic() - run_started > run_budget:
             # Stop before the job timeout kills a sync half-way; the rest go next run.
             deferred += 1
@@ -1049,6 +1059,24 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
             if not integration_health.should_attempt(tok.org_id, "composio"):
                 skipped_needs_reconnect += 1
                 continue
+        if fresh:
+            # Stories live 24 hours and expire with their insights, so they are read on every
+            # hourly pass, not only when the daily media sync is due.
+            skipped_fresh += 1
+            try:
+                from app.services.instagram_story_service import capture_stories_for_org
+
+                if capture_stories_for_org(db, tok.org_id).get("listed"):
+                    stories_captured += 1
+            except ComposioAuthError as e:
+                logger.info("instagram story capture needs reconnect org=%s: %s", tok.org_id, e)
+            except Exception:
+                logger.exception("instagram story capture failed org=%s", tok.org_id)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            continue
         try:
             sync_instagram_for_org(db, tok.org_id, full=False)
             synced += 1
@@ -1075,6 +1103,7 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         "failed": failed,
         "deferred": deferred,
         "skipped_fresh": skipped_fresh,
+        "stories_captured": stories_captured,
         "skipped_no_creds": skipped_no_creds,
         "skipped_auth_invalid": skipped_auth_invalid,
         "skipped_needs_reconnect": skipped_needs_reconnect,
@@ -1103,7 +1132,10 @@ def sync_instagram_all_orgs_job() -> Dict[str, Any]:
 
 
 def purge_instagram_cache(db: Session, org_id: uuid.UUID) -> None:
+    from app.models.instagram_story import InstagramStory
+
     db.query(InstagramMedia).filter(InstagramMedia.org_id == org_id).delete()
+    db.query(InstagramStory).filter(InstagramStory.org_id == org_id).delete()
     db.query(InstagramAccountSnapshot).filter(
         InstagramAccountSnapshot.org_id == org_id
     ).delete()

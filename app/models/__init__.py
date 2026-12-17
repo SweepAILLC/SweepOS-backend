@@ -55,6 +55,7 @@ from app.models.portal_todo import PortalTodo
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.org_kpi_benchmark import OrgKpiBenchmark
 from app.models.instagram_media import InstagramMedia
+from app.models.instagram_story import InstagramStory
 from app.models.instagram_account_snapshot import InstagramAccountSnapshot
 from app.models.instagram_conversation import InstagramConversation
 from app.models.instagram_dm_event import InstagramDmEvent
@@ -118,6 +119,7 @@ __all__ = [
     "OrgKpiDailyEntry",
     "OrgKpiBenchmark",
     "InstagramMedia",
+    "InstagramStory",
     "InstagramAccountSnapshot",
     "InstagramConversation",
     "InstagramDmEvent",

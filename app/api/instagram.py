@@ -568,6 +568,34 @@ def get_performance(
     return payload
 
 
+@router.get("/stories")
+def get_stories(
+    start: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD; with `end`, overrides `days`."),
+    end: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
+    compare_start: Optional[str] = Query(None),
+    compare_end: Optional[str] = Query(None),
+    days: int = Query(30, ge=1, le=365),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Story sequences in the range with their tap-forward rate (CTR) and reply rate (opt-ins)."""
+    from datetime import datetime, timedelta
+
+    from app.services.date_window import explicit_window
+    from app.services.instagram_story_service import build_story_report
+
+    _require_content_studio(db, current_user)
+    org_id = _org_id(current_user)
+    window = explicit_window(db, org_id, start, end)
+    if window is None:
+        now = datetime.utcnow()
+        window = (now - timedelta(days=days), now)
+    compare = explicit_window(db, org_id, compare_start, compare_end, name="compare_")
+    payload = build_story_report(db, org_id, window=window, compare_window=compare)
+    payload["connected"] = bool(organic.login_token(db, org_id) or cc.get_instagram_token(db, org_id))
+    return payload
+
+
 @router.get("/content-attribution")
 def get_content_attribution(
     days: int = Query(180, ge=28, le=365),

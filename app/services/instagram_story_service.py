@@ -1,0 +1,334 @@
+"""Instagram stories: capture while live, then report sequences for Organic > Stories.
+
+Meta lists a story and serves its insights only for 24 hours after it is posted, so
+`capture_stories_for_org` runs on every hourly Instagram sync pass and on manual syncs:
+it lists the live stories, re-reads their insights and keeps the latest values.
+
+Reporting groups frames into sequences (frames posted within SEQUENCE_GAP_HOURS of the
+one before) and gives two rates per sequence:
+  - tap-forward rate (the Stories "CTR"): forward taps to the next frame over views,
+    across every frame but the last (a forward tap on the last frame leaves the sequence);
+  - reply rate (opt-ins): story replies over the first frame's reach.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy.orm import Session
+
+from app.models.instagram_story import InstagramStory
+from app.services import instagram_organic_source as organic
+from app.services.composio_client import ComposioToolError
+
+logger = logging.getLogger(__name__)
+
+# Re-read a live story's insights at most this often (the sync pass runs hourly).
+REFRESH_MIN_MINUTES = 40
+SEQUENCE_GAP_HOURS = 3
+
+STORY_METRICS = ["views", "reach", "replies", "shares", "follows", "profile_visits", "total_interactions"]
+# When the whole set is refused (Meta errors on any value under 5), read these one by one.
+STORY_CORE_METRICS = ["views", "reach", "replies"]
+NAV_BREAKDOWN = "story_navigation_action_type"
+NAV_COLUMNS = {
+    "tap_forward": "nav_tap_forward",
+    "tap_back": "nav_tap_back",
+    "tap_exit": "nav_tap_exit",
+    "swipe_forward": "nav_swipe_forward",
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _parse_ts(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        s = str(raw).replace("Z", "+00:00")
+        # Meta sends 2026-12-17T10:00:00+0000; fromisoformat needs +00:00.
+        if len(s) >= 5 and s[-5] in "+-" and s[-3] != ":":
+            s = s[:-2] + ":" + s[-2:]
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
+
+def _rows(data: Any) -> List[Dict[str, Any]]:
+    if isinstance(data, dict):
+        for key in ("data", "items", "results"):
+            v = data.get(key)
+            if isinstance(v, list):
+                return [x for x in v if isinstance(x, dict)]
+            if isinstance(v, dict):
+                inner = _rows(v)
+                if inner:
+                    return inner
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    return []
+
+
+def _int(v: Any) -> Optional[int]:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_navigation(data: Any) -> Dict[str, int]:
+    """{tap_forward: n, ...} from a navigation insights response with the action breakdown."""
+    out: Dict[str, int] = {}
+    for row in _rows(data):
+        if str(row.get("name") or "") != "navigation":
+            continue
+        tv = row.get("total_value") if isinstance(row.get("total_value"), dict) else {}
+        for bd in tv.get("breakdowns") or []:
+            if not isinstance(bd, dict):
+                continue
+            for res in bd.get("results") or []:
+                if not isinstance(res, dict):
+                    continue
+                dims = res.get("dimension_values") or []
+                key = str(dims[0]).strip().lower() if dims else ""
+                val = _int(res.get("value"))
+                if key in NAV_COLUMNS and val is not None:
+                    out[key] = val
+    return out
+
+
+def _fetch_metrics(db: Session, org_id: uuid.UUID, media_id: str) -> Tuple[Dict[str, float], str, Optional[str]]:
+    from app.services.instagram_sync_service import _insight_map
+
+    try:
+        data = organic.execute(
+            db, org_id, "INSTAGRAM_GET_IG_MEDIA_INSIGHTS", {"ig_media_id": media_id, "metric": STORY_METRICS}
+        )
+        return _insight_map(data), "ok", None
+    except organic.InstagramRateLimited:
+        raise
+    except ComposioToolError as e:
+        first_err = str(e)[:500]
+    got: Dict[str, float] = {}
+    for m in STORY_CORE_METRICS:
+        try:
+            data = organic.execute(
+                db, org_id, "INSTAGRAM_GET_IG_MEDIA_INSIGHTS", {"ig_media_id": media_id, "metric": [m]}
+            )
+            got.update(_insight_map(data))
+        except organic.InstagramRateLimited:
+            raise
+        except ComposioToolError:
+            continue  # usually "not enough viewers" for this metric
+    return got, ("partial" if got else "unavailable"), first_err
+
+
+def _fetch_navigation(db: Session, org_id: uuid.UUID, media_id: str) -> Dict[str, int]:
+    try:
+        data = organic.execute(
+            db,
+            org_id,
+            "INSTAGRAM_GET_IG_MEDIA_INSIGHTS",
+            {"ig_media_id": media_id, "metric": ["navigation"], "breakdown": NAV_BREAKDOWN},
+        )
+    except organic.InstagramRateLimited:
+        raise
+    except ComposioToolError as e:
+        logger.info("instagram story navigation unavailable media=%s: %s", media_id, e)
+        return {}
+    return parse_navigation(data)
+
+
+def capture_stories_for_org(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
+    """List live stories and refresh their insights. Commits. Swallows Composio tool errors."""
+    try:
+        listed = _rows(organic.execute(db, org_id, "INSTAGRAM_GET_IG_USER_STORIES", {"ig_user_id": "me"}))
+    except organic.InstagramRateLimited:
+        return {"listed": 0, "refreshed": 0, "throttled": True}
+    except ComposioToolError as e:
+        logger.info("instagram stories list unavailable org=%s: %s", org_id, e)
+        return {"listed": 0, "refreshed": 0, "error": str(e)[:200]}
+
+    ids = [str(i.get("id")) for i in listed if i.get("id")]
+    existing = {
+        s.ig_media_id: s
+        for s in db.query(InstagramStory).filter(
+            InstagramStory.org_id == org_id, InstagramStory.ig_media_id.in_(ids)
+        )
+    } if ids else {}
+    now = _utcnow()
+    refreshed = 0
+    for item in listed:
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        row = existing.get(mid)
+        if row is None:
+            row = InstagramStory(org_id=org_id, ig_media_id=mid, insights_status="pending")
+            db.add(row)
+            existing[mid] = row
+        row.permalink = item.get("permalink") or row.permalink
+        row.media_type = item.get("media_type") or row.media_type
+        row.posted_at = _parse_ts(item.get("timestamp")) or row.posted_at
+        thumb = item.get("thumbnail_url") or (item.get("media_url") if item.get("media_type") == "IMAGE" else None)
+        if thumb:
+            row.thumbnail_url = str(thumb)[:4000]
+        if row.insights_at and now - row.insights_at < timedelta(minutes=REFRESH_MIN_MINUTES):
+            continue
+        try:
+            metrics, status, err = _fetch_metrics(db, org_id, mid)
+            nav = _fetch_navigation(db, org_id, mid)
+        except organic.InstagramRateLimited:
+            break
+        for col in STORY_METRICS:
+            if col in metrics:
+                setattr(row, col, int(metrics[col]))
+        for key, col in NAV_COLUMNS.items():
+            if key in nav:
+                setattr(row, col, nav[key])
+        # A later read that degrades keeps the earlier "ok" (its stored values stay).
+        if not (row.insights_status == "ok" and status != "ok"):
+            row.insights_status = status
+        row.insights_error = err
+        row.insights_at = now
+        refreshed += 1
+    db.commit()
+    return {"listed": len(listed), "refreshed": refreshed}
+
+
+# ---------------------------------------------------------------- reporting
+
+
+def _rate(num: Optional[float], den: Optional[float]) -> Optional[float]:
+    if num is None or not den:
+        return None
+    return round(100.0 * num / den, 1)
+
+
+def _iso(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat() + "Z" if dt else None
+
+
+def _frame_payload(s: InstagramStory) -> Dict[str, Any]:
+    return {
+        "id": s.ig_media_id,
+        "posted_at": _iso(s.posted_at),
+        "permalink": s.permalink,
+        "media_type": s.media_type,
+        "thumbnail_url": s.thumbnail_url,
+        "views": s.views,
+        "reach": s.reach,
+        "replies": s.replies,
+        "tap_forward": s.nav_tap_forward,
+        "tap_back": s.nav_tap_back,
+        "exits": s.nav_tap_exit,
+        "swipe_forward": s.nav_swipe_forward,
+        "tap_forward_rate": _rate(s.nav_tap_forward, s.views),
+        "insights_status": s.insights_status,
+    }
+
+
+def group_sequences(stories: List[InstagramStory]) -> List[List[InstagramStory]]:
+    ordered = sorted((s for s in stories if s.posted_at), key=lambda s: s.posted_at)
+    seqs: List[List[InstagramStory]] = []
+    gap = timedelta(hours=SEQUENCE_GAP_HOURS)
+    for s in ordered:
+        if seqs and s.posted_at - seqs[-1][-1].posted_at <= gap:
+            seqs[-1].append(s)
+        else:
+            seqs.append([s])
+    return seqs
+
+
+def _sequence_totals(frames: List[InstagramStory]) -> Dict[str, Any]:
+    first = frames[0]
+    fwd = [f for f in frames[:-1] if f.nav_tap_forward is not None and f.views]
+    ctr_num = sum(f.nav_tap_forward for f in fwd) if fwd else None
+    ctr_den = sum(f.views for f in fwd) if fwd else None
+    known = [f.replies for f in frames if f.replies is not None]
+    replies = sum(known) if known else None
+    audience = first.reach or first.views
+    return {
+        "frames": len(frames),
+        "first_frame_views": first.views,
+        "first_frame_reach": first.reach,
+        "last_frame_views": frames[-1].views,
+        "replies": replies,
+        "reply_rate": _rate(replies, audience),
+        "tap_forward_rate": _rate(ctr_num, ctr_den),
+        "_ctr_num": ctr_num,
+        "_ctr_den": ctr_den,
+        "_audience": audience,
+    }
+
+
+def _summary(seqs: List[List[InstagramStory]]) -> Dict[str, Any]:
+    totals = [_sequence_totals(f) for f in seqs]
+    ctr = [t for t in totals if t["_ctr_den"]]
+    rep = [t for t in totals if t["replies"] is not None and t["_audience"]]
+    return {
+        "sequences": len(seqs),
+        "frames": sum(len(f) for f in seqs),
+        "views": sum((s.views or 0) for f in seqs for s in f),
+        "replies": sum(t["replies"] for t in rep) if rep else None,
+        "tap_forward_rate": _rate(sum(t["_ctr_num"] for t in ctr), sum(t["_ctr_den"] for t in ctr)) if ctr else None,
+        "reply_rate": _rate(sum(t["replies"] for t in rep), sum(t["_audience"] for t in rep)) if rep else None,
+    }
+
+
+def _in_window(db: Session, org_id: uuid.UUID, window: Tuple[datetime, datetime]) -> List[InstagramStory]:
+    start, end = window
+    return (
+        db.query(InstagramStory)
+        .filter(
+            InstagramStory.org_id == org_id,
+            InstagramStory.posted_at >= start,
+            InstagramStory.posted_at < end,
+        )
+        .all()
+    )
+
+
+def build_story_report(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    window: Tuple[datetime, datetime],
+    compare_window: Optional[Tuple[datetime, datetime]] = None,
+) -> Dict[str, Any]:
+    seqs = group_sequences(_in_window(db, org_id, window))
+    sequences = []
+    for frames in reversed(seqs):  # newest first
+        t = _sequence_totals(frames)
+        sequences.append(
+            {
+                "started_at": _iso(frames[0].posted_at),
+                "ended_at": _iso(frames[-1].posted_at),
+                **{k: v for k, v in t.items() if not k.startswith("_")},
+                "frame_list": [_frame_payload(s) for s in frames],
+            }
+        )
+    previous = None
+    if compare_window is not None:
+        previous = _summary(group_sequences(_in_window(db, org_id, compare_window)))
+    first_captured = (
+        db.query(InstagramStory.created_at)
+        .filter(InstagramStory.org_id == org_id)
+        .order_by(InstagramStory.created_at.asc())
+        .limit(1)
+        .scalar()
+    )
+    return {
+        "summary": _summary(seqs),
+        "previous": previous,
+        "sequences": sequences,
+        "sequence_gap_hours": SEQUENCE_GAP_HOURS,
+        "capturing_since": _iso(first_captured),
+    }
