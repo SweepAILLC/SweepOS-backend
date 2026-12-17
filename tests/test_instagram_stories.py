@@ -126,3 +126,37 @@ def test_capture_survives_a_stories_list_error(db, monkeypatch):
     monkeypatch.setattr(organic, "execute", boom)
     out = svc.capture_stories_for_org(db, org.id)
     assert out["listed"] == 0 and "error" in out
+
+
+@pg
+def test_story_attribution_counts_weeks_since_capture_and_links_clients(db, monkeypatch):
+    from datetime import date
+
+    from app.services import content_attribution as ca
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    # Capture began Mon 2026-11-02; two frames that week, one the next.
+    for i, (day, views, replies) in enumerate([(2, 100, 3), (3, 50, 1), (10, 80, 0)]):
+        s = InstagramStory(org_id=org.id, ig_media_id=f"77{i}", posted_at=datetime(2026, 11, day, 15),
+                           views=views, replies=replies, insights_status="ok")
+        db.add(s)
+        db.flush()
+        s.created_at = datetime(2026, 11, 2, 12)
+    db.flush()
+    monkeypatch.setattr(
+        ca, "_organic_clients_and_cash",
+        lambda _db, _org, _s, _e: ({date(2026, 11, 9): 2}, {date(2026, 11, 9): 50000}),
+    )
+
+    out = svc.build_story_attribution(db, org.id, start_date=date(2026, 10, 1), end_date=date(2026, 11, 22),
+                                      today=date(2026, 12, 17))
+    weeks = {w["week_start"]: w for w in out["weeks"]}
+    assert weeks[date(2026, 10, 26)]["before_capture"] is True
+    assert weeks[date(2026, 11, 2)]["stories"] == 2
+    assert weeks[date(2026, 11, 2)]["story_views"] == 150 and weeks[date(2026, 11, 2)]["story_replies"] == 4
+    assert weeks[date(2026, 11, 9)]["organic_clients"] == 2
+    assert out["totals"]["stories"] == 3 and out["totals"]["story_views"] == 230
+    assert out["totals"]["stories_per_client"] == 1.5
+    assert out["capturing_since"] == date(2026, 11, 2)
+    # Three measured weeks: too few to claim a link.
+    assert out["lag"]["stories"] is None and out["lag"]["weeks_measured"] == 3

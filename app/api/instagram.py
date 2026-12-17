@@ -596,6 +596,25 @@ def get_stories(
     return payload
 
 
+@router.get("/story-attribution")
+def get_story_attribution(
+    start: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
+    end: Optional[str] = Query(None, description="Inclusive org-local YYYY-MM-DD."),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Weekly stories posted, story views and replies next to new organic clients, and
+    whether more stories are followed by more clients."""
+    from app.services.date_window import parse_ymd
+    from app.services.instagram_story_service import build_story_attribution
+
+    _require_content_studio(db, current_user)
+    start_d, end_d = parse_ymd(start, "start"), parse_ymd(end, "end")
+    if start_d and end_d and start_d > end_d:
+        raise HTTPException(status_code=400, detail="start must be on or before end")
+    return build_story_attribution(db, _org_id(current_user), start_date=start_d, end_date=end_d)
+
+
 @router.get("/content-attribution")
 def get_content_attribution(
     days: int = Query(180, ge=28, le=365),

@@ -332,3 +332,109 @@ def build_story_report(
         "sequence_gap_hours": SEQUENCE_GAP_HOURS,
         "capturing_since": _iso(first_captured),
     }
+
+
+# ---------------------------------------------------------------- stories -> clients
+
+
+def build_story_attribution(
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    start_date=None,
+    end_date=None,
+    today=None,
+) -> Dict[str, Any]:
+    """Weekly stories posted, story views and replies next to new organic clients, with
+    the same lag correlation as Content -> clients (content_attribution). Weeks before
+    story capture began are shown but left out of the correlation: they have no data,
+    not zero stories."""
+    from datetime import date as _date
+
+    from app.services import content_attribution as ca
+    from app.services.date_window import org_tz
+
+    tz = org_tz(db, org_id)
+    real_today = today or datetime.now(timezone.utc).astimezone(tz).date()
+    end = min(end_date, real_today) if end_date else real_today
+    first_captured = (
+        db.query(InstagramStory.created_at)
+        .filter(InstagramStory.org_id == org_id)
+        .order_by(InstagramStory.created_at.asc())
+        .limit(1)
+        .scalar()
+    )
+    captured_from = ca._local_date(first_captured, tz) if first_captured else None
+    if start_date is None:
+        start_date = captured_from or end
+    days = max(ca.MIN_WINDOW_DAYS, min(ca.MAX_WINDOW_DAYS, (end - start_date).days + 1))
+    start_week = ca.monday_of(end - timedelta(days=days - 1))
+    current_week = ca.monday_of(end)
+    live_week = ca.monday_of(real_today)
+
+    lo = datetime.combine(start_week - timedelta(days=1), datetime.min.time())
+    rows = (
+        db.query(InstagramStory.posted_at, InstagramStory.views, InstagramStory.replies)
+        .filter(InstagramStory.org_id == org_id, InstagramStory.posted_at >= lo)
+        .all()
+    )
+    by_week: Dict[_date, Dict[str, int]] = {}
+    for posted_at, views, replies in rows:
+        d = ca._local_date(posted_at, tz)
+        if d is None or d < start_week or d > end:
+            continue
+        w = by_week.setdefault(ca.monday_of(d), {"stories": 0, "views": 0, "replies": 0})
+        w["stories"] += 1
+        w["views"] += int(views or 0)
+        w["replies"] += int(replies or 0)
+    clients, cash = ca._organic_clients_and_cash(db, org_id, start_week, end)
+
+    capture_week = ca.monday_of(captured_from) if captured_from else None
+    weeks: List[Dict[str, Any]] = []
+    wk = start_week
+    while wk <= current_week:
+        s = by_week.get(wk, {})
+        weeks.append(
+            {
+                "week_start": wk,
+                "stories": s.get("stories", 0),
+                "story_views": s.get("views", 0),
+                "story_replies": s.get("replies", 0),
+                "organic_clients": clients.get(wk, 0),
+                "new_client_cash_cents": cash.get(wk, 0),
+                "in_progress": wk == live_week,
+                # Stories were not being captured yet: no data, not zero stories.
+                "before_capture": capture_week is None or wk < capture_week,
+            }
+        )
+        wk += timedelta(weeks=1)
+
+    done = [w for w in weeks if not w["in_progress"] and not w["before_capture"]]
+    clients_s = [w["organic_clients"] for w in done]
+    measured = [w for w in weeks if not w["before_capture"]]
+    tot_stories = sum(w["stories"] for w in measured)
+    tot_views = sum(w["story_views"] for w in measured)
+    tot_replies = sum(w["story_replies"] for w in measured)
+    tot_clients = sum(w["organic_clients"] for w in measured)
+    return {
+        "window": {"start": start_week, "end": end, "days": days},
+        "capturing_since": captured_from,
+        "weeks": weeks,
+        "totals": {
+            "stories": tot_stories,
+            "story_views": tot_views,
+            "story_replies": tot_replies,
+            "organic_clients": tot_clients,
+            "new_client_cash_cents": sum(w["new_client_cash_cents"] for w in measured),
+            "stories_per_client": ca.ratio(tot_stories, tot_clients),
+            "story_views_per_client": ca.ratio(tot_views, tot_clients),
+        },
+        "lag": {
+            "stories": ca.best_lag([float(w["stories"]) for w in done], clients_s),
+            "story_views": ca.best_lag([float(w["story_views"]) for w in done], clients_s),
+            "story_replies": ca.best_lag([float(w["story_replies"]) for w in done], clients_s),
+            "min_weeks": ca.MIN_LAG_PAIRS,
+            "min_clients": ca.MIN_CLIENTS,
+            "weeks_measured": len(done),
+        },
+    }
