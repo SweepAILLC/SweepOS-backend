@@ -32,16 +32,20 @@ class TestBuildLibraryUserPayload:
         payload = _build_library_user_payload("short summary", long_transcript)
         assert len(payload) < len(long_transcript)
 
-    def test_rich_summary_further_caps_transcript(self):
+    def test_rich_summary_keeps_the_whole_capped_transcript(self):
         rich_summary = "x" * 5000
         long_transcript = "y " * 30_000
         with patch("app.services.call_library_ai.settings") as mock_settings:
             mock_settings.CALL_LIBRARY_MAX_SUMMARY_CHARS = 6000
-            mock_settings.CALL_LIBRARY_MAX_TRANSCRIPT_CHARS = 12000
+            mock_settings.CALL_LIBRARY_MAX_TRANSCRIPT_CHARS = 30000
             payload = _build_library_user_payload(rich_summary, long_transcript)
-        # Transcript section should be capped below full 12k when summary is substantive
         transcript_part = payload.split("TRANSCRIPT:\n", 1)[-1]
-        assert len(transcript_part) <= 8003  # 8000 + possible ellipsis
+        assert 29_000 < len(transcript_part) <= 30_000
+
+    def test_stored_transcript_fits_whole_by_default(self):
+        transcript = "Prospect: Do you have a payment plan? " * 630  # ~24k, the ingest cap
+        payload = _build_library_user_payload("s" * 2000, transcript)
+        assert payload.endswith(transcript.strip())
 
 
 class TestGenerateCallLibraryReportGuards:

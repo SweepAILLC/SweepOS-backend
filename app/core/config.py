@@ -385,11 +385,13 @@ class Settings(BaseSettings):
     # Raised for schema v2 (combined narrative+score sections, intentionality/emotional
     # critique, weaknesses root-cause) — deeper analysis needs more transcript in and
     # more room to write out, vs. the old compact per-dimension mini-verdicts.
-    CALL_LIBRARY_MAX_TRANSCRIPT_CHARS: int = 18000
+    # 30k covers the whole stored transcript (Fathom ingest keeps 24k), so questions and
+    # objections late in a call reach the audit. About 7.5k input tokens at most.
+    CALL_LIBRARY_MAX_TRANSCRIPT_CHARS: int = 30000
     CALL_LIBRARY_MAX_SUMMARY_CHARS: int = 6000
     CALL_LIBRARY_LLM_TIMEOUT_SEC: float = 120.0
     CALL_LIBRARY_MAX_OUTPUT_TOKENS: int = 3500
-    CALL_LIBRARY_MAX_INPUT_CHARS_TOTAL: int = 52000
+    CALL_LIBRARY_MAX_INPUT_CHARS_TOTAL: int = 64000  # room for org SOPs + 6k summary + 30k transcript
     CALL_LIBRARY_MIN_USER_INPUT_CHARS: int = 10000
     CALL_LIBRARY_MAX_ANALYSIS_ATTEMPTS: int = 3  # permanent failure after this many LLM misses
     CALL_LIBRARY_STAGGER_SEC: float = 1.5  # gap between queued library jobs (≈40/min)

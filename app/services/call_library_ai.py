@@ -298,14 +298,13 @@ RULES:
 
 
 def _build_library_user_payload(summary: str, transcript: str) -> str:
-    """Smaller, cost-efficient input: rich summary + capped transcript (not full 40k dump)."""
+    """Summary + transcript, each capped. The transcript is not cut further when a summary
+    exists: the end of a call (prospect questions, late objections, the close) is often
+    missing from the summary."""
     max_sum = int(getattr(settings, "CALL_LIBRARY_MAX_SUMMARY_CHARS", 6000) or 6000)
-    max_tr = int(getattr(settings, "CALL_LIBRARY_MAX_TRANSCRIPT_CHARS", 12000) or 12000)
+    max_tr = int(getattr(settings, "CALL_LIBRARY_MAX_TRANSCRIPT_CHARS", 30000) or 30000)
     s = truncate_for_tokens(summary.strip(), max_sum) if summary else ""
     t = truncate_for_tokens(transcript.strip(), max_tr) if transcript else ""
-    # When Fathom summary is substantive, trim transcript further to save tokens.
-    if len(s) >= 400 and t:
-        t = truncate_for_tokens(t, min(max_tr, 8000))
     parts: list[str] = []
     if s:
         parts.append(f"SUMMARY:\n{s}")
