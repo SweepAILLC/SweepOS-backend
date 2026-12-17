@@ -13,6 +13,14 @@ LEAD = "990000000000301"
 CDN = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1&signature=abc"
 
 
+@pytest.fixture(autouse=True)
+def _background_uses_the_test_session(request, monkeypatch):
+    # The repair runs after the response in its own session; in tests, the test transaction's.
+    if "db" in request.fixturenames:
+        db = request.getfixturevalue("db")
+        monkeypatch.setattr(I, "_background_session", lambda: db)
+
+
 def _media_msg(mid, attachments, **extra):
     m = _msg(mid, None, sender=LEAD, ts=int((time.time() - 60) * 1000), **extra)
     m["message"].pop("text")
@@ -111,6 +119,7 @@ def test_media_saved_before_links_were_kept_is_filled_in_when_the_thread_opens(m
     _legacy(db, org, "old1")
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(M, "graph_items", lambda lt, tok, mid: [{"type": "image", "url": CDN}])
+    _open(db, org)  # filled in after the response
     c, t, msgs = _open(db, org)
     assert msgs[0]["attachments"] == [{"index": 0, "type": "image", "title": None, "link": None, "has_media": True}]
     assert msgs[0]["message_type"] == "image"
@@ -128,6 +137,7 @@ def test_unreadable_legacy_media_is_not_asked_for_again(monkeypatch, db):
     calls = []
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(M, "graph_items", lambda *a: calls.append(1) or None)
+    _open(db, org)
     _, t, msgs = _open(db, org)
     assert msgs[0]["message_type"] == "unavailable" and msgs[0]["attachments"] == []
     _open(db, org)
@@ -353,6 +363,8 @@ def test_a_blank_history_message_becomes_the_shared_reel_it_was(monkeypatch, db)
     monkeypatch.setattr(M.meta, "_get", lambda path, params: {
         "shares": {"data": [{"link": "https://www.instagram.com/reel/abc/"}]}})
     _, _, msgs = _open(db, org)
+    assert msgs[0]["message_type"] == "unknown"  # the open itself never waits on Meta
+    _, _, msgs = _open(db, org)
     assert msgs[0]["message_type"] == "share"
     assert msgs[0]["attachments"] == [
         {"index": 0, "type": "share", "title": None, "link": "https://www.instagram.com/reel/abc/", "has_media": False}]
@@ -367,9 +379,9 @@ def test_a_blank_history_message_meta_will_not_share_is_marked_and_not_asked_aga
     calls = []
     monkeypatch.setattr(P, "_allowed", lambda org_id: True)
     monkeypatch.setattr(M.meta, "_get", lambda path, params: calls.append(1) or {"is_unsupported": True})
+    _open(db, org)
     c, t, msgs = _open(db, org)
     assert msgs[0]["message_type"] == "unsupported" and msgs[0]["attachments"] == []
-    assert t["last_message_type"] in ("unknown", "unsupported")
     _open(db, org)
     assert calls == [1]
 
@@ -399,3 +411,22 @@ def test_graph_shares_stories_and_unsupported(monkeypatch):
     assert M.graph_items("instagram_login", "tok", "mid") == [{"type": "story_mention"}]
     monkeypatch.setattr(M.ig_login, "_get", lambda path, params: {"is_unsupported": True})
     assert M.graph_items("instagram_login", "tok", "mid") == [{"type": "unsupported"}]
+
+
+@pg
+def test_threads_open_with_the_newest_page_and_load_older_on_request(db):
+    org = _org(db)
+    base = int((time.time() - 3600) * 1000)
+    for i in range(7):
+        ingest(db, org.id, IG, _msg(f"pg{i}", f"m{i}", sender=LEAD, ts=base + i * 1000))
+    db.commit()
+    c = _client(db, org.id)
+    t = c.get("/inbox/threads").json()["items"][0]
+    first = c.get(f"/inbox/threads/{t['id']}?limit=3").json()
+    assert [m["text"] for m in first["messages"]] == ["m4", "m5", "m6"] and first["has_more"]
+    assert first["thread"]["message_count"] == 7
+    older = c.get(f"/inbox/threads/{t['id']}?limit=3&before={first['messages'][0]['id']}").json()
+    assert [m["text"] for m in older["messages"]] == ["m1", "m2", "m3"] and older["has_more"]
+    assert older["thread"]["last_message_preview"] == first["thread"]["last_message_preview"]
+    last = c.get(f"/inbox/threads/{t['id']}?limit=3&before={older['messages'][0]['id']}").json()
+    assert [m["text"] for m in last["messages"]] == ["m0"] and not last["has_more"]

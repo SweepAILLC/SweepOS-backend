@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select, true
 from sqlalchemy.orm import Session, aliased
@@ -129,6 +129,8 @@ class Message(BaseModel):
 class ThreadDetailResponse(BaseModel):
     thread: ThreadSummary
     messages: List[Message]
+    # Older messages exist before the first one returned: ask again with before=<its id>.
+    has_more: bool = False
 
 
 class InboxStatsResponse(BaseModel):
@@ -373,35 +375,81 @@ def list_threads(
     return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
+def _background_session() -> Session:
+    from app.db.session import SessionLocal
+
+    return SessionLocal()
+
+
+def _backfill_in_background(org_id: uuid.UUID, event_ids: List[uuid.UUID]) -> None:
+    """Fill in empty messages after the thread was returned, so opening it never waits on Meta.
+    The next poll of the open thread shows what was filled in."""
+    db = _background_session()
+    try:
+        events = (
+            db.query(InstagramDmEvent)
+            .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.id.in_(event_ids))
+            .all()
+        )
+        media.backfill_legacy(db, org_id, events)
+    except Exception:
+        logger.exception("instagram inbox: background backfill failed org=%s", org_id)
+        db.rollback()
+    finally:
+        db.close()
+
+
 @router.get("/threads/{thread_id}", response_model=ThreadDetailResponse)
 def get_thread(
     thread_id: uuid.UUID,
-    limit: int = Query(200, ge=1, le=500),
+    background_tasks: BackgroundTasks,
+    limit: int = Query(50, ge=1, le=500),
+    before: Optional[uuid.UUID] = Query(None, description="Return messages older than this message id"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
-    # Newest `limit` messages, returned oldest first for reading.
-    events = (
-        db.query(InstagramDmEvent)
-        .filter(InstagramDmEvent.conversation_id == conv.id, InstagramDmEvent.org_id == org_id)
-        .order_by(InstagramDmEvent.sent_at.desc())
-        .limit(limit)
-        .all()
+    q = db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.conversation_id == conv.id, InstagramDmEvent.org_id == org_id
     )
+    if before is not None:
+        anchor = q.filter(InstagramDmEvent.id == before).first()
+        if anchor is None:
+            raise HTTPException(status_code=404, detail="Message not found")
+        q = q.filter(
+            or_(
+                InstagramDmEvent.sent_at < anchor.sent_at,
+                and_(InstagramDmEvent.sent_at == anchor.sent_at, InstagramDmEvent.id < anchor.id),
+            )
+        )
+    # One page of the newest messages (before the cursor), returned oldest first for reading.
+    events = q.order_by(InstagramDmEvent.sent_at.desc(), InstagramDmEvent.id.desc()).limit(limit + 1).all()
+    has_more = len(events) > limit
+    events = events[:limit]
     events.reverse()
-    media.backfill_legacy(db, org_id, events)
+    pending = [e.id for e in events if media.needs_backfill(e)]
+    if pending:
+        background_tasks.add_task(_backfill_in_background, org_id, pending)
     count = (
         db.query(func.count(InstagramDmEvent.id))
         .filter(InstagramDmEvent.conversation_id == conv.id, InstagramDmEvent.org_id == org_id)
         .scalar()
         or 0
     )
+    latest = (
+        db.query(InstagramDmEvent)
+        .filter(InstagramDmEvent.conversation_id == conv.id, InstagramDmEvent.org_id == org_id)
+        .order_by(InstagramDmEvent.sent_at.desc())
+        .first()
+        if before is not None
+        else (events[-1] if events else None)
+    )
     now = datetime.now(timezone.utc)
     return ThreadDetailResponse(
-        thread=_summary(conv, events[-1] if events else None, int(count), now, _client_state(db, org_id, conv)),
+        thread=_summary(conv, latest, int(count), now, _client_state(db, org_id, conv)),
         messages=[_message(e) for e in events],
+        has_more=has_more,
     )
 
 

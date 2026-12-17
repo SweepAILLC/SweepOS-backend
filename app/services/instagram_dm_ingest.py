@@ -111,6 +111,32 @@ def encrypt_attachments(items: List[Dict[str, str]]) -> Optional[str]:
     return encrypt_token(json.dumps(items)) if items else None
 
 
+# Kinds stored when the history import read a message Meta's Graph API won't describe.
+_BLANK_TYPES = ("unknown", "unsupported", "unavailable")
+
+
+def _upgrade_blank(db: Session, org_id: uuid.UUID, mid: str, message: Dict[str, Any], text_encrypted: Optional[str]) -> None:
+    """The history import got here first and stored the message empty (the Graph API returns
+    voice notes as unsupported, with no file). The webhook carries the real content: keep it."""
+    attachments = _attachments(message)
+    if not attachments and not text_encrypted:
+        return
+    db.query(InstagramDmEvent).filter(
+        InstagramDmEvent.org_id == org_id,
+        InstagramDmEvent.raw_ig_message_id == mid,
+        InstagramDmEvent.message_type.in_(_BLANK_TYPES),
+        InstagramDmEvent.attachments_encrypted.is_(None),
+        InstagramDmEvent.text_encrypted.is_(None),
+    ).update(
+        {
+            "message_type": _message_type({**message, "is_unsupported": False}),
+            "attachments_encrypted": encrypt_attachments(attachments),
+            "text_encrypted": text_encrypted,
+        },
+        synchronize_session=False,
+    )
+
+
 def _clean_referral(raw: Any) -> Optional[Dict[str, Any]]:
     """Keep only the fields that say where a thread came from. No names or photos."""
     if not isinstance(raw, dict):
@@ -317,6 +343,7 @@ def ingest_messaging_event(
         .returning(InstagramDmEvent.__table__.c.id)
     )
     if result.first() is None:
+        _upgrade_blank(db, org_id, str(mid)[:255], message, text_encrypted)
         logger.info("instagram_dm ingest: duplicate message org=%s", org_id)
         return None
     if outbound and isinstance(text, str) and has_booking_link(text):
