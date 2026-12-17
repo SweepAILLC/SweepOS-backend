@@ -17,7 +17,8 @@ class OrganizationUpdate(BaseModel):
     name: Optional[str] = None
     max_user_seats: Optional[int] = None  # null = unlimited
     # Empty string clears tier; omit field to leave unchanged
-    consulting_tier: Optional[str] = None  # "consulting" turns it on, "" turns it off
+    # "consulting" | "dfy" | "retainer" turns ladder on; "" turns it off
+    consulting_tier: Optional[str] = None
     booking_url: Optional[str] = None
     program_start_date: Optional[date] = None
     program_end_date: Optional[date] = None

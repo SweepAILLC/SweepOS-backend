@@ -144,6 +144,10 @@ def _dispatcher_loop() -> None:
     follow_up_sweep_interval = float(
         getattr(settings, "FOLLOW_UP_SWEEP_INTERVAL_SEC", 900) or 900
     )
+    last_vsl_fulfillment_sweep = 0.0
+    vsl_fulfillment_interval = float(
+        getattr(settings, "VSL_FULFILLMENT_SWEEP_INTERVAL_SEC", 3600) or 3600
+    )
     call_library_drain_interval = float(
         getattr(settings, "CALL_LIBRARY_WORKER_DRAIN_INTERVAL_SEC", 180) or 180
     )
@@ -364,6 +368,23 @@ def _dispatcher_loop() -> None:
                         except Exception:
                             pass
                     last_follow_up_sweep = now
+                if (
+                    vsl_fulfillment_interval > 0
+                    and now - last_vsl_fulfillment_sweep >= vsl_fulfillment_interval
+                ):
+                    try:
+                        from app.services.vsl_fulfillment import flush_due_vsl_fulfillments
+
+                        n = flush_due_vsl_fulfillments(db)
+                        if n:
+                            LOG.info("vsl fulfillment sweep: delivered %d touch(es)", n)
+                    except Exception:
+                        LOG.exception("vsl fulfillment sweep failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    last_vsl_fulfillment_sweep = now
                 if stripe_catchup_interval > 0 and now - last_stripe_catchup >= stripe_catchup_interval:
                     try:
                         from app.services.stripe_webhook_onboard import catchup_stripe_recent_for_all_orgs

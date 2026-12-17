@@ -683,6 +683,25 @@ def run_call_insight_for_fathom_record(
         logger.warning("automation_engine on_call_insight_processed failed: %s", e)
         db.rollback()
 
+    # Native fulfillment VSL (consulting→DFY / DFY→retainer) on win signals.
+    try:
+        from app.services.vsl_fulfillment import on_call_insight_win
+
+        delivered = on_call_insight_win(
+            db,
+            org_id=org_id,
+            client_id=rec.client_id,
+            insight_id=row.id,
+        )
+        if delivered is not None:
+            db.commit()
+    except Exception as e:
+        logger.warning("vsl_fulfillment on_call_insight_win failed: %s", e)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
     try:
         from app.services.client_ai_recommendations_service import (
             merge_call_insight_actions_for_fathom_record,

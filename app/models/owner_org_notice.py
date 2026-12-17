@@ -18,6 +18,9 @@ class OwnerOrgNotice(Base):
     )
     title = Column(String(200), nullable=False)
     body = Column(Text, nullable=False)
+    # Optional CTA for portal top-banner notices (e.g. fulfillment VSL).
+    cta_url = Column(Text, nullable=True)
+    cta_label = Column(String(80), nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 

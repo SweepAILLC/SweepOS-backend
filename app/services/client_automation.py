@@ -769,6 +769,16 @@ def update_client_lifecycle_state(db: Session, client: Client, force: bool = Fal
             )
         except Exception as automation_error:
             print(f"[AUTOMATION_ENGINE] ⚠️  Error enqueueing offboarding job: {automation_error}")
+        try:
+            from app.services.vsl_fulfillment import on_lifecycle_offboarding
+
+            on_lifecycle_offboarding(
+                db,
+                org_id=client.org_id,
+                client_id=client.id,
+            )
+        except Exception as vsl_error:
+            print(f"[VSL_FULFILLMENT] ⚠️  Error delivering offboarding VSL: {vsl_error}")
     if target_str == LifecycleState.DEAD.value:
         hook_sp = db.begin_nested()
         try:
