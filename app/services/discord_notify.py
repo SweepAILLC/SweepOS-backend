@@ -89,6 +89,7 @@ EVENT_TYPES: List[Dict[str, str]] = [
     {"key": "new_transaction", "label": "New transactions (Stripe payments)"},
     {"key": "automation_failure", "label": "Pipeline automation failures (lifecycle/close-stamp errors)"},
     {"key": "ads_alert", "label": "Meta Ads alerts (fatigue, ceiling, scale)"},
+    {"key": "fulfillment_vsl", "label": "Fulfillment / retention VSL delivery (client private channel)"},
 ]
 _KNOWN_EVENT_KEYS = {e["key"] for e in EVENT_TYPES}
 
@@ -195,6 +196,13 @@ def build_sample_event(
             ),
             "fields": [("Severity", "warn"), ("Evidence", "frequency 3.6, CTR down 22%")],
         },
+        "fulfillment_vsl": {
+            "title": "[TEST] Next step for your program",
+            "description": (
+                "You've built real momentum — watch this short walkthrough of the Full Stack OS upgrade."
+            ),
+            "fields": [("CTA", "Watch the VSL")],
+        },
     }
     return samples.get(
         event_type,
@@ -218,6 +226,7 @@ _EMBED_COLOR_BY_EVENT = {
     "new_transaction": 0x10B981,  # emerald
     "automation_failure": 0xEF4444,  # red
     "ads_alert": 0xF97316,           # orange
+    "fulfillment_vsl": 0x0EA5E9,     # sky
 }
 _DEFAULT_EMBED_COLOR = 0x9CA3AF  # gray, for any unlisted event_type
 
@@ -383,6 +392,126 @@ def delete_channel_mapping(db: Session, org_id: uuid.UUID, event_type: str) -> b
     return True
 
 
+def _build_embed(
+    *,
+    event_type: str,
+    title: str,
+    description: Optional[str] = None,
+    fields: Optional[Sequence[Tuple[str, str]]] = None,
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
+    embed: Dict[str, Any] = {
+        "title": title[:256],
+        "color": _EMBED_COLOR_BY_EVENT.get(event_type, _DEFAULT_EMBED_COLOR),
+    }
+    if description:
+        embed["description"] = description[:4000]
+    if url:
+        embed["url"] = url
+    if fields:
+        embed["fields"] = [
+            {"name": str(name)[:256], "value": str(value)[:1024] or "​", "inline": True}
+            for name, value in list(fields)[:25]
+        ]
+    return embed
+
+
+def send_discord_to_channel(
+    channel_id: str,
+    *,
+    title: str,
+    description: Optional[str] = None,
+    fields: Optional[Sequence[Tuple[str, str]]] = None,
+    url: Optional[str] = None,
+    event_type: str = "fulfillment_vsl",
+) -> Tuple[bool, Optional[str]]:
+    """Post an embed directly to a Discord channel_id (e.g. a client's private channel)."""
+    if not bot_configured():
+        return False, "bot not configured"
+    cid = (channel_id or "").strip()
+    if not cid:
+        return False, "no channel id"
+
+    embed = _build_embed(
+        event_type=event_type,
+        title=title,
+        description=description,
+        fields=fields,
+        url=url,
+    )
+    url_path = f"{DISCORD_API_BASE}/channels/{cid}/messages"
+    body = {"embeds": [embed]}
+
+    def _post() -> httpx.Response:
+        return _get_client().post(url_path, headers=_bot_headers(), json=body)
+
+    try:
+        resp = _post()
+    except httpx.HTTPError as e:
+        LOG.warning("discord channel send failed channel=%s: %s", cid, e)
+        return False, f"network error: {e}"
+
+    if resp.status_code == 429:
+        try:
+            retry_after = float(resp.json().get("retry_after", 1))
+        except Exception:
+            retry_after = 1.0
+        time.sleep(min(max(retry_after, 0.1), 5.0))
+        try:
+            resp = _post()
+        except httpx.HTTPError as e:
+            return False, f"network error on retry: {e}"
+
+    if resp.status_code not in (200, 201):
+        LOG.warning(
+            "discord channel send non-2xx channel=%s status=%s body=%s",
+            cid, resp.status_code, resp.text[:500],
+        )
+        return False, f"HTTP {resp.status_code}"
+    return True, None
+
+
+def post_ops_webhook(
+    *,
+    content: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    fields: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Post to DISCORD_SWEEP_OPS_WEBHOOK when configured. Best-effort; never raises."""
+    webhook = (getattr(settings, "DISCORD_SWEEP_OPS_WEBHOOK", None) or "").strip()
+    if not webhook:
+        return False, "ops webhook not configured"
+
+    payload: Dict[str, Any] = {}
+    if content:
+        payload["content"] = content[:2000]
+    if title or description or fields:
+        embed: Dict[str, Any] = {"color": 0x0EA5E9}
+        if title:
+            embed["title"] = title[:256]
+        if description:
+            embed["description"] = description[:4000]
+        if fields:
+            embed["fields"] = [
+                {"name": str(name)[:256], "value": str(value)[:1024] or "​", "inline": True}
+                for name, value in list(fields)[:25]
+            ]
+        payload["embeds"] = [embed]
+    if not payload:
+        return False, "empty payload"
+
+    try:
+        resp = _get_client().post(webhook, json=payload, timeout=10.0)
+    except httpx.HTTPError as e:
+        LOG.warning("ops webhook post failed: %s", e)
+        return False, f"network error: {e}"
+    if resp.status_code not in (200, 204):
+        LOG.warning("ops webhook non-2xx status=%s body=%s", resp.status_code, resp.text[:300])
+        return False, f"HTTP {resp.status_code}"
+    return True, None
+
+
 def send_discord_event(
     db: Session,
     org_id: uuid.UUID,
@@ -405,19 +534,13 @@ def send_discord_event(
     if not mapping:
         return False, "no channel mapped for this event type"
 
-    embed: Dict[str, Any] = {
-        "title": title[:256],
-        "color": _EMBED_COLOR_BY_EVENT.get(event_type, _DEFAULT_EMBED_COLOR),
-    }
-    if description:
-        embed["description"] = description[:4000]
-    if url:
-        embed["url"] = url
-    if fields:
-        embed["fields"] = [
-            {"name": str(name)[:256], "value": str(value)[:1024] or "​", "inline": True}
-            for name, value in list(fields)[:25]
-        ]
+    embed = _build_embed(
+        event_type=event_type,
+        title=title,
+        description=description,
+        fields=fields,
+        url=url,
+    )
 
     url_path = f"{DISCORD_API_BASE}/channels/{mapping.channel_id}/messages"
     body = {"embeds": [embed]}

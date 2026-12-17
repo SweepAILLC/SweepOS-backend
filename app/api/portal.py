@@ -326,6 +326,8 @@ def list_portal_notices(
             "id": str(n.id),
             "title": n.title,
             "body": n.body,
+            "cta_url": getattr(n, "cta_url", None),
+            "cta_label": getattr(n, "cta_label", None),
             "created_at": n.created_at.isoformat() if n.created_at else None,
             "read": n.id in read_ids,
         }

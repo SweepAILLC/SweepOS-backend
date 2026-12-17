@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents, integration_health, org_reports, instagram_dm, instagram_dm_webhooks, instagram_inbox, instagram_copilot, sales_commissions
+from app.api import auth, clients, events, oauth, integrations, stripe, whop, finances, webhooks, funnels, admin, users, organizations, encryption, email_ingestion, fathom_webhooks, content_studio, call_library, automations, outreach, calendar_webhooks, resources, auth_google, mcp_oauth, portal, portal_funnel_simulator, content_angle_map, kpi, instagram, close_survey, ghl, ghl_webhooks, team, funnel_webhooks, meta_ads, onboarding_survey, business_economics, messaging_matrix, fathom_connections, closeloop, sweep_setter, client_roadmap, pipeline_notifications, intelligence_documents, integration_health, org_reports, instagram_dm, instagram_dm_webhooks, instagram_inbox, instagram_copilot, sales_commissions, vsl_redirect
 from app.mcp import server as mcp_server
 from app.core.config import settings as app_settings
 from app.middleware.global_rate_limit import GlobalRateLimitMiddleware
@@ -171,6 +171,7 @@ app.include_router(encryption.router, prefix="/admin", tags=["encryption"])
 app.include_router(email_ingestion.router, prefix="/webhooks", tags=["brevo-webhooks"])
 app.include_router(resources.router, prefix="/resources", tags=["resources"])
 app.include_router(portal.router, prefix="/portal", tags=["portal"])
+app.include_router(vsl_redirect.router, tags=["vsl-redirect"])
 app.include_router(client_roadmap.portal_router, prefix="/portal", tags=["portal"])
 app.include_router(portal_funnel_simulator.router, prefix="/portal", tags=["portal"])
 app.include_router(content_angle_map.router, prefix="/portal", tags=["portal"])
@@ -427,6 +428,11 @@ def _ensure_schema_columns_on_startup() -> None:
         OrgAppSession.__table__.create(db.bind, checkfirst=True)
         OwnerOrgNotice.__table__.create(db.bind, checkfirst=True)
         OwnerOrgNoticeRead.__table__.create(db.bind, checkfirst=True)
+        _add_column_if_missing("owner_org_notices", "cta_url", "TEXT")
+        _add_column_if_missing("owner_org_notices", "cta_label", "VARCHAR(80)")
+        from app.models.vsl_fulfillment import VslFulfillmentDelivery
+
+        VslFulfillmentDelivery.__table__.create(db.bind, checkfirst=True)
         PortalSharedPadDefault.__table__.create(db.bind, checkfirst=True)
         try:
             db.execute(text("SET LOCAL lock_timeout = '3s'"))

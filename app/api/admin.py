@@ -2805,6 +2805,39 @@ def admin_get_kpi_rep_performance(
     return build_rep_performance(db, org_id, range_start=range_start, range_end=range_end)
 
 
+@router.get("/fulfillment-vsl")
+def get_fulfillment_vsl_settings(
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_admin),
+):
+    """Read configured fulfillment VSL URLs and pacing/ROI thresholds (env-backed)."""
+    from app.services.vsl_fulfillment import get_vsl_settings_public
+
+    return get_vsl_settings_public()
+
+
+@router.patch("/fulfillment-vsl")
+def update_fulfillment_vsl_settings(
+    body: Dict[str, Optional[str]],
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_admin),
+):
+    """Update process-local VSL URL settings (survives until restart; prefer env in prod).
+
+    Accepts ``consulting_to_dfy_url`` and/or ``dfy_to_retainer_url`` (empty string clears).
+    """
+    from app.core.config import settings as app_settings
+    from app.services.vsl_fulfillment import get_vsl_settings_public
+
+    if "consulting_to_dfy_url" in body:
+        raw = body.get("consulting_to_dfy_url")
+        app_settings.VSL_FULFILLMENT_CONSULTING_TO_DFY_URL = (raw or "").strip() or None
+    if "dfy_to_retainer_url" in body:
+        raw = body.get("dfy_to_retainer_url")
+        app_settings.VSL_FULFILLMENT_DFY_TO_RETAINER_URL = (raw or "").strip() or None
+    return get_vsl_settings_public()
+
+
 @router.get("/notices", response_model=List[OwnerOrgNoticeResponse])
 def list_owner_notices(
     limit: int = Query(50, ge=1, le=200),
@@ -2828,6 +2861,8 @@ def list_owner_notices(
             organization_name=name,
             title=n.title,
             body=n.body,
+            cta_url=getattr(n, "cta_url", None),
+            cta_label=getattr(n, "cta_label", None),
             created_at=n.created_at,
         )
         for n, name in rows
@@ -2861,12 +2896,21 @@ def create_owner_notices(
     if not orgs:
         raise HTTPException(status_code=400, detail="No matching organizations to notify")
 
+    cta_url = (body.cta_url or "").strip() or None
+    cta_label = (body.cta_label or "").strip() or None
+    if cta_label:
+        cta_label = cta_label[:80]
+    if cta_url and not cta_label:
+        cta_label = "Watch now"
+
     created = []
     for org in orgs:
         notice = OwnerOrgNotice(
             org_id=org.id,
             title=title[:200],
             body=text_body,
+            cta_url=cta_url,
+            cta_label=cta_label,
             created_by=admin_user.id,
         )
         db.add(notice)
@@ -2881,6 +2925,8 @@ def create_owner_notices(
             organization_name=name,
             title=n.title,
             body=n.body,
+            cta_url=getattr(n, "cta_url", None),
+            cta_label=getattr(n, "cta_label", None),
             created_at=n.created_at,
         )
         for n, name in created
