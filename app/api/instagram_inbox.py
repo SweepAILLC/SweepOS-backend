@@ -19,6 +19,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select, true
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
@@ -299,12 +300,16 @@ def _pitch_ready_ids(db: Session, org_id: uuid.UUID, conversation_ids: List[uuid
     return {r[0] for r in rows}
 
 
+MAX_TAG_FILTERS = 20
+
+
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     filter: str = Query("all"),
     q: Optional[str] = Query(None, max_length=100),
     stage: Optional[str] = Query(None),
-    tag: Optional[str] = Query(None, max_length=pipeline.MAX_TAG_CHARS),
+    # Repeat to filter by several tags: a thread matches if it has any of them.
+    tag: List[str] = Query([]),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -314,6 +319,12 @@ def list_threads(
         raise HTTPException(status_code=422, detail=f"filter must be one of {sorted(FILTERS)}")
     if stage and stage not in pipeline.STAGE_TO_STATE:
         raise HTTPException(status_code=422, detail=f"stage must be one of {sorted(pipeline.STAGE_TO_STATE)}")
+    tags = [t.strip() for t in tag if t and t.strip()]
+    if len(tags) > MAX_TAG_FILTERS or any(len(t) > pipeline.MAX_TAG_CHARS for t in tags):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Filter by at most {MAX_TAG_FILTERS} tags of {pipeline.MAX_TAG_CHARS} characters.",
+        )
     org_id = _org_id(current_user)
     now = datetime.now(timezone.utc)
     last = _last_event_lateral()
@@ -346,8 +357,8 @@ def list_threads(
         query = query.filter(InstagramConversation.source_type == "ad")
     if stage:
         query = query.filter(Client.lifecycle_state.in_(pipeline.states_for_stage(stage)))
-    if tag:
-        query = query.filter(InstagramConversation.tags.contains([tag]))
+    if tags:
+        query = query.filter(InstagramConversation.tags.has_any(array(tags)))
     q = (q or "").strip()
     if q:
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
