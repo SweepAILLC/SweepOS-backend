@@ -657,22 +657,26 @@ def submit_close_survey(
             source="close_survey",
         )
     )
-    # Setter credit for the same outcome: EOD claim, else the DM owner at booking.
-    # Skipped when the closer also set the lead, so one person isn't credited twice.
-    from app.services.kpi_integration_sync import find_setter_claim_for_client
+    # Setter credit for the same outcome: EOD claim, else the DM owner at booking, else the
+    # AI setter when it ran the thread (app.services.sales_credit). Skipped when the closer
+    # also set the lead, so one person isn't credited twice.
+    from app.services.sales_credit import resolve_setter, setter_event_kwargs
 
-    setter_id = find_setter_claim_for_client(db, org.id, client.id)
-    if setter_id is not None and str(setter_id) != (closer_user_id_str or ""):
+    setter_fields = setter_event_kwargs(
+        resolve_setter(db, org.id, client.id),
+        uuid.UUID(closer_user_id_str) if closer_user_id_str else None,
+    )
+    if setter_fields is not None:
         db.add(
             SalesActivityEvent(
                 org_id=org.id,
                 entry_date=entry_day,
-                rep_user_id=setter_id,
                 rep_role="setter",
                 client_id=client.id,
                 cash_collected_cents=cash_cents,
                 is_closed=is_closed,
                 source="close_survey",
+                **setter_fields,
             )
         )
 

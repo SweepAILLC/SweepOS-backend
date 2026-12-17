@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text
 from datetime import datetime, timedelta
@@ -582,17 +582,19 @@ def get_user_settings(
 @router.get("/me/sales-content-themes")
 def get_my_org_sales_content_themes(
     detail: bool = False,
+    kind: Optional[str] = Query(None, pattern="^(objection|question|other)$"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Recurring objection/circumstance themes validated across multiple clients in the current org.
     `detail=true` adds kind, won-deal count and first/last seen dates (Sales Dashboard).
+    `kind` narrows to one kind (the dashboard asks for "question" themes).
     """
     from app.services.org_sales_theme_service import list_validated_themes_payload
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
-    themes = list_validated_themes_payload(db, org_id, detail=detail)
+    themes = list_validated_themes_payload(db, org_id, kind=kind, detail=detail)
     return {"themes": themes}
 
 

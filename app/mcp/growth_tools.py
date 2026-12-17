@@ -113,7 +113,7 @@ GROWTH_TOOLS: List[dict] = [
     _tool(
         "get_sales_dashboard",
         "Sales Dashboard from completed sales-call audits: totals (calls, close rate, avg score),"
-        " objections by type with handled-well vs unhandled counts and example quotes, hang-up "
+        " objections raised on calls that did not close, by type with example quotes, hang-up "
         "stages, closer weaknesses / missed steps, stage scores and per-closer scorecards. Filter"
         " by salesperson. Defaults to the last 90 days.",
         {

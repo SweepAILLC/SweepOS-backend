@@ -126,9 +126,9 @@ def attempt_auto_close_from_call_library_report(
     if check_in is not None:
         closer_id = check_in.host_user_id
 
-    from app.services.kpi_integration_sync import find_setter_claim_for_client
+    from app.services.sales_credit import resolve_setter, setter_event_kwargs
 
-    setter_id = find_setter_claim_for_client(db, org_id, client.id)
+    setter_fields = setter_event_kwargs(resolve_setter(db, org_id, client.id), closer_id)
 
     ref_date = call_start or call_date
     entry_day = ref_date.date() if ref_date else datetime.now(timezone.utc).date()
@@ -147,12 +147,12 @@ def attempt_auto_close_from_call_library_report(
         )
     )
     # One person who both set and closed the lead gets the close once, as closer.
-    if setter_id is not None and setter_id != closer_id:
+    if setter_fields is not None:
         db.add(
             SalesActivityEvent(
                 org_id=org_id,
                 entry_date=entry_day,
-                rep_user_id=setter_id,
+                **setter_fields,
                 rep_role="setter",
                 client_id=client.id,
                 cash_collected_cents=amount_cents or None,
@@ -165,7 +165,8 @@ def attempt_auto_close_from_call_library_report(
     db.commit()
     logger.info(
         "call_library auto-close org=%s client=%s payment=%s closer=%s setter=%s",
-        org_id, client.id, payment.id, closer_id, setter_id,
+        org_id, client.id, payment.id, closer_id,
+        "ai" if setter_fields and setter_fields["ai_setter"] else (setter_fields or {}).get("rep_user_id"),
     )
     return "closed"
 

@@ -1,7 +1,9 @@
 """Sales Dashboard: roll up completed sales-call audits into objections, hang-ups and weaknesses.
 
 Reads the per-call `report_json` already produced by call_library_ai (no new LLM calls):
-- objection_handling_audit.objections[]  -> most common objections + how often handled well
+- objection_handling_audit.objections[]  -> most common objections on calls that did NOT close
+                                            (objections on closed deals were overcome; only
+                                            the ones on lost deals matter here)
 - discovery/pitching/objection scores     -> which stage stalled the calls that didn't close
 - objections[].steps_missed               -> SOP steps skipped most often
 - weaknesses[]                            -> recurring closer weaknesses, bucketed by keyword
@@ -152,7 +154,6 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
     weak_groups: Dict[str, Dict[str, Any]] = {}
     calls_with_unhandled = 0
     objections_raised = 0
-    objections_handled = 0
     disc: List[Optional[float]] = []
     pitch: List[Optional[float]] = []
     objs: List[Optional[float]] = []
@@ -170,8 +171,8 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
         objs.append(o_s)
         overall.append(c.get("call_score"))
 
-        # Objections
-        objections = oa.get("objections") if isinstance(oa, dict) else None
+        # Objections: only on calls that didn't close. An objection on a closed deal was overcome.
+        objections = oa.get("objections") if isinstance(oa, dict) and not c.get("deal_closed") else None
         had_unhandled = False
         for o in objections if isinstance(objections, list) else []:
             if not isinstance(o, dict):
@@ -185,31 +186,22 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "key": key,
                     "label": OBJECTION_LABELS[key],
                     "count": 0,
-                    "handled_well": 0,
-                    "on_closed_calls": 0,
+                    "calls": set(),
                     "classification": {"fear": 0, "logistics": 0, "mixed": 0},
                     "examples": [],
                 },
             )
             g["count"] += 1
+            g["calls"].add(c.get("id"))
             objections_raised += 1
-            # An objection only counts as handled well if the deal closed on that call; the
-            # audit's own handled_well flag alone is not enough.
-            handled = bool(o.get("handled_well")) and bool(c.get("deal_closed"))
-            if handled:
-                g["handled_well"] += 1
-                objections_handled += 1
-            else:
-                had_unhandled = True
-            if c.get("deal_closed"):
-                g["on_closed_calls"] += 1
+            had_unhandled = True
             cls = str(o.get("classification") or "mixed").lower()
             g["classification"][cls if cls in g["classification"] else "mixed"] += 1
             quote = _norm_text(o.get("surface_quote") or o.get("quote"))
             summary = _norm_text(o.get("summary"))
             if (quote or summary) and len(g["examples"]) < _EXAMPLES_PER_GROUP:
                 g["examples"].append(
-                    {**ref, "quote": quote or None, "summary": summary, "handled_well": handled}
+                    {**ref, "quote": quote or None, "summary": summary}
                 )
             for step in o.get("steps_missed") or []:
                 s = _norm_text(step).rstrip(".")
@@ -251,7 +243,13 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
                 )
 
     not_closed = total - closed
-    objections_out = sorted(obj_groups.values(), key=lambda g: (-g["count"], g["label"]))
+    objections_out = sorted(
+        (
+            {**{k: v for k, v in g.items() if k != "calls"}, "call_count": len(g["calls"])}
+            for g in obj_groups.values()
+        ),
+        key=lambda g: (-g["count"], g["label"]),
+    )
     weaknesses_out = sorted(
         (
             {**{k: v for k, v in g.items() if k != "calls"}, "call_count": len(g["calls"])}
@@ -260,7 +258,6 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
         key=lambda g: (-g["count"], g["label"]),
     )
     weakness_total = sum(g["count"] for g in weaknesses_out)
-    unhandled = objections_raised - objections_handled
 
     return {
         "totals": {
@@ -269,12 +266,11 @@ def aggregate_sales_dashboard(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
             "not_closed": not_closed,
             "close_rate": round(closed / total, 3) if total else None,
             "avg_call_score": _avg(overall),
+            # Objections raised on calls that didn't close.
             "objections_raised": objections_raised,
-            "objections_handled_well": objections_handled,
-            "objections_unhandled": unhandled,
             "weaknesses_flagged": weakness_total,
-            # "Total issues" = every weakness flagged + every objection not handled well.
-            "total_issues": weakness_total + unhandled,
+            # "Total issues" = every weakness flagged + every objection on a lost deal.
+            "total_issues": weakness_total + objections_raised,
         },
         "stage_scores": [
             {"stage": k, "label": STAGE_LABELS[k], "avg_score": _avg(v)}
@@ -299,17 +295,25 @@ _RECENT_CALLS_PER_REP = 5
 
 
 def rep_scorecards(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """One scorecard per closer (calls[i]["salesperson"]; blank = Unassigned), busiest first.
+    """One scorecard per closer, busiest first. Calls group by the closer's user id when the
+    call is linked to one (calls[i]["closer_user_id"]), else by the audit's salesperson name
+    (blank = Unassigned).
 
     Each scorecard is the same rollup as the dashboard, cut down to the numbers a manager
     compares across reps, plus the rep's most recent calls.
     """
-    by_rep: Dict[str, List[Dict[str, Any]]] = {}
+    by_rep: Dict[Tuple[Optional[str], str], List[Dict[str, Any]]] = {}
+    names: Dict[Tuple[Optional[str], str], Counter] = {}
     for c in calls:
-        by_rep.setdefault(c.get("salesperson") or UNASSIGNED_REP, []).append(c)
+        uid = c.get("closer_user_id") or None
+        person = c.get("salesperson") or ""
+        key = (uid, "") if uid else (None, (person or UNASSIGNED_REP).lower())
+        by_rep.setdefault(key, []).append(c)
+        names.setdefault(key, Counter())[person or UNASSIGNED_REP] += 1
 
     cards: List[Dict[str, Any]] = []
-    for name, rep_calls in by_rep.items():
+    for key, rep_calls in by_rep.items():
+        name = names[key].most_common(1)[0][0]
         agg = aggregate_sales_dashboard(rep_calls)
         t = agg["totals"]
         stages = {s["stage"]: s["avg_score"] for s in agg["stage_scores"]}
@@ -321,7 +325,8 @@ def rep_scorecards(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         cards.append(
             {
                 "name": name,
-                "unassigned": name == UNASSIGNED_REP,
+                "rep_user_id": key[0],
+                "unassigned": key[0] is None and name == UNASSIGNED_REP,
                 "sales_calls": t["sales_calls"],
                 "closed": t["closed"],
                 "close_rate": t["close_rate"],
@@ -330,7 +335,6 @@ def rep_scorecards(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "weakest_stage": STAGE_LABELS[min(scored)[1]] if scored else None,
                 "top_hang_up": hang["label"] if hang["count"] else None,
                 "objections_raised": t["objections_raised"],
-                "objections_handled_well": t["objections_handled_well"],
                 "total_issues": t["total_issues"],
                 "issues_per_call": round(t["total_issues"] / t["sales_calls"], 1) if t["sales_calls"] else None,
                 "top_weakness": {"label": top_weak["label"], "count": top_weak["count"]} if top_weak else None,
@@ -403,6 +407,7 @@ def build_sales_dashboard(
             {
                 "id": str(row.id),
                 "salesperson": person,
+                "closer_user_id": str(rec.closer_user_id) if rec and rec.closer_user_id else None,
                 "title": title,
                 "meeting_at": when.isoformat() if when else None,
                 "deal_closed": bool(row.deal_closed),

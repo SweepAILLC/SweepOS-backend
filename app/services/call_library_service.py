@@ -876,6 +876,18 @@ def get_call_library_for_org(
         .all()
     )
 
+    from app.services.sales_credit import call_credits
+
+    # A savepoint, so a failed lookup rolls back only itself and never breaks the list.
+    savepoint = db.begin_nested()
+    try:
+        credits = call_credits(db, org_id, rows)
+        savepoint.commit()
+    except Exception:
+        logger.exception("call_library credits failed org=%s", org_id)
+        savepoint.rollback()
+        credits = {}
+
     items: List[Dict[str, Any]] = []
     for row in rows:
         fathom_rec = row.fathom_call_record
@@ -937,6 +949,10 @@ def get_call_library_for_org(
                 "attendees": attendees,
                 "report": row.report_json,
                 "computed_at": row.computed_at.isoformat() if row.computed_at else None,
+                # Who closed and who set this call (see sales_credit.call_credits); none for
+                # check-ins and other non-sales calls.
+                "closer": None if analysis_kind == "glance" else (credits.get(str(row.id)) or {}).get("closer"),
+                "setter": None if analysis_kind == "glance" else (credits.get(str(row.id)) or {}).get("setter"),
             }
         )
 
