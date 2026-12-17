@@ -368,19 +368,31 @@ def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
     if not client_of:
         return {}
 
-    client_ids = {c for c in client_of.values() if c is not None}
-    closes = load_closes(db, org_id, client_ids, date.max) if client_ids else {}
-    report_ids = [row.id for row in rows]
-    linked: Dict[str, date] = {
-        str(rid): day
-        for rid, day in db.query(SalesActivityEvent.call_library_report_id, SalesActivityEvent.entry_date)
+    # A close logged from the call: its client and day (the latest, if it was logged twice).
+    # The close's client wins over the Fathom record's, which may be missing or stale.
+    linked: Dict[str, Tuple[uuid.UUID, date]] = {}
+    for rid, cid, day in (
+        db.query(
+            SalesActivityEvent.call_library_report_id,
+            SalesActivityEvent.client_id,
+            SalesActivityEvent.entry_date,
+        )
         .filter(
             SalesActivityEvent.org_id == org_id,
             SalesActivityEvent.is_closed.is_(True),
-            SalesActivityEvent.call_library_report_id.in_(report_ids),
+            SalesActivityEvent.call_library_report_id.in_([row.id for row in rows]),
+            SalesActivityEvent.client_id.isnot(None),
         )
         .all()
-    }
+    ):
+        key = str(rid)
+        if key not in linked or day > linked[key][1]:
+            linked[key] = (cid, day)
+    for key, (cid, _day) in linked.items():
+        client_of[key] = cid
+
+    client_ids = {c for c in client_of.values() if c is not None}
+    closes = load_closes(db, org_id, client_ids, date.max) if client_ids else {}
     owners: Dict[uuid.UUID, Optional[uuid.UUID]] = (
         dict(
             db.query(Client.id, Client.setter_user_id)
@@ -402,7 +414,8 @@ def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
     for rid, cid in client_of.items():
         mine = closes.get(cid, []) if cid is not None else []
-        deal = next((c for c in mine if c.day == linked.get(rid)), None)
+        day = linked[rid][1] if rid in linked else None
+        deal = next((c for c in mine if c.day == day), None)
         if deal is not None and deal.closer is not None:
             closer = person(deal.closer, "deal")
         else:

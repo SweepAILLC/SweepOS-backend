@@ -348,3 +348,41 @@ def test_call_library_list_survives_a_credit_failure(db, monkeypatch):
     monkeypatch.setattr(cr, "call_credits", boom)
     items = get_call_library_for_org(db, org.id)["items"]
     assert [(i["id"], i["closer"], i["setter"]) for i in items] == [(str(row.id), None, None)]
+
+
+@pg
+def test_call_library_reps_edge_cases(db):
+    from app.services.call_library_service import get_call_library_for_org
+
+    org = _org(db)
+    host, closer, gone = _user(db, org, "host"), _user(db, org, "closer"), _user(db, org, "gone")
+    lead = _client(db, org, "Lead")
+
+    # The close names a client the Fathom record doesn't have, and was logged twice: the
+    # latest day wins and its client is used.
+    call = _call(db, org, None, host, closed=True)
+    for day, rep in ((D(2026, 1, 3), host), (D(2026, 1, 5), closer)):
+        db.add(SalesActivityEvent(org_id=org.id, entry_date=day, rep_user_id=rep.id, rep_role="closer",
+                                  client_id=lead.id, is_closed=True, call_library_report_id=call.id))
+    # A close with only a setter: the closer falls back to the host.
+    setter_only = _call(db, org, _client(db, org, "S"), host, closed=True)
+    cid = setter_only.fathom_call_record.client_id
+    db.add(SalesActivityEvent(org_id=org.id, entry_date=DAY, rep_user_id=closer.id, rep_role="setter",
+                              client_id=cid, is_closed=True, call_library_report_id=setter_only.id))
+    # A host no longer in the org reads as a former teammate.
+    other_org = _org(db)
+    gone.org_id = other_org.id
+    gone_call = _call(db, org, None, gone)
+    # A non-sales call (check-in) shows nobody even with a host.
+    checkin = _call(db, org, lead, host)
+    checkin.analysis_kind = "glance"
+    db.flush()
+
+    items = {i["id"]: i for i in get_call_library_for_org(db, org.id)["items"]}
+    assert items[str(call.id)]["closer"]["user_id"] == str(closer.id)
+    s = items[str(setter_only.id)]
+    assert (s["closer"]["user_id"], s["closer"]["basis"]) == (str(host.id), "host")
+    assert (s["setter"]["user_id"], s["setter"]["basis"]) == (str(closer.id), "deal")
+    assert items[str(gone_call.id)]["closer"]["name"] == "Former teammate"
+    assert items[str(checkin.id)]["closer"] is None and items[str(checkin.id)]["setter"] is None
+    assert cr.call_credits(db, org.id, []) == {}

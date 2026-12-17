@@ -949,9 +949,10 @@ def get_call_library_for_org(
                 "attendees": attendees,
                 "report": row.report_json,
                 "computed_at": row.computed_at.isoformat() if row.computed_at else None,
-                # Who closed and who set this call (see sales_credit.call_credits).
-                "closer": (credits.get(str(row.id)) or {}).get("closer"),
-                "setter": (credits.get(str(row.id)) or {}).get("setter"),
+                # Who closed and who set this call (see sales_credit.call_credits); none for
+                # check-ins and other non-sales calls.
+                "closer": None if analysis_kind == "glance" else (credits.get(str(row.id)) or {}).get("closer"),
+                "setter": None if analysis_kind == "glance" else (credits.get(str(row.id)) or {}).get("setter"),
             }
         )
 
