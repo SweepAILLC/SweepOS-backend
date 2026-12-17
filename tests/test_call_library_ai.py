@@ -243,24 +243,25 @@ def test_prospect_questions_are_normalized():
     long_q = "How " + "very " * 80 + "long?"
     out = _normalize_prospect_questions([
         {"question": "  How long until   I see results? ", "quote": "so how\nfast", "answered_well": 1},
-        {"question": "how long until i see results?"},  # duplicate, case-insensitive
-        {"question": "Why?"},  # too short
+        {"question": "how long until i see results?", "quote": "again"},  # duplicate, case-insensitive
+        {"question": "Why?", "quote": "why"},  # too short
         "not a dict",
-        {"question": long_q},
-        {"question": "Is there a payment plan?", "quote": ""},
-        {"question": "Q3 question here"}, {"question": "Q4 question here"},
-        {"question": "Q5 question here"}, {"question": "Q6 question here"},
-        {"question": "Q7 question here"},
+        {"question": "Is there a payment plan?", "quote": ""},  # no evidence
+        {"question": "Is there a discount?"},  # no evidence
+        {"question": long_q, "quote": "x"},
+        {"question": "Q3 question here", "quote": "q"}, {"question": "Q4 question here", "quote": "q"},
+        {"question": "Q5 question here", "quote": "q"}, {"question": "Q6 question here", "quote": "q"},
+        {"question": "Q7 question here", "quote": "q"},
     ])
     assert len(out) == 6
     assert out[0] == {"question": "How long until I see results?", "quote": "so how fast", "answered_well": True}
-    assert len(out[1]["question"]) == 200
-    assert out[2] == {"question": "Is there a payment plan?", "quote": None, "answered_well": False}
+    assert len(out[1]["question"]) == 200 and out[1]["answered_well"] is False
+    assert out[2]["question"] == "Q3 question here"
     assert _normalize_prospect_questions("nope") == []
 
 
 def test_report_carries_prospect_questions_and_low_signal_drops_them():
-    raw = {"prospect_questions": [{"question": "Is there a payment plan?"}]}
+    raw = {"prospect_questions": [{"question": "Is there a payment plan?", "quote": "Can I split it?"}]}
     assert _normalize_report(raw)["prospect_questions"][0]["question"] == "Is there a payment plan?"
     assert _normalize_report({})["prospect_questions"] == []
     raw["low_signal"] = True

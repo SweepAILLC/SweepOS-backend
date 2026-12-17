@@ -251,11 +251,13 @@ JSON keys (omit sections with no evidence — do NOT invent empty audits):
   analysis covering all 4 aggregate dims; objections[] stays a real per-objection list (label,
   classification, fear_addressed_first, sop_path_followed, steps_hit[], steps_missed[],
   handled_well, summary, quote). Omit if no objections occurred.
-- prospect_questions[]: {{question, quote, answered_well(bool)}} — 0-6 genuine questions the
-  PROSPECT asked about the offer, process, price, results, time needed or logistics, phrased as
-  a short neutral question (e.g. "How long until I see results?"). quote = their exact words.
-  Not objections (those go in objections[]), not small talk, never the salesperson's questions.
-  [] if none.
+- prospect_questions[]: {{question, quote, answered_well(bool)}} — questions the PROSPECT (the
+  person being sold to, NOT call_context.salesperson) asked the salesperson about the offer,
+  process, price, results, time needed or logistics. question = a short neutral rewording
+  (e.g. "How long until I see results?", "Is there a payment plan?", "How many calls a week?").
+  quote = the prospect's exact words, from a line the prospect spoke. NEVER the salesperson's
+  own discovery questions ("Why did you book this call?", "What are your goals?"), never
+  objections (those go in objections[]), never small talk. 0-6; [] if the prospect asked none.
 - strengths[] / weaknesses[]: {{title, detail, timestamp, quote}} — 0-4 each; [] if none.
   IF cash was NOT collected on this call (deal_outcome.cash_collected_on_call = false), the
   top 1-2 weaknesses MUST directly diagnose WHY the call didn't end in collected cash — a
@@ -763,7 +765,8 @@ def _normalize_objection_handling_audit(raw: Any) -> Dict[str, Any]:
 
 
 def _normalize_prospect_questions(items: Any) -> List[Dict[str, Any]]:
-    """Questions the prospect asked on the call: [{question, quote, answered_well}], at most 6."""
+    """Questions the prospect asked on the call: [{question, quote, answered_well}], at most 6,
+    each with the prospect's quote."""
     if not isinstance(items, list):
         return []
     out: List[Dict[str, Any]] = []
@@ -774,13 +777,14 @@ def _normalize_prospect_questions(items: Any) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         question = " ".join(str(item.get("question") or "").split())[:200]
-        if len(question) < 8 or question.lower() in seen:
+        # The prospect's own words are the evidence; a question without them is dropped.
+        quote = " ".join(str(item.get("quote") or "").split())[:400]
+        if len(question) < 8 or not quote or question.lower() in seen:
             continue
         seen.add(question.lower())
-        quote = item.get("quote")
         out.append({
             "question": question,
-            "quote": " ".join(str(quote).split())[:400] if quote else None,
+            "quote": quote,
             "answered_well": bool(item.get("answered_well")),
         })
     return out
