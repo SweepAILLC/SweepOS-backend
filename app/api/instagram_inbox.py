@@ -332,8 +332,9 @@ def _parse_assignee(assignee: Optional[str], user: User) -> Optional[uuid.UUID]:
 def list_threads(
     filter: str = Query("all"),
     q: Optional[str] = Query(None, max_length=100),
-    stage: Optional[str] = Query(None),
-    # Repeat to filter by several tags: a thread matches if it has any of them.
+    # Repeat to filter by several stages (any of them) and several tags (any of them); with
+    # both, a thread must be in one of the stages and have one of the tags.
+    stage: List[str] = Query([]),
     tag: List[str] = Query([]),
     assignee: Optional[str] = Query(None, max_length=36),
     limit: int = Query(50, ge=1, le=100),
@@ -343,7 +344,8 @@ def list_threads(
 ):
     if filter not in FILTERS:
         raise HTTPException(status_code=422, detail=f"filter must be one of {sorted(FILTERS)}")
-    if stage and stage not in pipeline.STAGE_TO_STATE:
+    stages = list(dict.fromkeys(s for s in stage if s))
+    if any(s not in pipeline.STAGE_TO_STATE for s in stages):
         raise HTTPException(status_code=422, detail=f"stage must be one of {sorted(pipeline.STAGE_TO_STATE)}")
     tags = [t.strip() for t in tag if t and t.strip()]
     if len(tags) > MAX_TAG_FILTERS or any(len(t) > pipeline.MAX_TAG_CHARS for t in tags):
@@ -382,8 +384,9 @@ def list_threads(
         )
     elif filter == "ads":
         query = query.filter(InstagramConversation.source_type == "ad")
-    if stage:
-        query = query.filter(Client.lifecycle_state.in_(pipeline.states_for_stage(stage)))
+    if stages:
+        states = {st for s in stages for st in pipeline.states_for_stage(s)}
+        query = query.filter(Client.lifecycle_state.in_(states))
     if tags:
         query = query.filter(InstagramConversation.tags.has_any(array(tags)))
     if assignee == "unassigned":

@@ -208,3 +208,30 @@ def test_custom_tags_search_and_filters(db):
     assert ids(stage="booked") == [b["id"]]
     assert c.get("/inbox/threads", params={"stage": "vip"}).status_code == 422
     assert c.get("/inbox/tags").json()["tags"] == ["Hot", "VIP", "x" * 32]
+
+
+@pg
+def test_several_stages_and_tags_combine(db):
+    org = _org(db)
+    c, a = _thread(db, org, mid="a1", text="hi")
+    _, b = _thread(db, org, mid="b1", sender=LEAD_2, text="hey")
+    c.put(f"/inbox/threads/{a['id']}/stage", json={"stage": "booked"})
+    c.put(f"/inbox/threads/{a['id']}/tags", json={"tags": ["Hot"]})
+    c.put(f"/inbox/threads/{b['id']}/stage", json={"stage": "engaged_lead"})
+    c.put(f"/inbox/threads/{b['id']}/tags", json={"tags": ["Cold"]})
+
+    def ids(params):
+        r = c.get("/inbox/threads", params=params)
+        assert r.status_code == 200, r.text
+        return sorted(t["id"] for t in r.json()["items"])
+
+    both = sorted([a["id"], b["id"]])
+    # Any of several stages; a repeated stage is harmless.
+    assert ids([("stage", "booked"), ("stage", "engaged_lead"), ("stage", "booked")]) == both
+    # Stages and tags together: in one of the stages AND with one of the tags.
+    assert ids([("stage", "booked"), ("stage", "engaged_lead"), ("tag", "Hot")]) == [a["id"]]
+    assert ids([("stage", "engaged_lead"), ("tag", "Hot")]) == []
+    assert ids([("tag", "Hot"), ("tag", "Cold")]) == both
+    # Empty values are ignored; one bad stage in the list is refused.
+    assert ids([("stage", "")]) == both
+    assert c.get("/inbox/threads", params=[("stage", "booked"), ("stage", "nope")]).status_code == 422
