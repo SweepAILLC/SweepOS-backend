@@ -114,8 +114,9 @@ class Settings(BaseSettings):
 
     # Instagram Performance Intel (Composio API key is per-org via Integrations)
     INSTAGRAM_SYNC_INTERVAL_SEC: int = 86400  # orgs older than this are due for sync
-    # How often the worker checks for due Instagram orgs (independent of interval).
-    INSTAGRAM_SYNC_CHECK_INTERVAL_SEC: int = 3600
+    # How often the worker checks Instagram orgs (independent of interval). Each pass also
+    # reads live stories and syncs an org at once when it has published a new post.
+    INSTAGRAM_SYNC_CHECK_INTERVAL_SEC: int = 900
     # Messaging Matrix: the worker refreshes each org with matrix access and content once per
     # this many seconds (0 = off; refresh is then manual only). Unchanged content costs no LLM calls.
     MESSAGING_MATRIX_REFRESH_INTERVAL_SEC: int = 86400

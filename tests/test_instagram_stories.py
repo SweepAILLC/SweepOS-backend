@@ -160,3 +160,78 @@ def test_story_attribution_counts_weeks_since_capture_and_links_clients(db, monk
     assert out["capturing_since"] == date(2026, 11, 2)
     # Three measured weeks: too few to claim a link.
     assert out["lag"]["stories"] is None and out["lag"]["weeks_measured"] == 3
+
+
+def test_story_refresh_is_hourly_then_every_pass_in_its_last_hour():
+    now = datetime(2026, 12, 17, 12, 0)
+    row = InstagramStory(posted_at=now - timedelta(hours=10), insights_at=None)
+    assert svc.refresh_due(row, now)  # never read
+    row.insights_at = now - timedelta(minutes=30)
+    assert not svc.refresh_due(row, now)  # mid-life: hourly
+    row.insights_at = now - timedelta(minutes=56)
+    assert svc.refresh_due(row, now)
+    # In its last 75 minutes a story is re-read every pass (>= 10 min apart).
+    row.posted_at = now - timedelta(hours=23, minutes=20)
+    row.insights_at = now - timedelta(minutes=15)
+    assert svc.refresh_due(row, now)
+    row.insights_at = now - timedelta(minutes=5)
+    assert not svc.refresh_due(row, now)
+
+
+@pg
+def test_fresh_org_syncs_at_once_on_a_new_post_else_reads_stories(db, monkeypatch):
+    from app.models.instagram_media import InstagramMedia
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import instagram_sync_service as sync
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    tok = db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).one()
+    tok.last_sync_at = datetime.utcnow()  # daily sync not due
+    db.add(InstagramMedia(org_id=org.id, ig_media_id="old1", posted_at=datetime(2026, 12, 10, 9)))
+    db.flush()
+    listed = [{"id": "old1", "timestamp": "2026-12-10T09:00:00+0000"}]
+    monkeypatch.setattr(sync, "fetch_media_page", lambda *a, **k: (listed, None))
+    # Other orgs in the database: keep their Composio checks offline.
+    monkeypatch.setattr(sync.cc, "composio_configured", lambda *a, **k: False)
+    synced, captured = [], []
+    monkeypatch.setattr(sync, "sync_instagram_for_org", lambda _db, org_id, full=False: synced.append(org_id) or {})
+    import app.services.instagram_story_service as story_svc
+
+    monkeypatch.setattr(story_svc, "capture_stories_for_org", lambda _db, org_id: captured.append(org_id) or {"listed": 1})
+
+    # Nothing new: stories only.
+    out = sync.sync_instagram_all_orgs(db)
+    assert org.id not in synced and org.id in captured and out["new_post_syncs"] == 0
+
+    # An older post the sync never stored does not trigger a sync.
+    listed.append({"id": "older", "timestamp": "2026-12-01T09:00:00+0000"})
+    captured.clear()
+    sync.sync_instagram_all_orgs(db)
+    assert org.id not in synced and org.id in captured
+
+    # A new post: the org syncs at once (that sync reads stories itself).
+    listed.insert(0, {"id": "new1", "timestamp": "2026-12-17T08:00:00+0000"})
+    captured.clear()
+    out = sync.sync_instagram_all_orgs(db)
+    assert synced.count(org.id) == 1 and org.id not in captured and out["new_post_syncs"] >= 1
+
+
+@pg
+def test_all_orgs_job_skips_while_another_pass_runs(db, monkeypatch):
+    from sqlalchemy import create_engine, text
+
+    from app.services import instagram_sync_service as sync
+
+    import app.db.session as session_mod
+
+    other = create_engine(db.get_bind().engine.url)
+    monkeypatch.setattr(session_mod, "SessionLocal", lambda: db)
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(sync, "sync_instagram_all_orgs", lambda _db: {"ran": True})
+    with other.connect() as holder:
+        holder.execute(text("select pg_advisory_lock(:k)"), {"k": sync._ALL_ORGS_LOCK_KEY})
+        assert sync.sync_instagram_all_orgs_job() == {"skipped": True, "reason": "job_already_running"}
+        holder.execute(text("select pg_advisory_unlock(:k)"), {"k": sync._ALL_ORGS_LOCK_KEY})
+    other.dispose()
+    assert sync.sync_instagram_all_orgs_job() == {"ran": True}
+    assert sync.sync_instagram_all_orgs_job() == {"ran": True}  # lock released after each pass

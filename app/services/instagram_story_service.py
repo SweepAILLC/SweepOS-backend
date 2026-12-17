@@ -25,8 +25,14 @@ from app.services.composio_client import ComposioToolError
 
 logger = logging.getLogger(__name__)
 
-# Re-read a live story's insights at most this often (the sync pass runs hourly).
-REFRESH_MIN_MINUTES = 40
+# A live story's insights are re-read at most every REFRESH_MIN_MINUTES. In its last
+# FINAL_WINDOW_MINUTES (stories expire STORY_LIFETIME_HOURS after posting, and their
+# insights with them) every pass re-reads it once FINAL_REFRESH_MIN_MINUTES have gone by,
+# so the stored numbers end within one worker pass (15 min) of the final ones.
+REFRESH_MIN_MINUTES = 55
+STORY_LIFETIME_HOURS = 24
+FINAL_WINDOW_MINUTES = 75
+FINAL_REFRESH_MIN_MINUTES = 10
 SEQUENCE_GAP_HOURS = 3
 
 STORY_METRICS = ["views", "reach", "replies", "shares", "follows", "profile_visits", "total_interactions"]
@@ -146,6 +152,18 @@ def _fetch_navigation(db: Session, org_id: uuid.UUID, media_id: str) -> Dict[str
     return parse_navigation(data)
 
 
+def refresh_due(row: InstagramStory, now: datetime) -> bool:
+    """Whether a live story's insights should be read on this pass."""
+    if row.insights_at is None:
+        return True
+    since = now - row.insights_at
+    if row.posted_at is not None:
+        expires = row.posted_at + timedelta(hours=STORY_LIFETIME_HOURS)
+        if expires - now <= timedelta(minutes=FINAL_WINDOW_MINUTES):
+            return since >= timedelta(minutes=FINAL_REFRESH_MIN_MINUTES)
+    return since >= timedelta(minutes=REFRESH_MIN_MINUTES)
+
+
 def capture_stories_for_org(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
     """List live stories and refresh their insights. Commits. Swallows Composio tool errors."""
     try:
@@ -180,7 +198,7 @@ def capture_stories_for_org(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
         thumb = item.get("thumbnail_url") or (item.get("media_url") if item.get("media_type") == "IMAGE" else None)
         if thumb:
             row.thumbnail_url = str(thumb)[:4000]
-        if row.insights_at and now - row.insights_at < timedelta(minutes=REFRESH_MIN_MINUTES):
+        if not refresh_due(row, now):
             continue
         try:
             metrics, status, err = _fetch_metrics(db, org_id, mid)

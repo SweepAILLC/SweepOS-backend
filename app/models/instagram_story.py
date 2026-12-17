@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.session import Base
@@ -19,6 +19,8 @@ class InstagramStory(Base):
     __tablename__ = "instagram_stories"
     __table_args__ = (
         UniqueConstraint("org_id", "ig_media_id", name="uq_instagram_stories_org_ig_media"),
+        # Every read is one org's stories in a time window.
+        Index("ix_instagram_stories_org_posted_at", "org_id", "posted_at"),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -31,7 +33,7 @@ class InstagramStory(Base):
     ig_media_id = Column(String(64), nullable=False)
     permalink = Column(String(512), nullable=True)
     media_type = Column(String(32), nullable=True)  # IMAGE, VIDEO
-    posted_at = Column(DateTime, nullable=True, index=True)  # naive UTC
+    posted_at = Column(DateTime, nullable=True)  # naive UTC
     # Meta CDN link; it expires, so the UI treats it as best effort.
     thumbnail_url = Column(Text, nullable=True)
 
