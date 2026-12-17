@@ -273,3 +273,78 @@ def test_fix_fills_a_missing_closer_and_clears_it(monkeypatch, db):
     assert c.put("/sc/credit", params=params, json={"closer": str(ana.id)}).json()["closer"]["user_id"] == str(ana.id)
     assert ("closer", ana.id, False) in _rows(db, lead)
     assert c.put("/sc/credit", params=params, json={"closer": "none"}).json()["closer"] is None
+
+
+# --- Call Library: who closed and who set each call ------------------------------------------------
+
+
+def _call(db, org, client, host, closed=False):
+    from app.models.call_library_report import CallLibraryReport
+    from app.models.fathom_call_record import FathomCallRecord
+
+    rec = FathomCallRecord(org_id=org.id, client_id=client.id if client else None,
+                           fathom_recording_id=int(uuid.uuid4().int % 10**9),
+                           meeting_at=datetime(2026, 1, 3, 15, tzinfo=timezone.utc),
+                           closer_user_id=host.id if host else None)
+    db.add(rec)
+    db.flush()
+    row = CallLibraryReport(org_id=org.id, fathom_call_record_id=rec.id, status="complete", deal_closed=closed)
+    db.add(row)
+    db.flush()
+    return row
+
+
+@pg
+def test_call_library_shows_closer_and_setter(db):
+    from app.services.call_library_service import get_call_library_for_org
+
+    org = _org(db)
+    host, closer, owner, setter = (_user(db, org, n) for n in ("host", "closer", "owner", "setter"))
+    won, lost, lead, ai_lead = (_client(db, org, n) for n in ("Won", "Lost", "Lead", "Ai"))
+    lead.setter_user_id = owner.id
+    lost.setter_user_id = owner.id
+
+    # Closed from the call, then an admin moved the closer: the deal's credit wins over the host.
+    won_call = _call(db, org, won, host, closed=True)
+    db.add_all([
+        SalesActivityEvent(org_id=org.id, entry_date=DAY, rep_user_id=closer.id, rep_role="closer",
+                           client_id=won.id, is_closed=True, call_library_report_id=won_call.id),
+        SalesActivityEvent(org_id=org.id, entry_date=DAY, rep_user_id=setter.id, rep_role="setter",
+                           client_id=won.id, is_closed=True, call_library_report_id=won_call.id),
+    ])
+    # Not closed: the host closed it, the DM owner set it.
+    lost_call = _call(db, org, lost, host)
+    # Not closed, but the lead closed later on another call: that close's setter (here the AI).
+    ai_call = _call(db, org, ai_lead, host)
+    db.add(SalesActivityEvent(org_id=org.id, entry_date=D(2026, 2, 1), rep_user_id=None, rep_role="setter",
+                              ai_setter=True, client_id=ai_lead.id, is_closed=True))
+    # No client and no host: nobody.
+    bare = _call(db, org, None, None)
+    db.flush()
+
+    items = {i["id"]: i for i in get_call_library_for_org(db, org.id)["items"]}
+    w = items[str(won_call.id)]
+    assert (w["closer"]["user_id"], w["closer"]["basis"]) == (str(closer.id), "deal")
+    assert (w["setter"]["user_id"], w["setter"]["basis"]) == (str(setter.id), "deal")
+    lo = items[str(lost_call.id)]
+    assert (lo["closer"]["user_id"], lo["closer"]["basis"]) == (str(host.id), "host")
+    assert (lo["setter"]["user_id"], lo["setter"]["basis"]) == (str(owner.id), "dm_owner")
+    a = items[str(ai_call.id)]
+    assert a["setter"] == {"user_id": None, "name": cr.AI_NAME, "ai": True, "basis": "deal"}
+    b = items[str(bare.id)]
+    assert b["closer"] is None and b["setter"] is None
+
+
+@pg
+def test_call_library_list_survives_a_credit_failure(db, monkeypatch):
+    from app.services.call_library_service import get_call_library_for_org
+
+    org = _org(db)
+    row = _call(db, org, _client(db, org), _user(db, org, "host"))
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(cr, "call_credits", boom)
+    items = get_call_library_for_org(db, org.id)["items"]
+    assert [(i["id"], i["closer"], i["setter"]) for i in items] == [(str(row.id), None, None)]

@@ -344,3 +344,73 @@ def fix_credit(
         org_id, client_id, close_day, ",".join(c.role for c in changes), actor_id,
     )
     return get_credit(db, org_id, client_id, close_day)
+
+
+def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
+    """Closer and setter for each Call Library row (CallLibraryReport with its Fathom record
+    loaded), keyed by report id. Three queries for the whole page, never one per row.
+
+    Closer: the closer credited on the deal this call closed (a close logged from the call,
+    including any Fix credit), else the call's host.
+    Setter: the setter credited on the client's latest close (the AI setter included), else
+    whoever owned the lead's Instagram conversation when it booked, else nobody.
+    Each person carries `basis` (deal | host | dm_owner) so the UI can say where it came from.
+    """
+    from app.services.org_members import list_org_member_options
+    from app.services.sales_commissions import AI_SETTER, load_closes
+
+    client_of: Dict[str, Optional[uuid.UUID]] = {}
+    host_of: Dict[str, Optional[uuid.UUID]] = {}
+    for row in rows:
+        rec = getattr(row, "fathom_call_record", None)
+        client_of[str(row.id)] = rec.client_id if rec is not None else None
+        host_of[str(row.id)] = rec.closer_user_id if rec is not None else None
+    if not client_of:
+        return {}
+
+    client_ids = {c for c in client_of.values() if c is not None}
+    closes = load_closes(db, org_id, client_ids, date.max) if client_ids else {}
+    report_ids = [row.id for row in rows]
+    linked: Dict[str, date] = {
+        str(rid): day
+        for rid, day in db.query(SalesActivityEvent.call_library_report_id, SalesActivityEvent.entry_date)
+        .filter(
+            SalesActivityEvent.org_id == org_id,
+            SalesActivityEvent.is_closed.is_(True),
+            SalesActivityEvent.call_library_report_id.in_(report_ids),
+        )
+        .all()
+    }
+    owners: Dict[uuid.UUID, Optional[uuid.UUID]] = (
+        dict(
+            db.query(Client.id, Client.setter_user_id)
+            .filter(Client.org_id == org_id, Client.id.in_(client_ids))
+            .all()
+        )
+        if client_ids
+        else {}
+    )
+    names = {m.id: m.name for m in list_org_member_options(db, org_id)}
+
+    def person(uid: Optional[uuid.UUID], basis: str) -> Optional[dict]:
+        if uid is None:
+            return None
+        if uid == AI_SETTER:
+            return {"user_id": None, "name": AI_NAME, "ai": True, "basis": basis}
+        return {"user_id": str(uid), "name": names.get(str(uid), "Former teammate"), "ai": False, "basis": basis}
+
+    out: Dict[str, dict] = {}
+    for rid, cid in client_of.items():
+        mine = closes.get(cid, []) if cid is not None else []
+        deal = next((c for c in mine if c.day == linked.get(rid)), None)
+        if deal is not None and deal.closer is not None:
+            closer = person(deal.closer, "deal")
+        else:
+            closer = person(host_of[rid], "host")
+        source = deal or (mine[-1] if mine else None)
+        if source is not None and source.setter is not None:
+            setter = person(source.setter, "deal")
+        else:
+            setter = person(owners.get(cid), "dm_owner") if cid is not None else None
+        out[rid] = {"closer": closer, "setter": setter}
+    return out
