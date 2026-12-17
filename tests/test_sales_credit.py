@@ -386,3 +386,36 @@ def test_call_library_reps_edge_cases(db):
     assert items[str(gone_call.id)]["closer"]["name"] == "Former teammate"
     assert items[str(checkin.id)]["closer"] is None and items[str(checkin.id)]["setter"] is None
     assert cr.call_credits(db, org.id, []) == {}
+
+
+@pg
+def test_call_library_closer_from_the_audit_salesperson_name(db):
+    """No deal and no host: the audit's salesperson name picks the closer, only when it
+    equals exactly one member's name or email handle."""
+    from app.services.call_library_service import get_call_library_for_org
+
+    org = _org(db)
+    ana = _user(db, org, "ana")
+    ana.email = "ana.rep-smith@example.test"
+    twin1, twin2 = _user(db, org, "t1"), _user(db, org, "t2")
+    twin1.email, twin2.email = "samsame@a.example.test", "sam.same@b.example.test"
+    db.flush()
+
+    def audited(name):
+        row = _call(db, org, None, None)
+        row.report_json = {"analysis_kind": "sales", "call_context": {"salesperson": name}}
+        return row
+
+    by_name = audited("Ana Rep Smith")
+    by_handle = audited("ANA.REP-SMITH")
+    ambiguous = audited("Sam Same")
+    generic = audited("Salesperson")
+    stranger = audited("Nobody Here")
+    db.flush()
+
+    items = {i["id"]: i for i in get_call_library_for_org(db, org.id)["items"]}
+    for row in (by_name, by_handle):
+        c = items[str(row.id)]["closer"]
+        assert (c["user_id"], c["basis"]) == (str(ana.id), "audit")
+    for row in (ambiguous, generic, stranger):
+        assert items[str(row.id)]["closer"] is None

@@ -351,20 +351,25 @@ def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
     loaded), keyed by report id. Three queries for the whole page, never one per row.
 
     Closer: the closer credited on the deal this call closed (a close logged from the call,
-    including any Fix credit), else the call's host.
+    including any Fix credit), else the call's host, else the org member whose name or email
+    handle equals the audit's salesperson name (only when exactly one member does).
     Setter: the setter credited on the client's latest close (the AI setter included), else
     whoever owned the lead's Instagram conversation when it booked, else nobody.
-    Each person carries `basis` (deal | host | dm_owner) so the UI can say where it came from.
+    Each person carries `basis` (deal | host | audit | dm_owner) so the UI can say where it came from.
     """
     from app.services.org_members import list_org_member_options
-    from app.services.sales_commissions import AI_SETTER, load_closes
+    from app.services.sales_commissions import AI_SETTER, _norm_name, load_closes
+    from app.services.sales_dashboard_service import salesperson_of
 
     client_of: Dict[str, Optional[uuid.UUID]] = {}
     host_of: Dict[str, Optional[uuid.UUID]] = {}
+    spoken_of: Dict[str, str] = {}
     for row in rows:
         rec = getattr(row, "fathom_call_record", None)
         client_of[str(row.id)] = rec.client_id if rec is not None else None
         host_of[str(row.id)] = rec.closer_user_id if rec is not None else None
+        report = row.report_json if isinstance(getattr(row, "report_json", None), dict) else {}
+        spoken_of[str(row.id)] = _norm_name(salesperson_of(report))
     if not client_of:
         return {}
 
@@ -402,7 +407,17 @@ def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
         if client_ids
         else {}
     )
-    names = {m.id: m.name for m in list_org_member_options(db, org_id)}
+    members = list_org_member_options(db, org_id)
+    names = {m.id: m.name for m in members}
+    by_name: Dict[str, set] = {}
+    for m in members:
+        for key in {_norm_name(m.name), _norm_name((m.email or "").split("@")[0])}:
+            if key:
+                by_name.setdefault(key, set()).add(m.id)
+
+    def named(rid: str) -> Optional[uuid.UUID]:
+        hits = by_name.get(spoken_of.get(rid) or "", set())
+        return uuid.UUID(next(iter(hits))) if len(hits) == 1 else None
 
     def person(uid: Optional[uuid.UUID], basis: str) -> Optional[dict]:
         if uid is None:
@@ -418,8 +433,10 @@ def call_credits(db: Session, org_id: uuid.UUID, rows) -> Dict[str, dict]:
         deal = next((c for c in mine if c.day == day), None)
         if deal is not None and deal.closer is not None:
             closer = person(deal.closer, "deal")
-        else:
+        elif host_of[rid] is not None:
             closer = person(host_of[rid], "host")
+        else:
+            closer = person(named(rid), "audit")
         source = deal or (mine[-1] if mine else None)
         if source is not None and source.setter is not None:
             setter = person(source.setter, "deal")

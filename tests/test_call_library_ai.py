@@ -10,6 +10,7 @@ from app.services.call_library_ai import (
     _normalize_discovery_audit,
     _normalize_objection_handling_audit,
     _normalize_pitching_audit,
+    _normalize_prospect_questions,
     _normalize_report,
     clean_fathom_summary_text,
     generate_call_library_report,
@@ -236,3 +237,31 @@ class TestNormalizeReportHasNoCustomerResponse:
         )
         assert out["deal_outcome"]["cash_collected_on_call"] is False
         assert out["deal_outcome"]["amount"] is None
+
+
+def test_prospect_questions_are_normalized():
+    long_q = "How " + "very " * 80 + "long?"
+    out = _normalize_prospect_questions([
+        {"question": "  How long until   I see results? ", "quote": "so how\nfast", "answered_well": 1},
+        {"question": "how long until i see results?"},  # duplicate, case-insensitive
+        {"question": "Why?"},  # too short
+        "not a dict",
+        {"question": long_q},
+        {"question": "Is there a payment plan?", "quote": ""},
+        {"question": "Q3 question here"}, {"question": "Q4 question here"},
+        {"question": "Q5 question here"}, {"question": "Q6 question here"},
+        {"question": "Q7 question here"},
+    ])
+    assert len(out) == 6
+    assert out[0] == {"question": "How long until I see results?", "quote": "so how fast", "answered_well": True}
+    assert len(out[1]["question"]) == 200
+    assert out[2] == {"question": "Is there a payment plan?", "quote": None, "answered_well": False}
+    assert _normalize_prospect_questions("nope") == []
+
+
+def test_report_carries_prospect_questions_and_low_signal_drops_them():
+    raw = {"prospect_questions": [{"question": "Is there a payment plan?"}]}
+    assert _normalize_report(raw)["prospect_questions"][0]["question"] == "Is there a payment plan?"
+    assert _normalize_report({})["prospect_questions"] == []
+    raw["low_signal"] = True
+    assert _normalize_report(raw)["prospect_questions"] == []

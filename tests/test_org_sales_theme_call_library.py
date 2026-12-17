@@ -237,3 +237,117 @@ class TestWinWeightedValidation:
         cutoff = datetime.now(timezone.utc) - timedelta(days=120)
         row = self._row(distinct_client_count=1, closed_won_count=5)
         assert _is_validated_row(row, cutoff) is False
+
+
+class TestProspectQuestions:
+    """prospect_questions[] (call library prompt v2.1) feed kind="question" themes, which the
+    Sales Dashboard's Common questions card lists."""
+
+    def _report(self, objections=(), questions=()):
+        rj = _oha(list(objections))
+        rj["prospect_questions"] = list(questions)
+        return rj
+
+    def test_questions_alone_create_question_themes(self):
+        db = _FakeThemeDb()
+        row = SimpleNamespace(
+            org_id=uuid.uuid4(), status="complete", deal_closed=False,
+            report_json=self._report(questions=[
+                {"question": "How long until I see results?", "quote": "So how fast does this work?"},
+                {"question": "Do I need to be on calls every week?", "quote": None},
+            ]),
+        )
+        record_from_completed_call_library_report(db, row, uuid.uuid4())
+
+        assert len(db.added) == 2
+        assert {t.kind for t in db.added} == {"question"}
+        assert all(t.theme_key.startswith("q:") and len(t.theme_key) <= 32 for t in db.added)
+        first = next(t for t in db.added if t.label == "How long until I see results?")
+        assert first.sample_quotes == ["So how fast does this work?"]
+        second = next(t for t in db.added if t.label.startswith("Do I need"))
+        assert second.sample_quotes == ["Do I need to be on calls every week?"]
+
+    def test_same_question_from_two_clients_shares_one_row(self):
+        db = _FakeThemeDb()
+        org_id = uuid.uuid4()
+        for closed in (True, False):
+            row = SimpleNamespace(
+                org_id=org_id, status="complete", deal_closed=closed,
+                report_json=self._report(questions=[{"question": "How long until I see results?"}]),
+            )
+            record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert len(db.added) == 1
+        theme = db.added[0]
+        assert theme.occurrence_count == 2
+        assert theme.distinct_client_count == 2
+        assert theme.closed_won_count == 1
+
+    def test_question_never_merges_with_objection_of_same_words(self):
+        db = _FakeThemeDb()
+        text = "Is this too expensive for someone like me?"
+        row = SimpleNamespace(
+            org_id=uuid.uuid4(), status="complete", deal_closed=False,
+            report_json=self._report(
+                objections=[_objection(quote=text)],
+                questions=[{"question": text, "quote": text}],
+            ),
+        )
+        record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert sorted(t.kind for t in db.added) == ["objection", "question"]
+
+    def test_bad_question_items_are_skipped(self):
+        db = _FakeThemeDb()
+        row = SimpleNamespace(
+            org_id=uuid.uuid4(), status="complete", deal_closed=False,
+            report_json=self._report(questions=["not a dict", {"question": "Why?"}, {"question": ""}, {}]),
+        )
+        record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert db.added == []
+
+    def test_questions_not_a_list_and_no_audit_skips(self):
+        db = _FakeThemeDb()
+        row = SimpleNamespace(
+            org_id=uuid.uuid4(), status="complete", deal_closed=True,
+            report_json={"prospect_questions": "oops"},
+        )
+        record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert db.added == []
+
+    def test_question_label_keeps_first_wording(self):
+        db = _FakeThemeDb()
+        org_id = uuid.uuid4()
+        for q in ("How long until I see results?", "How long until I see results??"):
+            row = SimpleNamespace(
+                org_id=org_id, status="complete", deal_closed=False,
+                report_json=self._report(questions=[{"question": q}]),
+            )
+            record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert len(db.added) == 1
+        assert db.added[0].label == "How long until I see results?"
+
+    def test_question_theme_validates_without_a_won_deal(self):
+        cutoff = datetime.now(timezone.utc) - timedelta(days=120)
+        now = datetime.now(timezone.utc)
+        row = OrgSalesContentTheme(
+            id=uuid.uuid4(), org_id=uuid.uuid4(), theme_key="q:abc", source="sales_call",
+            kind="question", label="How long until I see results?", occurrence_count=3,
+            distinct_client_count=3, closed_won_count=0, contributing_client_ids=[],
+            sample_quotes=[], first_seen_at=now, last_seen_at=now,
+        )
+        assert _is_validated_row(row, cutoff) is True
+
+    def test_duplicates_in_one_report_and_unusable_objections(self):
+        db = _FakeThemeDb()
+        org_id = uuid.uuid4()
+        empty = _objection(quote="")
+        empty.update(objection_label="", summary="")
+        row = SimpleNamespace(
+            org_id=org_id, status="complete", deal_closed=False,
+            report_json=self._report(
+                objections=[empty, _objection(label="other", quote="Too pricey for me")],
+                questions=[{"question": "Is there a payment plan?"}, {"question": "Is there a payment plan?"}],
+            ),
+        )
+        record_from_completed_call_library_report(db, row, uuid.uuid4())
+        assert sorted(t.kind for t in db.added) == ["objection", "question"]
+        assert next(t for t in db.added if t.kind == "question").occurrence_count == 1
