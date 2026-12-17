@@ -31,6 +31,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.instagram_media import InstagramMedia
+from app.models.instagram_story import InstagramStory
 from app.models.onboarding_survey_response import OnboardingSurveyResponse
 
 # A new account with under HISTORY_WEEKS of posting gets the starter target.
@@ -218,6 +219,37 @@ def _weekly_posts(
         .scalar()
     )
     return weeks, _local_date(first, tz)
+
+
+def _weekly_stories(db: Session, org_id: uuid.UUID, tz, since_week: date, today: date) -> Dict[date, Dict[str, int]]:
+    """Story frames and their views per org-local week from `since_week` (captured stories only)."""
+    lo = datetime.combine(since_week - timedelta(days=1), datetime.min.time())
+    weeks: Dict[date, Dict[str, int]] = {}
+    for posted_at, views in db.query(InstagramStory.posted_at, InstagramStory.views).filter(
+        InstagramStory.org_id == org_id, InstagramStory.posted_at >= lo
+    ):
+        d = _local_date(posted_at, tz)
+        if d is None or d < since_week or d > today:
+            continue
+        w = weeks.setdefault(monday_of(d), {"stories": 0, "story_views": 0})
+        w["stories"] += 1
+        w["story_views"] += int(views or 0)
+    return weeks
+
+
+def content_data_available(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
+    """Whether the org has any synced posts / captured stories, and when story capture began."""
+    has_posts = (
+        db.query(InstagramMedia.id)
+        .filter(
+            InstagramMedia.org_id == org_id,
+            func.coalesce(func.upper(InstagramMedia.media_product_type), "") != "STORY",
+        )
+        .first()
+        is not None
+    )
+    first_story = db.query(func.min(InstagramStory.created_at)).filter(InstagramStory.org_id == org_id).scalar()
+    return {"posts": has_posts, "stories": first_story is not None, "stories_since": first_story}
 
 
 def _conversions(db: Session, org_id: uuid.UUID, start: date, end: date) -> Tuple[Dict[uuid.UUID, date], Set[uuid.UUID]]:
@@ -502,16 +534,21 @@ def mark_kpi_content_posted(db: Session, org_id: uuid.UUID, *, days: int = 35) -
 # ----- roadmap content model -------------------------------------------------------------
 
 HISTORY_DAYS = 180
-# Need this many organic clients (and this many clients overall for the organic share)
-# before the org's own ratios replace the starter estimate.
+# The org's own ratios need at least one organic client; under this many they are shown
+# as an early estimate (low_sample).
 MIN_HISTORY_CLIENTS = 5
 _RATE_CACHE_TTL_SEC = 600
 _rate_cache: Dict[Tuple[str, date], Tuple[float, Dict[str, Any]]] = {}
 
 
 def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> Dict[str, Any]:
-    """The org's own posts and views per organic client and organic share of new clients,
-    over the last HISTORY_DAYS. Each rate is None when there isn't enough history.
+    """The org's own content per organic client and organic share of new clients.
+
+    Posts and post views: the last HISTORY_DAYS. Stories and story views: from when story
+    capture began (at most HISTORY_DAYS back), over the organic clients of that same span,
+    so a short capture history isn't divided by six months of clients. viewsPerClient is
+    post views plus story views per client. A rate is None when the org has none of that
+    content or no organic clients; `available` says which content the org has at all.
     Cached per org and day for a few minutes: the roadmap reads it on every week switch."""
     import time
 
@@ -524,23 +561,45 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
 
     tz = org_tz(db, org_id)
     start = today - timedelta(days=HISTORY_DAYS - 1)
+    available = content_data_available(db, org_id)
     weeks, _first = _weekly_posts(db, org_id, tz, start, today)
     posts = sum(w["posts"] for w in weeks.values())
     views = sum(w["views"] for w in weeks.values())
 
     closed, paid = _conversions(db, org_id, start, today)
     total = len(closed)
-    organic = total - len(paid)
+    organic_dates = [d for cid, d in closed.items() if cid not in paid]
+    organic = len(organic_dates)
 
+    story_start = start
+    if available["stories_since"] is not None:
+        story_start = max(start, _local_date(available["stories_since"], tz) or start)
+    story_weeks = _weekly_stories(db, org_id, tz, monday_of(story_start), today) if available["stories"] else {}
+    stories = sum(w["stories"] for w in story_weeks.values())
+    story_views = sum(w["story_views"] for w in story_weeks.values())
+    story_organic = sum(1 for d in organic_dates if d >= story_start)
+
+    def per(n: float, clients: int, digits: int = 1) -> Optional[float]:
+        return round(n / clients, digits) if clients and n else None
+
+    post_vpc = per(views, organic, 0)
+    story_vpc = per(story_views, story_organic, 0)
     out: Dict[str, Any] = {
         "window_days": HISTORY_DAYS,
+        "available": {"posts": available["posts"], "stories": available["stories"]},
         "posts": posts,
         "views": views,
+        "stories": stories,
+        "story_views": story_views,
+        "stories_since": story_start if available["stories"] else None,
         "clients": total,
         "organic_clients": organic,
-        "organicPct": round(100.0 * organic / total, 1) if total >= MIN_HISTORY_CLIENTS and organic else None,
-        "postsPerClient": round(posts / organic, 1) if organic >= MIN_HISTORY_CLIENTS and posts else None,
-        "viewsPerClient": float(round(views / organic)) if organic >= MIN_HISTORY_CLIENTS and views else None,
+        "story_organic_clients": story_organic,
+        "low_sample": 0 < organic < MIN_HISTORY_CLIENTS,
+        "organicPct": round(100.0 * organic / total, 1) if total and organic else None,
+        "postsPerClient": per(posts, organic),
+        "storiesPerClient": per(stories, story_organic),
+        "viewsPerClient": float((post_vpc or 0) + (story_vpc or 0)) if (post_vpc or story_vpc) else None,
     }
     now = time.monotonic()
     # Drop expired entries so the cache stays bounded by the orgs active in the last TTL.
@@ -557,11 +616,22 @@ def resolve_content_rates(coach: Dict[str, float], history: Dict[str, Any]) -> D
 
     rates: Dict[str, float] = {}
     sources: Dict[str, str] = {}
+    available = history.get("available") or {}
+    # Content the org has none of gets no rate, even one the coach set: no expected numbers.
+    has = {
+        "postsPerClient": available.get("posts", False),
+        "storiesPerClient": available.get("stories", False),
+        "viewsPerClient": available.get("posts", False) or available.get("stories", False),
+    }
     for k in CONTENT_RATE_KEYS:
-        if coach.get(k):
+        if not has.get(k, True):
+            sources[k] = "no_data"
+        elif coach.get(k):
             rates[k], sources[k] = float(coach[k]), "coach"
         elif history.get(k):
             rates[k], sources[k] = float(history[k]), "history"
-        else:
+        elif k in STARTER_CONTENT_RATES:
             rates[k], sources[k] = float(STARTER_CONTENT_RATES[k]), "starter"
+        else:
+            sources[k] = "none"  # has the content, but no organic client yet to measure by
     return {"rates": rates, "sources": sources}

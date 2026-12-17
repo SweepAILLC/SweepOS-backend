@@ -303,6 +303,7 @@ def test_rate_cache_drops_expired_entries(monkeypatch):
     ca._rate_cache[("old-org", date(2026, 1, 1))] = (time.monotonic() - ca._RATE_CACHE_TTL_SEC - 1, {})
     monkeypatch.setattr(ca, "_weekly_posts", lambda *a, **k: ({}, None))
     monkeypatch.setattr(ca, "_conversions", lambda *a, **k: ({}, set()))
+    monkeypatch.setattr(ca, "content_data_available", lambda *a, **k: {"posts": False, "stories": False, "stories_since": None})
     import app.services.date_window as dw
 
     monkeypatch.setattr(dw, "org_tz", lambda *a, **k: __import__("zoneinfo").ZoneInfo("UTC"))
@@ -386,3 +387,39 @@ def test_endpoints_accept_start_and_end(db, monkeypatch):
     assert c.get("/instagram/content-attribution?end=nope").status_code == 400
     perf = c.get(f"/instagram/performance?start={week_ago}&end={today}").json()
     assert (perf["range_start"], perf["range_end"]) == (week_ago, today)
+
+
+def test_history_rates_are_per_org_and_split_story_window(monkeypatch):
+    """Posts over 180 days, stories only over their capture span; one organic client is
+    enough (flagged low_sample); views per client add post and story views."""
+    from datetime import datetime as _dt
+
+    ca._rate_cache.clear()
+    today = date(2026, 6, 1)
+    c1, c2, c3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setattr(ca, "_weekly_posts", lambda *a, **k: ({date(2026, 3, 2): {"posts": 12, "views": 6000}}, None))
+    monkeypatch.setattr(ca, "_weekly_stories", lambda *a, **k: {date(2026, 5, 25): {"stories": 20, "story_views": 1000}})
+    # Three organic clients; only one converts after story capture began (May 20).
+    monkeypatch.setattr(
+        ca, "_conversions",
+        lambda *a, **k: ({c1: date(2026, 3, 5), c2: date(2026, 4, 1), c3: date(2026, 5, 28)}, set()),
+    )
+    monkeypatch.setattr(
+        ca, "content_data_available",
+        lambda *a, **k: {"posts": True, "stories": True, "stories_since": _dt(2026, 5, 20, 9)},
+    )
+    import app.services.date_window as dw
+
+    monkeypatch.setattr(dw, "org_tz", lambda *a, **k: __import__("zoneinfo").ZoneInfo("UTC"))
+    h = ca.content_rates_from_history(None, uuid.uuid4(), today)
+    assert h["postsPerClient"] == 4.0  # 12 posts / 3 organic clients
+    assert h["storiesPerClient"] == 20.0  # 20 stories / 1 client since capture
+    assert h["viewsPerClient"] == 2000 + 1000  # post views per client + story views per client
+    assert h["low_sample"] is True and h["organicPct"] == 100.0
+
+    r = ca.resolve_content_rates({}, h)
+    assert r["sources"]["storiesPerClient"] == "history" and r["rates"]["postsPerClient"] == 4.0
+    # Without stories the org gets no stories rate, even from the coach.
+    r = ca.resolve_content_rates({"storiesPerClient": 9}, {**h, "available": {"posts": True, "stories": False}})
+    assert "storiesPerClient" not in r["rates"] and r["sources"]["storiesPerClient"] == "no_data"
+    ca._rate_cache.clear()

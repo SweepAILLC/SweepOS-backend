@@ -311,13 +311,23 @@ def build_view(
             content_history = ca.content_rates_from_history(db, org_id, today)
     except Exception as e:
         _log.warning("roadmap content history failed org=%s: %s", org_id, e)
-        content_history = {"window_days": ca.HISTORY_DAYS, "posts": 0, "views": 0, "clients": 0, "organic_clients": 0}
+        content_history = {
+            "window_days": ca.HISTORY_DAYS,
+            "available": {"posts": False, "stories": False},
+            "posts": 0,
+            "views": 0,
+            "stories": 0,
+            "story_views": 0,
+            "clients": 0,
+            "organic_clients": 0,
+        }
     for w in weeks:
         m = by_index.get(w["month_index"])
         month_rates = rm.effective_rates(roadmap.rates, m.rate_overrides if m else None)
         resolved = ca.resolve_content_rates(month_rates, content_history)
         c = rm.content_targets(w["targets"].get("closes"), resolved["rates"])
         w["targets"]["posts"] = c["posts"]
+        w["targets"]["stories"] = c["stories"]
         w["targets"]["views"] = c["views"]
 
     # Actuals.
@@ -337,12 +347,18 @@ def build_view(
     weekly_kpi = rm.sum_by_week(
         daily, ("calls_booked", "calls_taken", "closes", "qualified", "leads")
     )
-    # Instagram posts and views on posts published each week (org-local Monday weeks).
+    # Instagram posts and stories published each week (org-local Monday weeks). Views are
+    # post views plus story views on that week's posts and stories.
     weekly_content: Dict[date, Dict[str, Any]] = {}
     if actual_end >= start:
         try:
             with db.begin_nested():
-                weekly_content, _first = ca._weekly_posts(db, org_id, ca.org_tz_for(db, org_id), rm.monday_of(start), actual_end)
+                tz = ca.org_tz_for(db, org_id)
+                weekly_content, _first = ca._weekly_posts(db, org_id, tz, rm.monday_of(start), actual_end)
+                for wk_start, sw in ca._weekly_stories(db, org_id, tz, rm.monday_of(start), actual_end).items():
+                    row = weekly_content.setdefault(wk_start, {"posts": 0, "views": 0})
+                    row["stories"] = sw["stories"]
+                    row["views"] = row.get("views", 0) + sw["story_views"]
         except Exception as e:
             _log.warning("roadmap weekly content failed org=%s: %s", org_id, e)
             weekly_content = {}
@@ -411,6 +427,7 @@ def build_view(
         "qualified": sel_kpi.get("qualified", 0),
         "leads": sel_kpi.get("leads", 0),
         "posts": weekly_content.get(selected_start, {}).get("posts", 0),
+        "stories": weekly_content.get(selected_start, {}).get("stories", 0),
         "views": weekly_content.get(selected_start, {}).get("views", 0),
     }
 
@@ -418,7 +435,7 @@ def build_view(
     # week. The client sees progress build week by week and start over each month.
     month_weeks = [w for w in weeks if w["month_index"] == sel["month_index"]]
     mtd_weeks = [w for w in month_weeks if w["week_start"] <= selected_start]
-    count_keys = ("closes", "calls_taken", "calls_booked", "qualified", "leads", "posts", "views")
+    count_keys = ("closes", "calls_taken", "calls_booked", "qualified", "leads", "posts", "stories", "views")
 
     def _sum_targets(ws: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
         out: Dict[str, Optional[float]] = {}
@@ -431,7 +448,7 @@ def build_view(
 
     mtd_actuals: Dict[str, Any] = {"revenue_cents": sum(weekly_cash.get(w["week_start"], 0) for w in mtd_weeks)}
     for key in count_keys:
-        src = weekly_content if key in ("posts", "views") else weekly_kpi
+        src = weekly_content if key in ("posts", "stories", "views") else weekly_kpi
         mtd_actuals[key] = sum(src.get(w["week_start"], {}).get(key, 0) for w in mtd_weeks)
     month_to_date = {
         "weeks_in_month": len(month_weeks),
@@ -529,11 +546,13 @@ def build_view(
             "target_monthly_revenue_cents": roadmap.target_monthly_revenue_cents,
             "current_monthly_revenue_cents": pacing.get("run_rate_cents", 0),
             "required_inputs": required,
-            # Where the posts/views model's rates come from (coach, history or starter).
+            # Where the posts/stories/views model's rates come from (coach or the org's
+            # history), and which content the org has at all: rows without data are hidden.
             "content_model": {
                 "rates": final_content["rates"],
                 "sources": final_content["sources"],
                 "history": content_history,
+                "available": content_history.get("available") or {"posts": False, "stories": False},
             },
         },
         "pacing": pacing,

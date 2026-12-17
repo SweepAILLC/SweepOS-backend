@@ -432,37 +432,52 @@ def test_content_model_turns_new_clients_into_posts_and_views(db, world):
     from datetime import datetime as _dt
 
     from app.models.instagram_media import InstagramMedia
+    from app.models.instagram_story import InstagramStory
     from app.services import content_attribution as ca
 
     ca._rate_cache.clear()
     org, user, coach, base = _build(db, world)
-    # New account, no history: starter estimate, labelled as such.
+    # No posts or stories at all: no content rates and no expected numbers, even generic ones.
     v = coach.get(base).json()
     cm = v["header"]["content_model"]
-    assert set(cm["sources"].values()) == {"starter"}
+    assert cm["available"] == {"posts": False, "stories": False}
+    assert cm["sources"] == {
+        "organicPct": "starter", "postsPerClient": "no_data", "viewsPerClient": "no_data", "storiesPerClient": "no_data"
+    }
     req = v["header"]["required_inputs"]
-    # 25 new clients/month x 100% organic x 8 posts / 10K views each.
-    assert req["posts"] == 200.0 and req["views"] == 250_000
-    wk = v["week"]
-    assert wk["targets"]["posts"] is not None and wk["targets"]["views"] is not None
+    assert req["posts"] is None and req["views"] is None and req["stories"] is None
+    assert v["week"]["targets"]["posts"] is None and v["week"]["targets"]["stories"] is None
 
-    # Coach sets the content rates: they win, and the targets follow.
+    # A coach rate still prints nothing while the org has no content of that kind.
     ca._rate_cache.clear()
-    r = coach.put(base, json={"rates": {**v["roadmap"]["rates"], "postsPerClient": 4, "viewsPerClient": 2000, "organicPct": 50}})
-    assert r.status_code == 200, r.text
-    v = r.json()
-    assert v["header"]["content_model"]["sources"] == {"organicPct": "coach", "postsPerClient": "coach", "viewsPerClient": "coach"}
+    rates = {**v["roadmap"]["rates"], "postsPerClient": 4, "viewsPerClient": 2000, "storiesPerClient": 10, "organicPct": 50}
+    v = coach.put(base, json={"rates": rates}).json()
+    assert v["header"]["required_inputs"]["posts"] is None and v["header"]["required_inputs"]["stories"] is None
+
+    # A post arrives: posts and views targets appear from the coach's rates; stories stay hidden.
+    day = date.fromisoformat(v["week"]["week_start"])
+    at = _dt.combine(max(day, START), _dt.min.time())
+    db.add(InstagramMedia(org_id=org.id, ig_media_id="cm1", posted_at=at, views=1234, metrics_settled=True))
+    db.flush()
+    ca._rate_cache.clear()
+    v = coach.get(base).json()
+    assert v["header"]["content_model"]["sources"] == {
+        "organicPct": "coach", "postsPerClient": "coach", "viewsPerClient": "coach", "storiesPerClient": "no_data"
+    }
     assert v["header"]["required_inputs"]["posts"] == 50.0  # 25 x 50% x 4
     assert v["header"]["required_inputs"]["views"] == 25_000
+    assert v["header"]["required_inputs"]["stories"] is None
 
-    # Posts in the selected week show up as actuals and month to date.
-    day = date.fromisoformat(v["week"]["week_start"])
-    db.add(InstagramMedia(org_id=org.id, ig_media_id="cm1", posted_at=_dt.combine(max(day, START), _dt.min.time()), views=1234, metrics_settled=True))
+    # A story arrives: its target appears and its views join the post views.
+    db.add(InstagramStory(org_id=org.id, ig_media_id="st1", posted_at=at, views=300, insights_status="ok"))
     db.flush()
-    w = coach.get(f"{base}?week={v['week']['week_start']}").json()["week"]
-    assert w["actuals"]["posts"] == 1 and w["actuals"]["views"] == 1234
-    assert w["month_to_date"]["actuals"]["posts"] >= 1
-    assert w["month_to_date"]["month_targets"]["posts"] is not None
+    ca._rate_cache.clear()
+    v = coach.get(f"{base}?week={day.isoformat()}").json()
+    assert v["header"]["required_inputs"]["stories"] == 125.0  # 25 x 50% x 10
+    w = v["week"]
+    assert w["actuals"]["posts"] == 1 and w["actuals"]["stories"] == 1 and w["actuals"]["views"] == 1234 + 300
+    assert w["month_to_date"]["actuals"]["stories"] >= 1
+    assert w["month_to_date"]["month_targets"]["stories"] is not None
 
 
 def test_roadmap_still_loads_when_content_data_fails(db, world, monkeypatch):
@@ -479,7 +494,9 @@ def test_roadmap_still_loads_when_content_data_fails(db, world, monkeypatch):
     r = coach.get(base)
     assert r.status_code == 200, r.text
     v = r.json()
-    assert set(v["header"]["content_model"]["sources"].values()) == {"starter"}
+    # Unknown content: nothing expected is printed, and the roadmap still loads.
+    assert v["header"]["content_model"]["available"] == {"posts": False, "stories": False}
+    assert v["header"]["required_inputs"]["posts"] is None
     assert v["week"]["actuals"]["posts"] == 0
 
 

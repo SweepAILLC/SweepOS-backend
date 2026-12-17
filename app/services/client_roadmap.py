@@ -41,11 +41,14 @@ RATE_KEYS = (
 CONTENT_RATE_KEYS = (
     "organicPct",  # share of new clients that come from organic content
     "postsPerClient",  # posts per organic client
-    "viewsPerClient",  # views per organic client
+    "viewsPerClient",  # post + story views per organic client
+    "storiesPerClient",  # story frames per organic client
 )
 PERCENT_RATE_KEYS = RATE_KEYS + ("organicPct",)
-# Starter estimates for accounts with too little history, shown as estimates.
-STARTER_CONTENT_RATES = {"organicPct": 100.0, "postsPerClient": 8.0, "viewsPerClient": 10_000.0}
+# Posts, views and stories per client come only from the coach or the org's own history:
+# no generic estimate. Only the organic share has a default (every client organic) for
+# an org with no clients yet.
+STARTER_CONTENT_RATES = {"organicPct": 100.0}
 
 # Keys from the earlier funnel-specific model, read as their generic equivalent.
 LEGACY_RATE_ALIASES = {
@@ -295,16 +298,19 @@ def weekly_targets(
 
 
 def content_targets(closes: Optional[float], content_rates: Dict[str, float]) -> Dict[str, Optional[float]]:
-    """Posts and views needed for `closes` new clients: the organic share of them, times
-    posts / views per organic client. A straight-line estimate."""
+    """Posts, stories and views needed for `closes` new clients: the organic share of
+    them, times posts / stories / views per organic client. A straight-line estimate;
+    a rate the org has none of gives None (nothing to show)."""
     if closes is None:
-        return {"organic_clients": None, "posts": None, "views": None}
+        return {"organic_clients": None, "posts": None, "stories": None, "views": None}
     organic = closes * content_rates.get("organicPct", 100.0) / 100.0
     ppc = content_rates.get("postsPerClient")
+    spc = content_rates.get("storiesPerClient")
     vpc = content_rates.get("viewsPerClient")
     return {
         "organic_clients": _r1(organic),
         "posts": _r1(organic * ppc) if ppc else None,
+        "stories": _r1(organic * spc) if spc else None,
         "views": int(round(organic * vpc)) if vpc else None,
     }
 

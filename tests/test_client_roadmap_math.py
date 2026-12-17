@@ -264,9 +264,13 @@ def test_replan_before_start_sets_everything_after_end_changes_nothing():
 
 
 def test_content_targets_follow_new_clients():
-    c = rm.content_targets(10, {"organicPct": 50, "postsPerClient": 6, "viewsPerClient": 4000})
-    assert c == {"organic_clients": 5.0, "posts": 30.0, "views": 20000}
+    c = rm.content_targets(10, {"organicPct": 50, "postsPerClient": 6, "viewsPerClient": 4000, "storiesPerClient": 12})
+    assert c == {"organic_clients": 5.0, "posts": 30.0, "stories": 60.0, "views": 20000}
     assert rm.content_targets(None, rm.STARTER_CONTENT_RATES)["posts"] is None
+    # No rate for a kind of content: no expected number for it.
+    assert rm.content_targets(10, rm.STARTER_CONTENT_RATES) == {
+        "organic_clients": 10.0, "posts": None, "stories": None, "views": None
+    }
     # Content keys pass through effective_rates and month overrides win.
     r = rm.effective_rates({"postsPerClient": 6, "closePct": 20}, {"postsPerClient": 9})
     assert r == {"postsPerClient": 9.0, "closePct": 20.0}
