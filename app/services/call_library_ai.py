@@ -253,7 +253,9 @@ JSON keys (omit sections with no evidence — do NOT invent empty audits):
   handled_well, summary, quote). Omit if no objections occurred.
 - prospect_questions[]: {{question, quote, answered_well(bool)}} — questions the PROSPECT (the
   person being sold to, NOT call_context.salesperson) asked the salesperson about the offer,
-  process, price, results, time needed or logistics. question = a short neutral rewording
+  process, price, results, time needed or logistics. Go through every line the prospect spoke
+  that asks something ("what do you provide?", "do you have a payment plan?") and keep each one
+  about the salesperson's offer, program or way of working. question = a short neutral rewording
   (e.g. "How long until I see results?", "Is there a payment plan?", "How many calls a week?").
   quote = the prospect's exact words, from a line the prospect spoke. NEVER the salesperson's
   own discovery questions ("Why did you book this call?", "What are your goals?"), never
