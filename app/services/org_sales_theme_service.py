@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -250,10 +250,13 @@ def record_from_completed_call_library_report(
     ensure_org_sales_content_themes_table(db)
 
     oha = row.report_json.get("objection_handling_audit")
-    if not isinstance(oha, dict):
-        return
-    objections = oha.get("objections")
-    if not isinstance(objections, list) or not objections:
+    objections = oha.get("objections") if isinstance(oha, dict) else None
+    if not isinstance(objections, list):
+        objections = []
+    questions = row.report_json.get("prospect_questions")
+    if not isinstance(questions, list):
+        questions = []
+    if not objections and not questions:
         return
 
     org_id = row.org_id
@@ -263,25 +266,44 @@ def record_from_completed_call_library_report(
     max_clients = int(getattr(settings, "ORG_SALES_THEME_MAX_CONTRIBUTING_CLIENTS", 500) or 500)
     max_samples = int(getattr(settings, "ORG_SALES_THEME_MAX_SAMPLE_QUOTES", 8) or 8)
 
-    # JEV_OBJECTIONS_MODE=on: objections Jev places in a category share one "cat:<category>"
-    # theme; the rest keep the word-hash key (objection_jev.py).
-    from app.services.objection_jev import themes_for_report
+    # (theme_key, label, kind, quote, prefer_quote)
+    contributions: List[Tuple[str, str, str, str, bool]] = []
 
-    jev_themes = themes_for_report(db, row, client_id)
-    dict_items = [item for item in objections if isinstance(item, dict)]
+    if objections:
+        # JEV_OBJECTIONS_MODE=on: objections Jev places in a category share one "cat:<category>"
+        # theme; the rest keep the word-hash key (objection_jev.py).
+        from app.services.objection_jev import themes_for_report
+
+        jev_themes = themes_for_report(db, row, client_id)
+        dict_items = [item for item in objections if isinstance(item, dict)]
+        for idx, item in enumerate(dict_items):
+            parsed = (jev_themes[idx] if idx < len(jev_themes) else None) or theme_key_and_label_from_clip(
+                {
+                    "quote": item.get("quote") or item.get("surface_quote"),
+                    "label": item.get("objection_label"),
+                    "rationale": item.get("summary"),
+                }
+            )
+            if not parsed:
+                continue
+            quote = str(item.get("quote") or item.get("surface_quote") or parsed[1] or "")
+            # Prefer the quote from an occurrence the LLM marked handled_well: that's the
+            # proven-to-convert framing, not just evidence the objection exists.
+            contributions.append((parsed[0], parsed[1], "objection", quote, bool(item.get("handled_well"))))
+
+    # Questions the prospect asked (prompt v2.1+). Keyed on the short neutral question, under
+    # a "q:" prefix so a question never merges with an objection that hashes the same.
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        parsed = theme_key_and_label_from_phrase(str(item.get("question") or ""))
+        if not parsed or len(parsed[1]) < 8:
+            continue
+        quote = str(item.get("quote") or parsed[1])
+        contributions.append(("q:" + parsed[0], parsed[1], "question", quote, False))
 
     seen_keys: Set[str] = set()
-    for idx, item in enumerate(dict_items):
-        parsed = (jev_themes[idx] if idx < len(jev_themes) else None) or theme_key_and_label_from_clip(
-            {
-                "quote": item.get("quote") or item.get("surface_quote"),
-                "label": item.get("objection_label"),
-                "rationale": item.get("summary"),
-            }
-        )
-        if not parsed:
-            continue
-        theme_key, label = parsed
+    for theme_key, label, kind, quote, prefer_quote in contributions:
         if theme_key in seen_keys:
             continue
         seen_keys.add(theme_key)
@@ -301,7 +323,7 @@ def record_from_completed_call_library_report(
                 org_id=org_id,
                 theme_key=theme_key,
                 source="sales_call",
-                kind="objection",
+                kind=kind,
                 label=label[:220] if label else None,
                 occurrence_count=0,
                 distinct_client_count=0,
@@ -318,7 +340,7 @@ def record_from_completed_call_library_report(
         existing.last_seen_at = now
         if deal_closed:
             existing.closed_won_count = int(existing.closed_won_count or 0) + 1
-        if label and (not existing.label or len(label) > len(existing.label or "")):
+        if kind == "objection" and label and (not existing.label or len(label) > len(existing.label or "")):
             existing.label = label[:220]
 
         ids: List[str] = list(existing.contributing_client_ids or [])
@@ -330,14 +352,12 @@ def record_from_completed_call_library_report(
         existing.contributing_client_ids = ids
         existing.distinct_client_count = len(set(ids))
 
-        # Prefer the quote from an occurrence the LLM marked handled_well — that's the
-        # proven-to-convert framing, not just evidence the objection exists.
         samples: List[str] = list(existing.sample_quotes or [])
         if not isinstance(samples, list):
             samples = []
         samples = [str(s) for s in samples if s]
-        qsnippet = str(item.get("quote") or item.get("surface_quote") or label or "")[:400]
-        if qsnippet and bool(item.get("handled_well")):
+        qsnippet = quote[:400]
+        if qsnippet and prefer_quote:
             samples = [qsnippet] + [s for s in samples if s != qsnippet]
         elif qsnippet and qsnippet not in samples and len(samples) < max_samples:
             samples.append(qsnippet)
@@ -357,8 +377,9 @@ def _is_validated_row(row: OrgSalesContentTheme, cutoff: datetime) -> bool:
     min_o = int(getattr(settings, "ORG_SALES_THEME_MIN_OCCURRENCES", 3) or 3)
     if row.distinct_client_count < min_c or row.occurrence_count < min_o:
         return False
-    if getattr(row, "source", "check_in") == "sales_call":
+    if getattr(row, "source", "check_in") == "sales_call" and getattr(row, "kind", None) != "question":
         # An objection pattern that never appears on a won deal isn't "proven," just common.
+        # A question is worth answering in content whether or not the deal closed.
         return int(getattr(row, "closed_won_count", 0) or 0) >= 1
     return True
 

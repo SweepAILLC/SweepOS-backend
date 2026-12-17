@@ -10,6 +10,7 @@ from app.services.call_library_ai import (
     _normalize_discovery_audit,
     _normalize_objection_handling_audit,
     _normalize_pitching_audit,
+    _normalize_prospect_questions,
     _normalize_report,
     clean_fathom_summary_text,
     generate_call_library_report,
@@ -31,16 +32,20 @@ class TestBuildLibraryUserPayload:
         payload = _build_library_user_payload("short summary", long_transcript)
         assert len(payload) < len(long_transcript)
 
-    def test_rich_summary_further_caps_transcript(self):
+    def test_rich_summary_keeps_the_whole_capped_transcript(self):
         rich_summary = "x" * 5000
         long_transcript = "y " * 30_000
         with patch("app.services.call_library_ai.settings") as mock_settings:
             mock_settings.CALL_LIBRARY_MAX_SUMMARY_CHARS = 6000
-            mock_settings.CALL_LIBRARY_MAX_TRANSCRIPT_CHARS = 12000
+            mock_settings.CALL_LIBRARY_MAX_TRANSCRIPT_CHARS = 30000
             payload = _build_library_user_payload(rich_summary, long_transcript)
-        # Transcript section should be capped below full 12k when summary is substantive
         transcript_part = payload.split("TRANSCRIPT:\n", 1)[-1]
-        assert len(transcript_part) <= 8003  # 8000 + possible ellipsis
+        assert 29_000 < len(transcript_part) <= 30_000
+
+    def test_stored_transcript_fits_whole_by_default(self):
+        transcript = "Prospect: Do you have a payment plan? " * 630  # ~24k, the ingest cap
+        payload = _build_library_user_payload("s" * 2000, transcript)
+        assert payload.endswith(transcript.strip())
 
 
 class TestGenerateCallLibraryReportGuards:
@@ -236,3 +241,32 @@ class TestNormalizeReportHasNoCustomerResponse:
         )
         assert out["deal_outcome"]["cash_collected_on_call"] is False
         assert out["deal_outcome"]["amount"] is None
+
+
+def test_prospect_questions_are_normalized():
+    long_q = "How " + "very " * 80 + "long?"
+    out = _normalize_prospect_questions([
+        {"question": "  How long until   I see results? ", "quote": "so how\nfast", "answered_well": 1},
+        {"question": "how long until i see results?", "quote": "again"},  # duplicate, case-insensitive
+        {"question": "Why?", "quote": "why"},  # too short
+        "not a dict",
+        {"question": "Is there a payment plan?", "quote": ""},  # no evidence
+        {"question": "Is there a discount?"},  # no evidence
+        {"question": long_q, "quote": "x"},
+        {"question": "Q3 question here", "quote": "q"}, {"question": "Q4 question here", "quote": "q"},
+        {"question": "Q5 question here", "quote": "q"}, {"question": "Q6 question here", "quote": "q"},
+        {"question": "Q7 question here", "quote": "q"},
+    ])
+    assert len(out) == 6
+    assert out[0] == {"question": "How long until I see results?", "quote": "so how fast", "answered_well": True}
+    assert len(out[1]["question"]) == 200 and out[1]["answered_well"] is False
+    assert out[2]["question"] == "Q3 question here"
+    assert _normalize_prospect_questions("nope") == []
+
+
+def test_report_carries_prospect_questions_and_low_signal_drops_them():
+    raw = {"prospect_questions": [{"question": "Is there a payment plan?", "quote": "Can I split it?"}]}
+    assert _normalize_report(raw)["prospect_questions"][0]["question"] == "Is there a payment plan?"
+    assert _normalize_report({})["prospect_questions"] == []
+    raw["low_signal"] = True
+    assert _normalize_report(raw)["prospect_questions"] == []

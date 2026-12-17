@@ -27,8 +27,8 @@ from app.services.llm_client import chat_json, llm_available, truncate_for_token
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION_STAGE_B = "v2.0-jevB"  # scores fixed by Jev (call_library_jev.py), narrative only
-PROMPT_VERSION = "v2.0"  # combined per-section narrative+score, cash_collected_on_call, no customer_response
+PROMPT_VERSION_STAGE_B = "v2.1-jevB"  # scores fixed by Jev (call_library_jev.py), narrative only
+PROMPT_VERSION = "v2.1"  # v2.0 + prospect_questions[] (questions the prospect asked)
 # Both prompts in this file produce a structured coaching-audit report for the
 # coach/org, never shown to the client — exempt from LLM.md's "generative calls"
 # persona requirement.
@@ -251,6 +251,15 @@ JSON keys (omit sections with no evidence — do NOT invent empty audits):
   analysis covering all 4 aggregate dims; objections[] stays a real per-objection list (label,
   classification, fear_addressed_first, sop_path_followed, steps_hit[], steps_missed[],
   handled_well, summary, quote). Omit if no objections occurred.
+- prospect_questions[]: {{question, quote, answered_well(bool)}} — questions the PROSPECT (the
+  person being sold to, NOT call_context.salesperson) asked the salesperson about the offer,
+  process, price, results, time needed or logistics. Go through every line the prospect spoke
+  that asks something ("what do you provide?", "do you have a payment plan?") and keep each one
+  about the salesperson's offer, program or way of working. question = a short neutral rewording
+  (e.g. "How long until I see results?", "Is there a payment plan?", "How many calls a week?").
+  quote = the prospect's exact words, from a line the prospect spoke. NEVER the salesperson's
+  own discovery questions ("Why did you book this call?", "What are your goals?"), never
+  objections (those go in objections[]), never small talk. 0-6; [] if the prospect asked none.
 - strengths[] / weaknesses[]: {{title, detail, timestamp, quote}} — 0-4 each; [] if none.
   IF cash was NOT collected on this call (deal_outcome.cash_collected_on_call = false), the
   top 1-2 weaknesses MUST directly diagnose WHY the call didn't end in collected cash — a
@@ -289,14 +298,13 @@ RULES:
 
 
 def _build_library_user_payload(summary: str, transcript: str) -> str:
-    """Smaller, cost-efficient input: rich summary + capped transcript (not full 40k dump)."""
+    """Summary + transcript, each capped. The transcript is not cut further when a summary
+    exists: the end of a call (prospect questions, late objections, the close) is often
+    missing from the summary."""
     max_sum = int(getattr(settings, "CALL_LIBRARY_MAX_SUMMARY_CHARS", 6000) or 6000)
-    max_tr = int(getattr(settings, "CALL_LIBRARY_MAX_TRANSCRIPT_CHARS", 12000) or 12000)
+    max_tr = int(getattr(settings, "CALL_LIBRARY_MAX_TRANSCRIPT_CHARS", 30000) or 30000)
     s = truncate_for_tokens(summary.strip(), max_sum) if summary else ""
     t = truncate_for_tokens(transcript.strip(), max_tr) if transcript else ""
-    # When Fathom summary is substantive, trim transcript further to save tokens.
-    if len(s) >= 400 and t:
-        t = truncate_for_tokens(t, min(max_tr, 8000))
     parts: list[str] = []
     if s:
         parts.append(f"SUMMARY:\n{s}")
@@ -757,6 +765,32 @@ def _normalize_objection_handling_audit(raw: Any) -> Dict[str, Any]:
     return out
 
 
+def _normalize_prospect_questions(items: Any) -> List[Dict[str, Any]]:
+    """Questions the prospect asked on the call: [{question, quote, answered_well}], at most 6,
+    each with the prospect's quote."""
+    if not isinstance(items, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in items:
+        if len(out) >= 6:
+            break
+        if not isinstance(item, dict):
+            continue
+        question = " ".join(str(item.get("question") or "").split())[:200]
+        # The prospect's own words are the evidence; a question without them is dropped.
+        quote = " ".join(str(item.get("quote") or "").split())[:400]
+        if len(question) < 8 or not quote or question.lower() in seen:
+            continue
+        seen.add(question.lower())
+        out.append({
+            "question": question,
+            "quote": quote,
+            "answered_well": bool(item.get("answered_well")),
+        })
+    return out
+
+
 def _normalize_report(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and normalize the LLM output into a safe shape."""
     out: Dict[str, Any] = {
@@ -770,6 +804,7 @@ def _normalize_report(raw: Dict[str, Any]) -> Dict[str, Any]:
         "discovery_audit": _empty_discovery_audit(),
         "pitching_audit": _empty_pitching_audit(),
         "objection_handling_audit": _empty_objection_handling_audit(),
+        "prospect_questions": _normalize_prospect_questions(raw.get("prospect_questions")),
         "strengths": [],
         "weaknesses": [],
         "overall_impression": "",
@@ -840,6 +875,7 @@ def _normalize_report(raw: Dict[str, Any]) -> Dict[str, Any]:
         out["discovery_audit"] = _empty_discovery_audit()
         out["pitching_audit"] = _empty_pitching_audit()
         out["objection_handling_audit"] = _empty_objection_handling_audit()
+        out["prospect_questions"] = []
         out["strengths"] = []
         out["weaknesses"] = []
         out["overall_impression"] = ""
