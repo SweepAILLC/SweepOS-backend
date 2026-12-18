@@ -348,7 +348,11 @@ def build_view(
         daily, ("calls_booked", "calls_taken", "closes", "qualified", "leads")
     )
     # Instagram posts and stories published each week (org-local Monday weeks). Views are
-    # post views plus story views on that week's posts and stories.
+    # post views, plus story views only when the views target counts them too: a target
+    # built from post views alone measured against post + story views would look ahead.
+    final_rates = rm.effective_rates(roadmap.rates, by_index[n].rate_overrides if n in by_index else None)
+    final_content = ca.resolve_content_rates(final_rates, content_history)
+    views_basis = ca.views_basis(final_content, content_history)
     weekly_content: Dict[date, Dict[str, Any]] = {}
     if actual_end >= start:
         try:
@@ -358,7 +362,8 @@ def build_view(
                 for wk_start, sw in ca._weekly_stories(db, org_id, tz, rm.monday_of(start), actual_end).items():
                     row = weekly_content.setdefault(wk_start, {"posts": 0, "views": 0})
                     row["stories"] = sw["stories"]
-                    row["views"] = row.get("views", 0) + sw["story_views"]
+                    if views_basis == "posts_and_stories":
+                        row["views"] = row.get("views", 0) + sw["story_views"]
         except Exception as e:
             _log.warning("roadmap weekly content failed org=%s: %s", org_id, e)
             weekly_content = {}
@@ -513,8 +518,6 @@ def build_view(
         for w in trend_weeks
     ]
 
-    final_rates = rm.effective_rates(roadmap.rates, by_index[n].rate_overrides if n in by_index else None)
-    final_content = ca.resolve_content_rates(final_rates, content_history)
     required = rm.required_monthly_inputs(
         target_cents=roadmap.target_monthly_revenue_cents or 0,
         aov_cents=roadmap.aov_cents or 0,
@@ -553,6 +556,8 @@ def build_view(
                 "sources": final_content["sources"],
                 "history": content_history,
                 "available": content_history.get("available") or {"posts": False, "stories": False},
+                # What the Views target and actuals count: "posts" or "posts_and_stories".
+                "views_basis": views_basis,
             },
         },
         "pacing": pacing,

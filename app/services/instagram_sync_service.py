@@ -11,8 +11,9 @@ import logging
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -459,19 +460,31 @@ def sync_instagram_for_org(
 
     A Postgres advisory lock on its own connection: the sync commits several times, so a
     transaction-scoped lock would not cover it. A second caller returns at once."""
+    with org_sync_lock(db, org_id) as acquired:
+        if not acquired:
+            logger.info("instagram sync already running org=%s; skipped", org_id)
+            return {"skipped": True, "reason": "sync_already_running"}
+        return _sync_instagram_for_org(db, org_id, full=full)
+
+
+@contextmanager
+def org_sync_lock(db: Session, org_id: uuid.UUID) -> Iterator[bool]:
+    """Yield True while holding the org's Instagram advisory lock, False if another sync or
+    story capture holds it. Session-level on its own connection, so it survives commits."""
     from sqlalchemy import text
 
     bind = db.get_bind()
     engine = getattr(bind, "engine", bind)
     if engine.dialect.name != "postgresql":
-        return _sync_instagram_for_org(db, org_id, full=full)
+        yield True
+        return
     key = _sync_lock_key(org_id)
     with engine.connect() as lock_conn:
         if not lock_conn.execute(text("select pg_try_advisory_lock(:k)"), {"k": key}).scalar():
-            logger.info("instagram sync already running org=%s; skipped", org_id)
-            return {"skipped": True, "reason": "sync_already_running"}
+            yield False
+            return
         try:
-            return _sync_instagram_for_org(db, org_id, full=full)
+            yield True
         finally:
             try:
                 lock_conn.execute(text("select pg_advisory_unlock(:k)"), {"k": key})
@@ -1051,9 +1064,17 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         for t in db.query(OAuthToken).filter(OAuthToken.provider == OAuthProvider.INSTAGRAM).all()
         if t.org_id not in login_orgs
     ]
-    # Oldest first, so a run that stops early (time budget, job timeout) never starves the
-    # same orgs; the next hourly run continues where this one left off.
+    # Due orgs oldest first, so a run that stops early (time budget, job timeout) never
+    # starves the same orgs. Orgs already synced today only get a story read and new-post
+    # check, which does not move last_sync_at: rotate them each 15-minute pass instead, so
+    # no org is always last and always cut off by the budget.
     tokens.sort(key=lambda t: t.last_sync_at or datetime.min)
+    due = [t for t in tokens if not (t.last_sync_at and t.last_sync_at > cutoff)]
+    fresh_tokens = sorted((t for t in tokens if t.last_sync_at and t.last_sync_at > cutoff), key=lambda t: str(t.org_id))
+    if fresh_tokens:
+        shift = int(time.time() // 900) % len(fresh_tokens)
+        fresh_tokens = fresh_tokens[shift:] + fresh_tokens[:shift]
+    tokens = due + fresh_tokens
     run_started = time.monotonic()
     job_timeout = max(900, int(getattr(settings, "INSTAGRAM_SYNC_BUDGET_SEC", 90) or 90) * 20)
     run_budget = job_timeout - 2 * int(getattr(settings, "INSTAGRAM_SYNC_BUDGET_SEC", 90) or 90)
@@ -1109,8 +1130,11 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
             try:
                 from app.services.instagram_story_service import capture_stories_for_org
 
-                if capture_stories_for_org(db, tok.org_id).get("listed"):
-                    stories_captured += 1
+                # Same per-org lock as a sync: a manual sync capturing the same stories at
+                # once would collide on the unique key and lose this pass's insights.
+                with org_sync_lock(db, tok.org_id) as acquired:
+                    if acquired and capture_stories_for_org(db, tok.org_id).get("listed"):
+                        stories_captured += 1
             except ComposioAuthError as e:
                 logger.info("instagram story capture needs reconnect org=%s: %s", tok.org_id, e)
             except Exception:
