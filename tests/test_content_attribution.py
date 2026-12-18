@@ -423,3 +423,48 @@ def test_history_rates_are_per_org_and_split_story_window(monkeypatch):
     r = ca.resolve_content_rates({"storiesPerClient": 9}, {**h, "available": {"posts": True, "stories": False}})
     assert "storiesPerClient" not in r["rates"] and r["sources"]["storiesPerClient"] == "no_data"
     ca._rate_cache.clear()
+
+
+def test_story_rates_flag_their_own_small_sample(monkeypatch):
+    """Twelve organic clients in 180 days but only one since story capture began: the
+    stories rate is an early estimate even though the post rate is not."""
+    from datetime import datetime as _dt
+
+    ca._rate_cache.clear()
+    today = date(2026, 6, 1)
+    clients = {uuid.uuid4(): date(2026, 3, 1) + timedelta(days=i) for i in range(11)}
+    clients[uuid.uuid4()] = date(2026, 5, 29)
+    monkeypatch.setattr(ca, "_weekly_posts", lambda *a, **k: ({date(2026, 3, 2): {"posts": 24, "views": 12000}}, None))
+    seen = {}
+
+    def weekly_stories(_db, _org, _tz, since, _today):
+        seen["since"] = since
+        return {date(2026, 5, 25): {"stories": 40, "story_views": 6000}}
+
+    monkeypatch.setattr(ca, "_weekly_stories", weekly_stories)
+    monkeypatch.setattr(ca, "_conversions", lambda *a, **k: (clients, set()))
+    monkeypatch.setattr(
+        ca, "content_data_available",
+        lambda *a, **k: {"posts": True, "stories": True, "stories_since": _dt(2026, 5, 27, 9)},
+    )
+    import app.services.date_window as dw
+
+    monkeypatch.setattr(dw, "org_tz", lambda *a, **k: __import__("zoneinfo").ZoneInfo("UTC"))
+    h = ca.content_rates_from_history(None, uuid.uuid4(), today)
+    assert h["low_sample"] is False and h["story_low_sample"] is True
+    assert h["story_organic_clients"] == 1 and h["views_include_stories"] is True
+    # Stories are read from the capture day itself (a Wednesday), not its Monday.
+    assert seen["since"] == date(2026, 5, 27)
+
+    # No organic client since capture: no story views per client, so views are posts-only.
+    clients.pop(next(k for k, d in clients.items() if d == date(2026, 5, 29)))
+    ca._rate_cache.clear()
+    h = ca.content_rates_from_history(None, uuid.uuid4(), today)
+    assert h["storiesPerClient"] is None and h["views_include_stories"] is False
+    assert h["story_low_sample"] is False
+    r = ca.resolve_content_rates({}, h)
+    assert ca.views_basis(r, h) == "posts"
+    assert ca.views_basis(ca.resolve_content_rates({"viewsPerClient": 900}, h), h) == "posts_and_stories"
+    no_stories = {**h, "available": {"posts": True, "stories": False}}
+    assert ca.views_basis(ca.resolve_content_rates({}, no_stories), no_stories) == "posts"
+    ca._rate_cache.clear()

@@ -401,13 +401,20 @@ def build_story_attribution(
         d = ca._local_date(posted_at, tz)
         if d is None or d < start_week or d > end:
             continue
-        w = by_week.setdefault(ca.monday_of(d), {"stories": 0, "views": 0, "replies": 0})
+        w = by_week.setdefault(ca.monday_of(d), {"stories": 0, "views": 0, "replies": 0, "replies_unknown": 0})
         w["stories"] += 1
         w["views"] += int(views or 0)
-        w["replies"] += int(replies or 0)
+        # Meta withholds values under 5: an unread reply count is unknown, not zero.
+        if replies is None:
+            w["replies_unknown"] += 1
+        else:
+            w["replies"] += int(replies)
     clients, cash = ca._organic_clients_and_cash(db, org_id, start_week, end)
 
     capture_week = ca.monday_of(captured_from) if captured_from else None
+    # Capture usually begins mid-week: that week holds only part of its stories, so it is
+    # shown but kept out of the correlation like the weeks before it.
+    partial_week = capture_week if captured_from and captured_from != capture_week else None
     weeks: List[Dict[str, Any]] = []
     wk = start_week
     while wk <= current_week:
@@ -417,23 +424,31 @@ def build_story_attribution(
                 "week_start": wk,
                 "stories": s.get("stories", 0),
                 "story_views": s.get("views", 0),
+                # Replies read from Meta; frames whose replies Meta withheld are counted in
+                # story_replies_unknown, so the true number is at least story_replies.
                 "story_replies": s.get("replies", 0),
+                "story_replies_unknown": s.get("replies_unknown", 0),
                 "organic_clients": clients.get(wk, 0),
                 "new_client_cash_cents": cash.get(wk, 0),
                 "in_progress": wk == live_week,
                 # Stories were not being captured yet: no data, not zero stories.
                 "before_capture": capture_week is None or wk < capture_week,
+                "partial_capture": wk == partial_week,
             }
         )
         wk += timedelta(weeks=1)
 
-    done = [w for w in weeks if not w["in_progress"] and not w["before_capture"]]
+    done = [w for w in weeks if not w["in_progress"] and not w["before_capture"] and not w["partial_capture"]]
     clients_s = [w["organic_clients"] for w in done]
     measured = [w for w in weeks if not w["before_capture"]]
     tot_stories = sum(w["stories"] for w in measured)
     tot_views = sum(w["story_views"] for w in measured)
     tot_replies = sum(w["story_replies"] for w in measured)
+    tot_replies_unknown = sum(w["story_replies_unknown"] for w in measured)
     tot_clients = sum(w["organic_clients"] for w in measured)
+    # A reply series with withheld weeks would read low weeks as zero: only correlate it
+    # when every measured week's replies are fully known.
+    replies_known = all(w["story_replies_unknown"] == 0 for w in done)
     return {
         "window": {"start": start_week, "end": end, "days": days},
         "capturing_since": captured_from,
@@ -442,6 +457,7 @@ def build_story_attribution(
             "stories": tot_stories,
             "story_views": tot_views,
             "story_replies": tot_replies,
+            "story_replies_unknown": tot_replies_unknown,
             "organic_clients": tot_clients,
             "new_client_cash_cents": sum(w["new_client_cash_cents"] for w in measured),
             "stories_per_client": ca.ratio(tot_stories, tot_clients),
@@ -450,7 +466,10 @@ def build_story_attribution(
         "lag": {
             "stories": ca.best_lag([float(w["stories"]) for w in done], clients_s),
             "story_views": ca.best_lag([float(w["story_views"]) for w in done], clients_s),
-            "story_replies": ca.best_lag([float(w["story_replies"]) for w in done], clients_s),
+            "story_replies": (
+                ca.best_lag([float(w["story_replies"]) for w in done], clients_s) if replies_known else None
+            ),
+            "story_replies_withheld": not replies_known,
             "min_weeks": ca.MIN_LAG_PAIRS,
             "min_clients": ca.MIN_CLIENTS,
             "weeks_measured": len(done),

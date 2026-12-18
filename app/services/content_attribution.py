@@ -222,7 +222,8 @@ def _weekly_posts(
 
 
 def _weekly_stories(db: Session, org_id: uuid.UUID, tz, since_week: date, today: date) -> Dict[date, Dict[str, int]]:
-    """Story frames and their views per org-local week from `since_week` (captured stories only)."""
+    """Story frames and their views per org-local week, from the day `since_week` on (any
+    weekday; frames before it are left out). Captured stories only."""
     lo = datetime.combine(since_week - timedelta(days=1), datetime.min.time())
     weeks: Dict[date, Dict[str, int]] = {}
     for posted_at, views in db.query(InstagramStory.posted_at, InstagramStory.views).filter(
@@ -574,7 +575,8 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
     story_start = start
     if available["stories_since"] is not None:
         story_start = max(start, _local_date(available["stories_since"], tz) or start)
-    story_weeks = _weekly_stories(db, org_id, tz, monday_of(story_start), today) if available["stories"] else {}
+    # From story_start itself, not its Monday: the clients below are counted from that day.
+    story_weeks = _weekly_stories(db, org_id, tz, story_start, today) if available["stories"] else {}
     stories = sum(w["stories"] for w in story_weeks.values())
     story_views = sum(w["story_views"] for w in story_weeks.values())
     story_organic = sum(1 for d in organic_dates if d >= story_start)
@@ -596,6 +598,10 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
         "organic_clients": organic,
         "story_organic_clients": story_organic,
         "low_sample": 0 < organic < MIN_HISTORY_CLIENTS,
+        # Story rates are measured only since capture began, over far fewer clients.
+        "story_low_sample": bool(stories) and 0 < story_organic < MIN_HISTORY_CLIENTS,
+        # Whether viewsPerClient includes story views: views actuals must match.
+        "views_include_stories": story_vpc is not None,
         "organicPct": round(100.0 * organic / total, 1) if total and organic else None,
         "postsPerClient": per(posts, organic),
         "storiesPerClient": per(stories, story_organic),
@@ -607,6 +613,22 @@ def content_rates_from_history(db: Session, org_id: uuid.UUID, today: date) -> D
         _rate_cache.pop(k, None)
     _rate_cache[key] = (now, out)
     return out
+
+
+def views_basis(resolved: Dict[str, Any], history: Dict[str, Any]) -> str:
+    """What the views target counts, so the views actuals count the same: "posts_and_stories"
+    or "posts". A coach-set views rate is a posts + stories number (that is how the roadmap
+    labels it); a history rate includes stories only once story views per client could be
+    measured."""
+    source = (resolved.get("sources") or {}).get("viewsPerClient")
+    if not (history.get("available") or {}).get("stories"):
+        return "posts"
+    if source == "coach":
+        return "posts_and_stories"
+    if source == "history":
+        return "posts_and_stories" if history.get("views_include_stories") else "posts"
+    # No views target at all (none / no_data): actuals still show everything the org posted.
+    return "posts_and_stories"
 
 
 def resolve_content_rates(coach: Dict[str, float], history: Dict[str, Any]) -> Dict[str, Any]:

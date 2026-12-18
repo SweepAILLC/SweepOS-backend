@@ -581,3 +581,50 @@ def test_mid_month_start_opens_and_closes_with_partial_months(db, world):
     # Every month holds at least one week, and weeks fall in their Monday's month.
     for m in months:
         assert any(w["month_index"] == m["month_index"] for w in v["weeks"])
+
+
+def test_views_actuals_count_story_views_only_when_the_target_does(db, world, monkeypatch):
+    """A views target built from post views alone is compared with post views alone: adding
+    story views to the actuals would make every story-posting org look ahead of target."""
+    from datetime import datetime as _dt
+
+    from app.models.instagram_media import InstagramMedia
+    from app.models.instagram_story import InstagramStory
+    from app.services import content_attribution as ca
+
+    ca._rate_cache.clear()
+    org, user, coach, base = _build(db, world)
+    v = coach.get(base).json()
+    day = date.fromisoformat(v["week"]["week_start"])
+    at = _dt.combine(max(day, START), _dt.min.time())
+    db.add(InstagramMedia(org_id=org.id, ig_media_id="vb1", posted_at=at, views=1000, metrics_settled=True))
+    db.add(InstagramStory(org_id=org.id, ig_media_id="vbs1", posted_at=at, views=300, insights_status="ok"))
+    db.flush()
+    ca._rate_cache.clear()
+
+    # History measured post views per client but no story views per client yet (no organic
+    # client since capture began): the views target is posts-only, and so are the actuals.
+    real = ca.content_rates_from_history
+
+    def posts_only(*a, **k):
+        h = dict(real(*a, **k))
+        h.update({"viewsPerClient": 500.0, "views_include_stories": False})
+        return h
+
+    monkeypatch.setattr(ca, "content_rates_from_history", posts_only)
+    v = coach.get(f"{base}?week={day.isoformat()}").json()
+    cm = v["header"]["content_model"]
+    assert cm["sources"]["viewsPerClient"] == "history" and cm["views_basis"] == "posts"
+    assert v["week"]["actuals"]["views"] == 1000 and v["week"]["actuals"]["stories"] == 1
+
+    # Once story views per client are measured, both sides count them.
+    def with_stories(*a, **k):
+        h = dict(real(*a, **k))
+        h.update({"viewsPerClient": 800.0, "views_include_stories": True})
+        return h
+
+    monkeypatch.setattr(ca, "content_rates_from_history", with_stories)
+    v = coach.get(f"{base}?week={day.isoformat()}").json()
+    assert v["header"]["content_model"]["views_basis"] == "posts_and_stories"
+    assert v["week"]["actuals"]["views"] == 1300
+    ca._rate_cache.clear()

@@ -235,3 +235,91 @@ def test_all_orgs_job_skips_while_another_pass_runs(db, monkeypatch):
     other.dispose()
     assert sync.sync_instagram_all_orgs_job() == {"ran": True}
     assert sync.sync_instagram_all_orgs_job() == {"ran": True}  # lock released after each pass
+
+
+def test_story_attribution_keeps_withheld_replies_unknown_and_skips_the_partial_week(db, monkeypatch):
+    """Meta withholds reply counts under 5: those frames are unknown, not zero replies, and
+    the reply correlation is not drawn from them. The week capture began mid-week is shown
+    but left out of the correlation."""
+    from datetime import date
+
+    from app.services import content_attribution as ca
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    # Capture began Wed 2026-11-04. Replies: one read (6), two withheld (None).
+    for i, (day, replies) in enumerate([(4, 6), (5, None), (11, None)]):
+        s = InstagramStory(org_id=org.id, ig_media_id=f"88{i}", posted_at=datetime(2026, 11, day, 15),
+                           views=100, replies=replies, insights_status="ok")
+        db.add(s)
+        db.flush()
+        s.created_at = datetime(2026, 11, 4, 12)
+    db.flush()
+    monkeypatch.setattr(ca, "_organic_clients_and_cash", lambda *a: ({}, {}))
+
+    out = svc.build_story_attribution(db, org.id, start_date=date(2026, 10, 1), end_date=date(2026, 11, 22),
+                                      today=date(2026, 12, 17))
+    weeks = {w["week_start"]: w for w in out["weeks"]}
+    first = weeks[date(2026, 11, 2)]
+    assert first["partial_capture"] is True and first["before_capture"] is False
+    assert first["story_replies"] == 6 and first["story_replies_unknown"] == 1
+    assert weeks[date(2026, 11, 9)]["partial_capture"] is False
+    assert out["totals"]["story_replies"] == 6 and out["totals"]["story_replies_unknown"] == 2
+    # Two full weeks measured (9th, 16th), not three: the partial week is out.
+    assert out["lag"]["weeks_measured"] == 2
+    assert out["lag"]["story_replies"] is None and out["lag"]["story_replies_withheld"] is True
+
+
+@pg
+def test_fresh_story_capture_waits_for_a_running_sync_of_that_org(db, monkeypatch):
+    from sqlalchemy import create_engine, text
+
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import instagram_sync_service as sync
+    import app.services.instagram_story_service as story_svc
+
+    org = _org_with(db, login_scope=LOGIN_SCOPE)
+    tok = db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).one()
+    tok.last_sync_at = datetime.utcnow()
+    db.flush()
+    monkeypatch.setattr(sync, "has_new_posts", lambda *a, **k: False)
+    monkeypatch.setattr(sync.cc, "composio_configured", lambda *a, **k: False)
+    captured = []
+    monkeypatch.setattr(story_svc, "capture_stories_for_org", lambda _db, org_id: captured.append(org_id) or {"listed": 1})
+
+    other = create_engine(db.get_bind().engine.url)
+    with other.connect() as holder:
+        holder.execute(text("select pg_advisory_lock(:k)"), {"k": sync._sync_lock_key(org.id)})
+        sync.sync_instagram_all_orgs(db)
+        assert org.id not in captured  # a manual sync holds the org: no colliding capture
+        holder.execute(text("select pg_advisory_unlock(:k)"), {"k": sync._sync_lock_key(org.id)})
+    other.dispose()
+    sync.sync_instagram_all_orgs(db)
+    assert org.id in captured
+
+
+def test_fresh_orgs_rotate_so_none_is_always_cut_off(db, monkeypatch):
+    """Story reads don't move last_sync_at, so the up-to-date orgs rotate each pass: when the
+    time budget runs out, a different org is skipped each time."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import instagram_sync_service as sync
+    import app.services.instagram_story_service as story_svc
+
+    orgs = [_org_with(db, login_scope=LOGIN_SCOPE) for _ in range(3)]
+    for o in orgs:
+        db.query(OAuthToken).filter_by(org_id=o.id, provider=OAuthProvider.INSTAGRAM_DM).one().last_sync_at = datetime.utcnow()
+    db.flush()
+    ids = {o.id for o in orgs}
+    monkeypatch.setattr(sync, "has_new_posts", lambda *a, **k: False)
+    monkeypatch.setattr(sync.cc, "composio_configured", lambda *a, **k: False)
+    order = []
+    monkeypatch.setattr(story_svc, "capture_stories_for_org",
+                        lambda _db, org_id: (order.append(org_id) if org_id in ids else None) or {})
+    firsts = set()
+    clock = [0.0]
+    monkeypatch.setattr(sync.time, "time", lambda: clock[0])
+    for p in range(12):  # twelve 15-minute passes
+        clock[0] = p * 900.0
+        order.clear()
+        sync.sync_instagram_all_orgs(db)
+        firsts.add(order[0])
+    assert firsts == ids
