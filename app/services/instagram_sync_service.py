@@ -965,6 +965,16 @@ def _sync_instagram_for_org(
         if new_transcripts_since(db, org_id, transcribe_started):
             queue_matrix_refresh(db, org_id)
 
+    stories: Dict[str, Any] = {}
+    if not throttled["hit"]:
+        try:
+            from app.services.instagram_story_service import capture_stories_for_org
+
+            stories = capture_stories_for_org(db, org_id)
+        except Exception:
+            logger.exception("instagram story capture failed org=%s", org_id)
+            db.rollback()
+
     caps = resolve_capabilities(
         followers_count=followers,
         insights_ok_count=insights_ok,
@@ -984,6 +994,7 @@ def _sync_instagram_for_org(
         "insights_attempted": insights_attempted,
         "concepts_linked": linked,
         "transcribed": transcribed,
+        "stories": stories,
         "capabilities": caps,
         "last_synced_at": now.isoformat(),
         "full": full,
@@ -991,6 +1002,30 @@ def _sync_instagram_for_org(
         "budget_sec": budget,
         "budget_exhausted": budget_hit,
     }
+
+
+def has_new_posts(db: Session, org_id: uuid.UUID, ig_user_id: Optional[str] = None) -> bool:
+    """One cheap read of the newest few posts: True when one is newer than every cached post
+    and not cached itself. (Newer only: an older post the sync never stores can't trigger a
+    sync on every pass.)"""
+    from sqlalchemy import func
+
+    items, _after = fetch_media_page(db, org_id, ig_user_id=ig_user_id or "me", limit=5)
+    latest = db.query(func.max(InstagramMedia.posted_at)).filter(InstagramMedia.org_id == org_id).scalar()
+    newer = {
+        str(i["id"])
+        for i in items
+        if i.get("id") and (latest is None or ((_parse_posted_at(i.get("timestamp")) or datetime.min) > latest))
+    }
+    if not newer:
+        return False
+    known = {
+        r[0]
+        for r in db.query(InstagramMedia.ig_media_id).filter(
+            InstagramMedia.org_id == org_id, InstagramMedia.ig_media_id.in_(newer)
+        )
+    }
+    return bool(newer - known)
 
 
 def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
@@ -1029,10 +1064,10 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     skipped_no_creds = 0
     skipped_auth_invalid = 0
     skipped_needs_reconnect = 0
+    stories_captured = 0
+    new_post_syncs = 0
     for tok in tokens:
-        if tok.last_sync_at and tok.last_sync_at > cutoff:
-            skipped_fresh += 1
-            continue
+        fresh = bool(tok.last_sync_at and tok.last_sync_at > cutoff)
         if time.monotonic() - run_started > run_budget:
             # Stop before the job timeout kills a sync half-way; the rest go next run.
             deferred += 1
@@ -1049,6 +1084,42 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
             if not integration_health.should_attempt(tok.org_id, "composio"):
                 skipped_needs_reconnect += 1
                 continue
+        if fresh:
+            # Between daily syncs every pass (15 min) checks for a new post, which syncs the
+            # org at once, and reads live stories: they expire with their insights after 24h.
+            try:
+                if has_new_posts(db, tok.org_id, tok.account_id):
+                    sync_instagram_for_org(db, tok.org_id, full=False)
+                    new_post_syncs += 1
+                    continue
+            except organic.InstagramRateLimited:
+                skipped_fresh += 1
+                continue
+            except (ComposioAuthError, ComposioNotConnectedError, ComposioConfigError) as e:
+                logger.info("instagram new-post check skipped org=%s: %s", tok.org_id, e)
+                skipped_fresh += 1
+                continue
+            except Exception:
+                logger.exception("instagram new-post check failed org=%s", tok.org_id)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            skipped_fresh += 1
+            try:
+                from app.services.instagram_story_service import capture_stories_for_org
+
+                if capture_stories_for_org(db, tok.org_id).get("listed"):
+                    stories_captured += 1
+            except ComposioAuthError as e:
+                logger.info("instagram story capture needs reconnect org=%s: %s", tok.org_id, e)
+            except Exception:
+                logger.exception("instagram story capture failed org=%s", tok.org_id)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            continue
         try:
             sync_instagram_for_org(db, tok.org_id, full=False)
             synced += 1
@@ -1075,6 +1146,8 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
         "failed": failed,
         "deferred": deferred,
         "skipped_fresh": skipped_fresh,
+        "stories_captured": stories_captured,
+        "new_post_syncs": new_post_syncs,
         "skipped_no_creds": skipped_no_creds,
         "skipped_auth_invalid": skipped_auth_invalid,
         "skipped_needs_reconnect": skipped_needs_reconnect,
@@ -1082,12 +1155,28 @@ def sync_instagram_all_orgs(db: Session) -> Dict[str, Any]:
     }
 
 
+_ALL_ORGS_LOCK_KEY = int.from_bytes(
+    __import__("hashlib").blake2b(b"ig_sync:all_orgs", digest_size=8).digest(), "big", signed=True
+)
+
+
 def sync_instagram_all_orgs_job() -> Dict[str, Any]:
     """RQ/thread entrypoint — opens its own DB session."""
     from app.db.session import SessionLocal
 
+    from sqlalchemy import text
+
     db = SessionLocal()
+    lock_conn = None
     try:
+        # Passes run every 15 min; a slow one must not overlap the next (double Meta calls).
+        bind = db.get_bind()
+        engine = getattr(bind, "engine", bind)
+        if engine.dialect.name == "postgresql":
+            lock_conn = engine.connect()
+            if not lock_conn.execute(text("select pg_try_advisory_lock(:k)"), {"k": _ALL_ORGS_LOCK_KEY}).scalar():
+                logger.info("instagram sync job already running; skipped")
+                return {"skipped": True, "reason": "job_already_running"}
         stats = sync_instagram_all_orgs(db)
         logger.info("instagram sync job %s", stats)
         return stats
@@ -1099,11 +1188,21 @@ def sync_instagram_all_orgs_job() -> Dict[str, Any]:
             pass
         raise
     finally:
+        if lock_conn is not None:
+            try:
+                lock_conn.execute(text("select pg_advisory_unlock(:k)"), {"k": _ALL_ORGS_LOCK_KEY})
+                lock_conn.commit()
+                lock_conn.close()
+            except Exception:
+                lock_conn.invalidate()
         db.close()
 
 
 def purge_instagram_cache(db: Session, org_id: uuid.UUID) -> None:
+    from app.models.instagram_story import InstagramStory
+
     db.query(InstagramMedia).filter(InstagramMedia.org_id == org_id).delete()
+    db.query(InstagramStory).filter(InstagramStory.org_id == org_id).delete()
     db.query(InstagramAccountSnapshot).filter(
         InstagramAccountSnapshot.org_id == org_id
     ).delete()
