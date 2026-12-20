@@ -159,7 +159,9 @@ def test_card_names_are_redacted_as_whole_words_only():
 def test_placeholder_and_everyday_word_names_are_not_redacted():
     assert P.card_name_words("Instagram lead", None) == []
     assert P.card_name_words("Will", "Mark") == []
-    assert P.card_name_words("Al", "Nguyen") == ["Nguyen"]
+    assert P.card_name_words("Li", "Ng") == ["Li", "Ng"]
+    assert P.card_name_words("Kim", "Lee") == ["Kim", "Lee"]
+    assert P.card_name_words("Ben", None) == ["Ben"]
 
 
 def test_a_known_label_keeps_its_key_even_when_it_contains_the_name():
@@ -170,3 +172,12 @@ def test_a_known_label_keeps_its_key_even_when_it_contains_the_name():
                           card_names=["Jordan"])
     assert out["questions"][0]["label"] == "Does it work in the Jordan market?"
     assert "[name]" in out["questions"][0]["quote"]
+
+
+def test_a_letters_only_handle_is_cut_as_a_whole_word():
+    msgs = _msgs(("outbound", "hi"), ("inbound", "sam here, is it the same price for everyone?"))
+    raw = {"questions": [{"label": "Is it the same price for everyone?", "quote": "sam here, is it the same price for everyone",
+                          "evidence": "m2", "confidence": 0.9}], "objections": [], "stall": None, "confidence": 0.9}
+    q = P.parse_signals(raw, msgs=msgs, stalled=False, lead_names=["sam"])["questions"][0]
+    assert q["label"] == "Is it the same price for everyone?"
+    assert q["quote"] == "[name] here, is it the same price for everyone"

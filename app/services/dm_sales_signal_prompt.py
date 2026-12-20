@@ -145,19 +145,24 @@ def _squash(s: str) -> str:
 # quotes and labels ("Will it work?", "the art of selling"), so they are never redacted.
 _COMMON_WORD_NAMES = frozenset(
     "will may mark bill grace hope joy faith rose april june august art don guy sue pat rich "
-    "frank max ray sky summer dawn eve rob gene jack chase drew hunter mason page rod sage "
-    "skip wade case cash bob ben jay kim lee".split()
+    "frank max ray sky summer dawn rob jack chase drew hunter page rod sage skip case cash gene".split()
+)
+# Two-letter words a card name could collide with; other two-letter names (Jo, Li, Ng) are cut.
+_SHORT_WORDS = frozenset(
+    "an am as at be by do go he hi if in is it me my no of oh ok on or so to up us we ya yo".split()
 )
 
 
 def card_name_words(*parts: Optional[str]) -> List[str]:
-    """Words of a client card's name worth redacting as whole words: at least 3 letters, not a
-    placeholder like "Instagram lead", and not an everyday word."""
+    """Words of a client card's name worth redacting as whole words: not a placeholder like
+    "Instagram lead", and not an everyday word."""
     out: List[str] = []
     for part in parts:
         for word in re.findall(r"[^\W\d_][\w'-]*", str(part or "")):
             low = word.lower()
-            if len(word) < 3 or low in _COMMON_WORD_NAMES or low in ("instagram", "lead", "client", "unknown"):
+            if len(word) < 2 or low in _SHORT_WORDS or low in _COMMON_WORD_NAMES:
+                continue
+            if low in ("instagram", "lead", "client", "unknown"):
                 continue
             if word not in out:
                 out.append(word)
@@ -167,8 +172,11 @@ def card_name_words(*parts: Optional[str]) -> List[str]:
 def _redact(s: str, names: Sequence[str], size: int, card_names: Sequence[str] = ()) -> str:
     """Handles are cut wherever they appear; card names only as whole words, so a lead called
     Tim never turns "time" into "[name]e"."""
-    out = redact_sample(s, extra_names=names)
-    for name in card_names:
+    # A handle made only of letters ("sam") is cut as a whole word, so "same" stays "same";
+    # handles with dots, digits or underscores are cut wherever they appear.
+    plain = [n for n in names if re.fullmatch(r"[A-Za-z]+", (n or "").lstrip("@"))]
+    out = redact_sample(s, extra_names=[n for n in names if n not in plain])
+    for name in [n.lstrip("@") for n in plain] + list(card_names):
         out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "[name]", out, flags=re.IGNORECASE)
     return out[:size].strip()
 
