@@ -230,3 +230,27 @@ def test_queue_hourly(db, fakes, monkeypatch):
 
     monkeypatch.setattr(S.settings, "DM_SIGNALS_ENABLED", False)
     assert S.queue_hourly(db, now=NOW) == 0
+
+
+@pg
+def test_revived_thread_keeps_where_and_when_it_stalled(db, fakes):
+    from app.core.encryption import encrypt_token
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=NOW)
+    key, stalled_at = row.stall_point_key, row.stalled_at
+    assert key and stalled_at == NOW - timedelta(hours=30)
+
+    # The lead comes back; the next mining sees no stall.
+    db.add(InstagramDmEvent(org_id=org.id, conversation_id=conv.id, direction="inbound", sent_by="lead",
+                            sent_at=NOW - timedelta(hours=1), text_encrypted=encrypt_token("ok watched it, price?"),
+                            raw_ig_message_id=f"m-{uuid.uuid4().hex}"))
+    conv.last_inbound_at = conv.last_message_at = NOW - timedelta(hours=1)
+    db.flush()
+    fakes.answer = {**ANSWER, "stall": None}
+    row = S.mine_thread(db, conv, now=NOW)
+    assert row.stall_point_key == key and row.stalled_at == stalled_at
+    assert S.read_signals(row)["stall"] is None

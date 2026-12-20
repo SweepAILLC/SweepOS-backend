@@ -23,7 +23,7 @@ from app.db.session import Base
 
 class InstagramConversationSignal(Base):
     __tablename__ = "instagram_conversation_signals"
-    # Same indexes as migration 151 (CI builds the schema from the models).
+    # Same indexes as migrations 151-152 (CI builds the schema from the models).
     __table_args__ = (
         Index("ix_instagram_conversation_signals_org_mined", "org_id", "mined_at"),
         Index("ix_instagram_conversation_signals_org_stall_point", "org_id", "stall_point_key"),
@@ -49,6 +49,8 @@ class InstagramConversationSignal(Base):
     stall_point_key = Column(String(32), nullable=True)
     # Stage the thread stalled in, read from the copilot checklist or the linked card.
     stalled_stage = Column(String(16), nullable=True)
+    # When it stalled (our last message). Kept after the lead replies, so revivals can be counted.
+    stalled_at = Column(DateTime(timezone=True), nullable=True)
     # Newest message the mining read; no call while nothing is newer.
     last_event_id = Column(UUID(as_uuid=True), nullable=True)
     mined_at = Column(DateTime(timezone=True), nullable=True)

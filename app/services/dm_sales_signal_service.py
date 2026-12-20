@@ -314,9 +314,24 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
         signals = prompt.parse_signals(raw, msgs=msgs, stalled=stalled, theme_labels=themes,
                                        stall_point_labels=points, lead_names=_lead_names(conv))
         tokens = prompt.estimate_tokens(system, user, raw)
-        return store(db, conv, signals, newest=newest, stage=stage, tokens=tokens, now=now)
+        stalled_at = last.sent_at if stalled else None
+        return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now)
     finally:
         copilot._unlock(conv.id)
+
+
+def _lead_replied_since(db: Session, conv: InstagramConversation, since: datetime) -> bool:
+    return (
+        db.query(InstagramDmEvent.id)
+        .filter(
+            InstagramDmEvent.org_id == conv.org_id,
+            InstagramDmEvent.conversation_id == conv.id,
+            InstagramDmEvent.direction == "inbound",
+            InstagramDmEvent.sent_at > since,
+        )
+        .first()
+        is not None
+    )
 
 
 def store(
@@ -328,6 +343,7 @@ def store(
     stage: Optional[str],
     tokens: Tuple[int, int],
     now: datetime,
+    stalled_at: Optional[datetime] = None,
 ) -> InstagramConversationSignal:
     from app.services import dm_sales_theme_writer
 
@@ -338,8 +354,14 @@ def store(
     previous = read_signals(row)
     stall = signals.get("stall") or None
     row.signals_encrypted = copilot._encrypt(signals)
-    row.stall_point_key = stall["stall_point_key"] if stall else None
-    row.stalled_stage = (stage or None) if stall else None
+    if stall:
+        row.stall_point_key = stall["stall_point_key"]
+        row.stalled_stage = stage or None
+        row.stalled_at = stalled_at
+    elif row.stall_point_key and row.stalled_at and _lead_replied_since(db, conv, row.stalled_at):
+        pass  # revived: keep where and when it stalled, so the stall point counts the comeback
+    else:
+        row.stall_point_key = row.stalled_stage = row.stalled_at = None
     row.last_event_id = newest
     row.mined_at = now
     row.prompt_version = prompt.PROMPT_VERSION
@@ -393,6 +415,10 @@ def mine_org_job(org_id: str, limit: int = 50) -> None:
     db = SessionLocal()
     try:
         stats = mine_org(db, uuid.UUID(org_id), limit=limit)
+        if enabled():
+            from app.services.dm_stall_points import build_org
+
+            build_org(db, uuid.UUID(org_id))
         if stats["mined"] or stats["failed"]:
             logger.info("dm signals org=%s mined=%d skipped=%d failed=%d", org_id, stats["mined"],
                         stats["skipped"], stats["failed"])
