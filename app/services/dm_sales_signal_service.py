@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+import random
 import time
 import uuid
 from contextlib import contextmanager
@@ -242,11 +242,12 @@ def take_hourly_allowance() -> bool:
 
 
 def fair_share(n_orgs: int) -> int:
-    """Each org's slice of the global hourly cap (at least one thread each)."""
+    """Each org's slice of the global hourly cap (at least one thread each). Rounded down so
+    the shares do not add up to more than the cap."""
     cap = int(getattr(settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 120) or 0)
     if n_orgs <= 0:
         return 0
-    return max(1, math.ceil(cap / n_orgs)) if cap > 0 else 50
+    return max(1, cap // n_orgs) if cap > 0 else 50
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +440,12 @@ def store(
         row.stall_point_key = stall["stall_point_key"]
         row.stalled_stage = stage or None
         row.stalled_at = stalled_at
+    elif stalled_at is not None:
+        # Stalled again, but the model gave no usable stall point (low confidence or none):
+        # the thread's latest stall is unknown, so it no longer counts at the older point.
+        row.stall_point_key = None
+        row.stalled_stage = stage or None
+        row.stalled_at = stalled_at
     # Not stalled now: keep where and when it last stalled. A follow-up and a later reply are
     # what the stall point counts as a comeback; only a new stall replaces it.
     row.last_event_id = newest
@@ -567,6 +574,10 @@ def queue_hourly(db: Session, *, now: Optional[datetime] = None) -> int:
         db.rollback()
         return 0
     share = fair_share(len(org_ids))
+    # A new order each hour, so the same orgs are not always the ones left when the hour's
+    # global cap runs out.
+    org_ids = list(org_ids)
+    random.shuffle(org_ids)
     queued = 0
     for org_id in org_ids:
         try:

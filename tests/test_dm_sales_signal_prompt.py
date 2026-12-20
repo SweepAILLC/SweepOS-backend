@@ -127,3 +127,11 @@ def test_pii_is_redacted_from_quotes_labels_and_stall():
     assert "415" not in q["quote"] and "@jordan" not in q["quote"]
     assert "Jordan" not in q["label"]
     assert "Jordan" not in out["stall"]["description"] and "cal.com" not in out["stall"]["description"]
+
+
+def test_same_label_as_question_and_objection_counts_once_as_the_question():
+    raw = _raw(objections=[{"label": "Does it work with a small following?", "category": "fit",
+                            "quote": "too expensive for me right now", "evidence": "m4", "confidence": 0.8}])
+    out = P.parse_signals(raw, msgs=THREAD, stalled=True)
+    assert [q["label"] for q in out["questions"]] == ["Does it work with a small following?"]
+    assert out["objections"] == []

@@ -128,8 +128,16 @@ def _add(row: OrgSalesContentTheme, conv_id: str, quote: str, prev_written: str,
     return written
 
 
-def _take_back(db: Session, row: OrgSalesContentTheme, conv_id: str, quote: str) -> None:
+def _unreadable(row: InstagramConversationSignal, previous: Optional[Dict[str, Any]]) -> bool:
+    """The thread's stored signals exist but cannot be read (e.g. a rotated key): we no longer
+    know which sample quote is its own."""
+    return previous is None and bool(row.signals_encrypted) and bool(row.theme_keys)
+
+
+def _take_back(db: Session, row: OrgSalesContentTheme, conv_id: str, quote: str, *, clear_samples: bool = False) -> None:
     ids = [str(x) for x in (row.contributing_client_ids or []) if x]
+    if clear_samples:
+        row.sample_quotes = []  # the thread's own quote is unknown: drop them all, never keep it
     if conv_id not in ids:
         return
     ids.remove(conv_id)
@@ -155,6 +163,10 @@ def apply(
     prev_quotes = written_quotes(previous)
     before = set(row.theme_keys or [])
     existing = _org_rows(db, row.org_id)
+    if _unreadable(row, previous):
+        for key in before:
+            if key in existing:
+                existing[key].sample_quotes = []
     after: Dict[str, Dict[str, str]] = {}
     for key, item in _contributions(current).items():
         target = key
@@ -181,10 +193,11 @@ def take_back_thread(db: Session, row: InstagramConversationSignal, previous: Op
     """A deleted thread or a disconnected account: remove everything it contributed."""
     conv_id = str(row.conversation_id)
     quotes = written_quotes(previous)
+    unknown = _unreadable(row, previous)
     existing = _org_rows(db, row.org_id)
     for key in row.theme_keys or []:
         theme = existing.get(key)
         if theme is not None:
-            _take_back(db, theme, conv_id, quotes.get(key, ""))
+            _take_back(db, theme, conv_id, quotes.get(key, ""), clear_samples=unknown)
     row.theme_keys = []
     db.flush()

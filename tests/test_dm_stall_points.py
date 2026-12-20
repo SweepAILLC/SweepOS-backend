@@ -137,6 +137,11 @@ def test_regroup_merges_and_repoints_threads(db, monkeypatch):
     assert p["after we send the VSL video"].reached_count == 2
     keys = {r.stall_point_key for r in db.query(InstagramConversationSignal).filter_by(org_id=org.id).all()}
     assert keys == {p["after we send the VSL video"].key, p["after we ask about their budget"].key}
+    # The stored stall follows the merge, so a later sync reads the merged key, not the old one.
+    from app.services.dm_sales_signal_service import read_signals
+
+    for r in db.query(InstagramConversationSignal).filter_by(org_id=org.id).all():
+        assert read_signals(r)["stall"]["stall_point_key"] == r.stall_point_key
     # The daily claim is taken: a second build makes no call.
     seen.clear()
     SP.build_org(db, org.id, now=NOW)

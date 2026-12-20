@@ -233,6 +233,10 @@ def parse_signals(
         "stall": None,
         "confidence": confidence,
     }
+    # One theme has one kind: a label given as both a question and an objection counts once,
+    # as the question.
+    asked = {q["key"] for q in out["questions"]}
+    out["objections"] = [o for o in out["objections"] if o["key"] not in asked]
     stall = raw.get("stall")
     if stalled and isinstance(stall, dict):
         desc = _redact(_text(stall.get("description"), STALL_CHARS), names, STALL_CHARS)

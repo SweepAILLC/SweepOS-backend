@@ -16,7 +16,7 @@ def test_fair_share(monkeypatch):
     monkeypatch.setattr(S.settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 120)
     assert S.fair_share(0) == 0
     assert S.fair_share(1) == 120
-    assert S.fair_share(7) == 18
+    assert S.fair_share(7) == 17  # rounded down: 7 x 17 <= 120
     assert S.fair_share(500) == 1
 
 
@@ -603,3 +603,38 @@ def test_follow_up_before_the_reply_still_counts_as_a_comeback(db, fakes):
     SP.recount(db, org.id, now=later)
     [point] = SP.list_points_payload(db, org.id)
     assert (point["reached_count"], point["stalled_count"], point["revived_count"]) == (1, 0, 1)
+
+
+@pg
+def test_stalled_again_without_a_usable_stall_point_stops_counting_the_old_one(db, fakes):
+    """Latest stall per thread: a new stall the model could not name (low confidence) leaves
+    the thread out of the older point instead of counting it there as revived."""
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=NOW)
+    assert row.stall_point_key
+    later = NOW + timedelta(hours=40)
+    row = S.store(db, conv, {"questions": [], "objections": [], "stall": None, "confidence": 0.4},
+                  newest=row.last_event_id, stage="offer", tokens=(1, 1), now=later,
+                  stalled_at=later - timedelta(hours=25))
+    assert row.stall_point_key is None and row.stalled_at == later - timedelta(hours=25)
+    assert "last_stall" not in S.read_signals(row)
+
+
+@pg
+def test_unreadable_signals_drop_the_theme_samples_on_forget(db, fakes):
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    org = _org(db)
+    a = _mined_with_theme(db, org, fakes)
+    b = _thread(db, org, STALLED, username="other.lead")
+    S.mine_thread(db, b, now=NOW)
+    theme = db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").first()
+    assert theme.sample_quotes and theme.occurrence_count == 2
+    row = S.get_row(db, a)
+    row.signals_encrypted = "not-a-fernet-token"  # e.g. the key was rotated
+    db.flush()
+    assert S.forget_thread(db, a) is True
+    db.refresh(theme)
+    assert theme.occurrence_count == 1 and theme.sample_quotes == []

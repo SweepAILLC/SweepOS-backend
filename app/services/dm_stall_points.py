@@ -202,11 +202,41 @@ def regroup(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -
     return apply_groups(db, org_id, [alive.get(k) for k in keys], parse_groups(raw, len(keys)), now=now)
 
 
+def _repoint(sig: InstagramConversationSignal, key: str, label: str) -> None:
+    """Move a thread to the merged point, in the column and in its stored stall, so a later
+    sync or store reads the new key."""
+    from app.services import dm_copilot_thread as copilot
+    from app.services.dm_sales_signal_service import read_signals
+
+    sig.stall_point_key = key
+    blob = read_signals(sig)
+    if not blob:
+        return
+    for field in ("stall", "last_stall"):
+        st = blob.get(field)
+        if isinstance(st, dict):
+            st["stall_point_key"] = key
+            st["stall_point_label"] = label
+    sig.signals_encrypted = copilot._encrypt(blob)
+
+
 def apply_groups(
     db: Session, org_id: uuid.UUID, points: List[OrgDmStallPoint], groups: List[Dict[str, Any]], *, now: datetime
 ) -> bool:
-    """Merge each group into one point and re-point its threads. Caller commits."""
+    """Merge each group into one point and re-point its threads. Caller commits.
+
+    Lock order matches forget and purge: the threads' signal rows first, stall points after,
+    so a forget running at the same moment waits instead of deadlocking."""
     changed = False
+    member_keys_all = sorted({points[i].key for g in groups for i in g["members"] if points[i] is not None})
+    signal_rows = (
+        db.query(InstagramConversationSignal)
+        .filter(InstagramConversationSignal.org_id == org_id,
+                InstagramConversationSignal.stall_point_key.in_(member_keys_all))
+        .order_by(InstagramConversationSignal.id)
+        .with_for_update()
+        .all()
+    ) if member_keys_all else []
     by_key = {p.key: p for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all()}
     member_of = {}
     for gi, g in enumerate(groups):
@@ -239,12 +269,10 @@ def apply_groups(
         db.flush()
         moved = member_keys - {g["key"]}
         if moved:
-            (
-                db.query(InstagramConversationSignal)
-                .filter(InstagramConversationSignal.org_id == org_id,
-                        InstagramConversationSignal.stall_point_key.in_(list(moved)))
-                .update({InstagramConversationSignal.stall_point_key: g["key"]}, synchronize_session=False)
-            )
+            for sig in signal_rows:
+                if sig.stall_point_key in moved:
+                    _repoint(sig, g["key"], g["label"])
+            db.flush()
             for key in moved:
                 if key in by_key:
                     db.delete(by_key.pop(key))
