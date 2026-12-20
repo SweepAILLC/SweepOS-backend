@@ -126,12 +126,18 @@ def candidate_threads(
 
 
 def orgs_with_threads(db: Session, *, now: Optional[datetime] = None) -> List[uuid.UUID]:
+    """Orgs with recent threads and a live DM connection. A disconnected org's stored threads
+    are not mined any more."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
     now = now or datetime.now(timezone.utc)
+    connected = select(OAuthToken.org_id).where(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
     rows = (
         db.query(InstagramConversation.org_id)
         .filter(
             InstagramConversation.last_message_at >= now - _lookback(),
             InstagramConversation.last_inbound_at.isnot(None),
+            InstagramConversation.org_id.in_(connected),
         )
         .distinct()
         .all()
@@ -451,3 +457,39 @@ def queue_hourly(db: Session, *, now: Optional[datetime] = None) -> int:
         except Exception:
             logger.exception("dm signals: queue failed org=%s", org_id)
     return queued
+
+
+# ---------------------------------------------------------------------------
+# Forgetting
+# ---------------------------------------------------------------------------
+
+
+def forget_thread(db: Session, conv: InstagramConversation) -> bool:
+    """The thread is no longer a lead (or is going away): take back its theme counts, drop its
+    signals and recount the org's stall points. True when there was something to forget.
+    Caller commits."""
+    from app.services import dm_sales_theme_writer
+    from app.services.dm_stall_points import recount
+
+    row = get_row(db, conv)
+    if row is None:
+        return False
+    dm_sales_theme_writer.take_back_thread(db, row, read_signals(row))
+    db.delete(row)
+    db.flush()
+    recount(db, conv.org_id)
+    return True
+
+
+def purge_org(db: Session, org_id: uuid.UUID) -> None:
+    """All of an org's DMs are being deleted (Meta data deletion): remove everything derived
+    from them, including DM themes and stall points. Other theme sources stay. Caller commits."""
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    db.query(InstagramConversationSignal).filter(InstagramConversationSignal.org_id == org_id).delete(
+        synchronize_session=False
+    )
+    db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).delete(synchronize_session=False)
+    db.query(OrgSalesContentTheme).filter(
+        OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
+    ).delete(synchronize_session=False)

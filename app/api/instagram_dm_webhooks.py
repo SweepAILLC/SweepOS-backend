@@ -392,7 +392,11 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
     for org_id in {t.org_id for t in tokens if has_insights_grant(t.scope)}:
         # Organic posts and insights came from this account through the same connection.
         purge_instagram_cache(db, org_id)
+    from app.services.dm_sales_signal_service import purge_org as purge_dm_signals
+
     for org_id in org_ids:
+        # Questions, objections and stall points mined from these DMs go with them.
+        purge_dm_signals(db, org_id)
         db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org_id).delete(synchronize_session=False)
         db.query(InstagramConversation).filter(InstagramConversation.org_id == org_id).delete(synchronize_session=False)
         db.query(InboundWebhookEvent).filter(

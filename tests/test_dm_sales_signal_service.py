@@ -254,3 +254,67 @@ def test_revived_thread_keeps_where_and_when_it_stalled(db, fakes):
     row = S.mine_thread(db, conv, now=NOW)
     assert row.stall_point_key == key and row.stalled_at == stalled_at
     assert S.read_signals(row)["stall"] is None
+
+
+def _mined_with_theme(db, org, fakes):
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    S.mine_thread(db, conv, now=NOW)
+    from app.services.dm_stall_points import recount, sync_new_points
+
+    sync_new_points(db, org.id, now=NOW)
+    recount(db, org.id, now=NOW)
+    return conv
+
+
+def _dm_counts(db, org):
+    from app.models.dm_sales_signals import InstagramConversationSignal, OrgDmStallPoint
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    return (
+        db.query(InstagramConversationSignal).filter_by(org_id=org.id).count(),
+        db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").count(),
+        db.query(OrgDmStallPoint).filter_by(org_id=org.id).count(),
+    )
+
+
+@pg
+def test_turning_lead_off_forgets_the_thread(db, fakes):
+    from app.services.instagram_dm_pipeline import set_lead
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    assert _dm_counts(db, org) == (1, 1, 1)
+    set_lead(db, org.id, conv, False)
+    assert _dm_counts(db, org) == (0, 0, 0)
+    assert S.forget_thread(db, conv) is False  # nothing left
+
+
+@pg
+def test_meta_data_deletion_purges_dm_signals_only(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    db.add(OrgSalesContentTheme(org_id=org.id, theme_key="call1", source="check_in", label="from a call",
+                                occurrence_count=1, distinct_client_count=1, contributing_client_ids=[], sample_quotes=[],
+                                first_seen_at=NOW, last_seen_at=NOW))
+    db.flush()
+    delete_account_data(db, IG)
+    assert _dm_counts(db, org) == (0, 0, 0)
+    assert db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="check_in").count() == 1
+
+
+@pg
+def test_only_connected_orgs_are_mined(db, fakes):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    connected = _org(db)
+    gone = _org(db, ig_account="17841400000000002")
+    _thread(db, connected, STALLED)
+    _thread(db, gone, STALLED)
+    db.query(OAuthToken).filter(OAuthToken.org_id == gone.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    orgs = S.orgs_with_threads(db, now=NOW)
+    assert connected.id in orgs and gone.id not in orgs
