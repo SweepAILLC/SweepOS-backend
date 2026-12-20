@@ -386,8 +386,10 @@ class Settings(BaseSettings):
     # DM sales signals: mine settled threads for questions, objections and stall points.
     # Off until the privacy policy names LLM processing of DM text (see the DM sales signals PRD).
     DM_SIGNALS_ENABLED: bool = False
+    # Threads mined per org per rolling 24 h. 0 stops mining (it is never "no cap").
     DM_SIGNALS_MAX_THREADS_PER_DAY_PER_ORG: int = 300
     # All orgs together per hour, shared fairly, so one big inbox cannot starve the rest.
+    # 0 stops mining (it is never "no cap").
     DM_SIGNALS_MAX_THREADS_PER_HOUR: int = 120
     # A thread is mined once no message has arrived for this long.
     DM_SIGNALS_SETTLE_HOURS: int = 6

@@ -202,6 +202,18 @@ def regroup(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -
     return apply_groups(db, org_id, [alive.get(k) for k in keys], parse_groups(raw, len(keys)), now=now)
 
 
+def _locked_points(db: Session, org_id: uuid.UUID) -> List[OrgDmStallPoint]:
+    """All of the org's stall points, row-locked in id order. Regroup and recount both lock
+    through here (after any signal rows), so they wait for each other instead of deadlocking."""
+    return (
+        db.query(OrgDmStallPoint)
+        .filter(OrgDmStallPoint.org_id == org_id)
+        .order_by(OrgDmStallPoint.id)
+        .with_for_update()
+        .all()
+    )
+
+
 def _repoint(sig: InstagramConversationSignal, key: str, label: str) -> None:
     """Move a thread to the merged point, in the column and in its stored stall, so a later
     sync or store reads the new key."""
@@ -237,7 +249,7 @@ def apply_groups(
         .with_for_update()
         .all()
     ) if member_keys_all else []
-    by_key = {p.key: p for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all()}
+    by_key = {p.key: p for p in _locked_points(db, org_id)}
     member_of = {}
     for gi, g in enumerate(groups):
         for i in g["members"]:
@@ -327,7 +339,8 @@ def recount(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -
     params = {"org": str(org_id), "cutoff": _lookback_cutoff(now), "excluded": excluded_lifecycle_values()}
     counts = {r.key: r for r in db.execute(_COUNTS_SQL, params).all()}
     remaining = 0
-    for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all():
+    # Locked in id order, the same order apply_groups takes them, so the two never deadlock.
+    for p in _locked_points(db, org_id):
         c = counts.get(p.key)
         if c is None:
             db.delete(p)

@@ -638,3 +638,55 @@ def test_unreadable_signals_drop_the_theme_samples_on_forget(db, fakes):
     assert S.forget_thread(db, a) is True
     db.refresh(theme)
     assert theme.occurrence_count == 1 and theme.sample_quotes == []
+
+
+@pg
+def test_card_name_is_redacted_from_stored_quotes(db, fakes):
+    from app.models.client import Client, LifecycleState
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    org = _org(db)
+    client = Client(org_id=org.id, first_name="Sarahbeth", last_name="Quillon", lifecycle_state=LifecycleState.ENGAGED)
+    db.add(client)
+    db.flush()
+    conv = _thread(db, org, [
+        ("outbound", 60, "hey, what are you working on?"),
+        ("inbound", 55, "I'm Sarahbeth Quillon, does this work with 2k followers?"),
+        ("outbound", 30, "here's the VSL link, tell me what you think"),
+    ], client_id=client.id)
+    fakes.answer = {**ANSWER, "questions": [{
+        "label": "Does it work with a small following?", "quote": "I'm Sarahbeth Quillon, does this work with 2k followers?",
+        "evidence": "m2", "confidence": 0.9}]}
+    row = S.mine_thread(db, conv, now=NOW)
+    quote = S.read_signals(row)["questions"][0]["quote"]
+    assert "Sarahbeth" not in quote and "Quillon" not in quote and "[name]" in quote
+    theme = db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").one()
+    assert all("Sarahbeth" not in q and "Quillon" not in q for q in theme.sample_quotes)
+
+
+def test_zero_caps_stop_mining_instead_of_removing_the_cap(monkeypatch):
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 0)
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_MAX_THREADS_PER_DAY_PER_ORG", 0)
+    monkeypatch.setattr(S, "_take", lambda *a: True)
+    assert S.take_hourly_allowance() is False
+    assert S.take_daily_allowance(uuid.uuid4()) is False
+    assert S.fair_share(3) == 0
+
+
+@pg
+def test_re_mine_over_unreadable_signals_keeps_only_the_new_quote(db, fakes):
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    theme = db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").one()
+    theme.sample_quotes = list(theme.sample_quotes) + ["an old quote from this thread"]
+    row = S.get_row(db, conv)
+    row.signals_encrypted = "not-a-fernet-token"
+    db.flush()
+    S.store(db, conv, {**S.prompt.empty_signals(), "questions": [{
+        "key": theme.theme_key, "label": theme.label, "quote": "only have 2k followers",
+        "message_id": str(uuid.uuid4()), "confidence": 0.9}], "confidence": 0.9},
+        newest=row.last_event_id, stage=None, tokens=(1, 1), now=NOW)
+    db.refresh(theme)
+    assert theme.sample_quotes == ["only have 2k followers"]

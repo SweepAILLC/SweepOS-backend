@@ -233,11 +233,15 @@ def _take(key: str, cap: int, window: int) -> bool:
 
 def take_daily_allowance(org_id: uuid.UUID) -> bool:
     cap = int(getattr(settings, "DM_SIGNALS_MAX_THREADS_PER_DAY_PER_ORG", 300) or 0)
+    if cap <= 0:
+        return False  # 0 stops mining; it never means "no cap"
     return _take(f"dm_signals_day:{org_id}", cap, 86400)
 
 
 def take_hourly_allowance() -> bool:
     cap = int(getattr(settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 120) or 0)
+    if cap <= 0:
+        return False  # 0 stops mining; it never means "no cap"
     return _take("dm_signals_hour", cap, 3600)
 
 
@@ -245,9 +249,9 @@ def fair_share(n_orgs: int) -> int:
     """Each org's slice of the global hourly cap (at least one thread each). Rounded down so
     the shares do not add up to more than the cap."""
     cap = int(getattr(settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 120) or 0)
-    if n_orgs <= 0:
+    if n_orgs <= 0 or cap <= 0:
         return 0
-    return max(1, cap // n_orgs) if cap > 0 else 50
+    return max(1, cap // n_orgs)
 
 
 # ---------------------------------------------------------------------------
@@ -278,9 +282,24 @@ def read_signals(row: Optional[InstagramConversationSignal]) -> Optional[Dict[st
     return data if isinstance(data, dict) else None
 
 
-def _lead_names(conv: InstagramConversation) -> List[str]:
+def _lead_names(db: Session, conv: InstagramConversation) -> List[str]:
+    """Everything that names the lead, redacted from quotes, labels and stall text: their
+    handle and, when the thread is linked to a card, the card's first and last name."""
+    names: List[str] = []
     handle = (conv.participant_username or "").strip().lstrip("@")
-    return [handle] if handle else []
+    if handle:
+        names.append(handle)
+    if conv.client_id is not None:
+        row = (
+            db.query(Client.first_name, Client.last_name)
+            .filter(Client.id == conv.client_id, Client.org_id == conv.org_id)
+            .first()
+        )
+        for part in (row or ()):
+            for word in str(part or "").split():
+                if len(word) >= 2 and word not in names:
+                    names.append(word)
+    return names
 
 
 def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datetime] = None) -> InstagramConversationSignal:
@@ -305,6 +324,7 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     themes = dm_theme_labels(db, conv.org_id)
     points = stall_point_labels(db, conv.org_id) if stalled else []
     stage = stalled_stage(db, conv, flags) if stalled else None
+    names = _lead_names(db, conv)
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
@@ -340,7 +360,7 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
             record_failure(db, conv, newest=newest, now=now)
             raise MiningSkipped(type(exc).__name__) from exc
         signals = prompt.parse_signals(raw, msgs=msgs, stalled=stalled, theme_labels=themes,
-                                       stall_point_labels=points, lead_names=_lead_names(conv))
+                                       stall_point_labels=points, lead_names=names)
         tokens = prompt.estimate_tokens(system, user, raw)
         stalled_at = last.sent_at if stalled else None
         return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now,
