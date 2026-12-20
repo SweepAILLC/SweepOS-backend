@@ -249,7 +249,8 @@ TOOLS = [
             "Where this org's Instagram DM conversations go quiet: moments learned from its own "
             "threads (e.g. \"after we send the VSL link\"), each with how many threads reached it "
             "(we sent the last message and the lead was silent 24 h+), how many are still silent, "
-            "how many came back and the median minutes until they replied. Worst first."
+            "how many came back and the median minutes until they replied. Each thread counts once, "
+            "at its most recent stall. Worst first."
         ),
         "inputSchema": {
             "type": "object",

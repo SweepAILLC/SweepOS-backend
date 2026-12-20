@@ -6,7 +6,9 @@ Three steps, run after each mining pass for the org:
 2. Regroup (at most once a day per org, one LLM call): the org's points are grouped by
    meaning, e.g. "after sharing the video" and "after sending the VSL" become one. Members
    are re-pointed to the group, so counts and future mining reuse it.
-3. Recount, by query only (never by the model), over the lookback window:
+3. Recount, by query only (never by the model), over the lookback window. Each thread is
+   counted once, at its most recent stall: a lead who came back and later went quiet at a
+   different moment moves to that newer point (and its comeback leaves the older one).
    - reached_count: threads that went quiet for 24 h+ at this moment
    - stalled_count: of those, still no reply from the lead
    - revived_count: the lead replied later

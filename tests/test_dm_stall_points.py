@@ -262,3 +262,29 @@ def test_revived_then_booked_still_counts_as_a_comeback(db):
     SP.recount(db, org.id, now=NOW)
     p = _points(db, org)["after sending the VSL"]
     assert (p.reached_count, p.stalled_count, p.revived_count, p.median_reply_minutes) == (1, 0, 1, 90)
+
+
+@pg
+def test_a_thread_counts_once_at_its_most_recent_stall(db):
+    """Documented metric: a lead who revived at A and later stalled at B is counted at B only."""
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.services import dm_copilot_thread as copilot
+    from app.services.org_sales_theme_normalize import theme_key_and_label_from_phrase
+
+    org = _org(db)
+    _stalled_thread(db, org, "after sending the VSL", reply_after_min=60)
+    SP.sync_new_points(db, org.id, now=NOW)
+    SP.recount(db, org.id, now=NOW)
+    assert _points(db, org)["after sending the VSL"].revived_count == 1
+
+    sig = db.query(InstagramConversationSignal).filter_by(org_id=org.id).one()
+    label = "after we share the price"
+    key = theme_key_and_label_from_phrase(label)[0]
+    sig.stall_point_key, sig.stalled_at = key, NOW - timedelta(hours=26)
+    sig.signals_encrypted = copilot._encrypt({"stall": {"stall_point_key": key, "stall_point_label": label,
+                                                        "description": "price sent"}})
+    db.flush()
+    SP.sync_new_points(db, org.id, now=NOW)
+    SP.recount(db, org.id, now=NOW)
+    p = _points(db, org)
+    assert set(p) == {label} and (p[label].reached_count, p[label].stalled_count) == (1, 1)
