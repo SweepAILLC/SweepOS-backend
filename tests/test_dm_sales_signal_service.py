@@ -157,6 +157,7 @@ def test_mine_thread_stores_encrypted_signals_with_copilot_context(db, fakes):
     assert data["questions"][0]["label"] == "Does it work with a small following?"
     assert data["stall"]["stall_point_label"] == "after we send the VSL link"
     assert row.tokens_in > 0 and row.tokens_out > 0
+    assert row.theme_keys == [data["questions"][0]["key"]]  # the DM theme was written
 
 
 @pg

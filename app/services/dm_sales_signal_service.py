@@ -335,6 +335,7 @@ def store(
     if row is None:
         row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id)
         db.add(row)
+    previous = read_signals(row)
     stall = signals.get("stall") or None
     row.signals_encrypted = copilot._encrypt(signals)
     row.stall_point_key = stall["stall_point_key"] if stall else None
@@ -345,7 +346,7 @@ def store(
     row.model = signals_model() or None
     row.tokens_in, row.tokens_out = tokens
     db.flush()
-    dm_sales_theme_writer.apply(db, row, current=signals, now=now)
+    dm_sales_theme_writer.apply(db, row, current=signals, previous=previous, now=now)
     db.commit()
     return row
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -385,7 +385,7 @@ def _is_validated_row(row: OrgSalesContentTheme, cutoff: datetime) -> bool:
 
 
 def list_validated_theme_keys(
-    db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None
+    db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None, sources: Sequence[str] = ("check_in",)
 ) -> List[str]:
     """Theme keys that meet org thresholds within lookback window (check_in pool only).
 
@@ -397,7 +397,7 @@ def list_validated_theme_keys(
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     filters = [
         OrgSalesContentTheme.org_id == org_id,
-        OrgSalesContentTheme.source == "check_in",
+        OrgSalesContentTheme.source.in_(list(sources) or ["check_in"]),
         OrgSalesContentTheme.last_seen_at >= cutoff,
     ]
     if kind:
@@ -407,7 +407,12 @@ def list_validated_theme_keys(
 
 
 def list_validated_themes_payload(
-    db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None, detail: bool = False
+    db: Session,
+    org_id: uuid.UUID,
+    *,
+    kind: Optional[str] = None,
+    detail: bool = False,
+    sources: Sequence[str] = ("check_in",),
 ) -> List[Dict[str, Any]]:
     """Themes with labels and samples for prompts / UI (check_in pool only).
 
@@ -422,7 +427,7 @@ def list_validated_themes_payload(
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     filters = [
         OrgSalesContentTheme.org_id == org_id,
-        OrgSalesContentTheme.source == "check_in",
+        OrgSalesContentTheme.source.in_(list(sources) or ["check_in"]),
         OrgSalesContentTheme.last_seen_at >= cutoff,
     ]
     if kind:
