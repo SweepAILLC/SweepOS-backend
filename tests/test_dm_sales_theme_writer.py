@@ -122,3 +122,14 @@ def test_org_scoped(db):
     W.apply(db, _row(db, b_org), current=_signals(PRICE), now=NOW)
     assert _themes(db, a_org)["k_price"].occurrence_count == 1
     assert _themes(db, b_org)["k_price"].occurrence_count == 1
+
+
+@pg
+def test_source_tag_only_when_dm_requested(db):
+    from app.services.org_sales_theme_service import THEME_SOURCES, list_validated_themes_payload
+
+    org = _org(db)
+    for r in [_row(db, org) for _ in range(3)]:
+        W.apply(db, r, current=_signals(PRICE), now=datetime.now(timezone.utc))
+    [item] = list_validated_themes_payload(db, org.id, sources=THEME_SOURCES["all"])
+    assert item["source"] == "dm"

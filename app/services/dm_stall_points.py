@@ -299,3 +299,30 @@ def build_org(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None,
         n = db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).count()
     db.commit()
     return n
+
+
+def list_points_payload(db: Session, org_id: uuid.UUID, *, limit: int = 20) -> List[Dict[str, Any]]:
+    """The org's stall points for the API and MCP, most threads still silent first."""
+    lim = max(1, min(int(limit or 20), 50))
+    rows = (
+        db.query(OrgDmStallPoint)
+        .filter(OrgDmStallPoint.org_id == org_id, OrgDmStallPoint.reached_count > 0)
+        .order_by(OrgDmStallPoint.stalled_count.desc(), OrgDmStallPoint.reached_count.desc(), OrgDmStallPoint.label)
+        .limit(lim)
+        .all()
+    )
+    return [
+        {
+            "key": p.key,
+            "label": p.label,
+            "description": p.description,
+            "playbook_stage": p.playbook_stage,
+            "reached_count": int(p.reached_count or 0),
+            "stalled_count": int(p.stalled_count or 0),
+            "revived_count": int(p.revived_count or 0),
+            "median_reply_minutes": p.median_reply_minutes,
+            "first_seen_at": p.first_seen_at.isoformat() if p.first_seen_at else None,
+            "last_seen_at": p.last_seen_at.isoformat() if p.last_seen_at else None,
+        }
+        for p in rows
+    ]

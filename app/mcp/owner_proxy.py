@@ -60,6 +60,7 @@ _NEVER = {
     "get_intelligence_bank",
     "list_brevo_lists",
     "get_brevo_import_status",
+    "get_dm_stall_points",  # learned from the org's own DMs; never read across orgs
     TOOL_NAME,
 }
 

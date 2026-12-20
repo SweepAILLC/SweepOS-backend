@@ -384,6 +384,10 @@ def _is_validated_row(row: OrgSalesContentTheme, cutoff: datetime) -> bool:
     return True
 
 
+# Public names for theme pools: "calls" is the check-in pool every existing reader uses.
+THEME_SOURCES = {"calls": ("check_in",), "dm": ("dm",), "all": ("check_in", "dm")}
+
+
 def list_validated_theme_keys(
     db: Session, org_id: uuid.UUID, *, kind: Optional[str] = None, sources: Sequence[str] = ("check_in",)
 ) -> List[str]:
@@ -450,6 +454,8 @@ def list_validated_themes_payload(
             "occurrence_count": r.occurrence_count,
             "sample_quotes": (r.sample_quotes or [])[:5],
         }
+        if tuple(sources) != ("check_in",):
+            item["source"] = r.source  # only when DM themes may be mixed in; default shape unchanged
         if detail:
             item["kind"] = r.kind
             item["closed_won_count"] = int(r.closed_won_count or 0)

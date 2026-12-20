@@ -233,7 +233,27 @@ TOOLS = [
                     "default": "all",
                     "description": "objection = why someone hesitated; question = genuine confusion",
                 },
+                "source": {
+                    "type": "string",
+                    "enum": ["calls", "dm", "all"],
+                    "default": "calls",
+                    "description": "calls = mined from check-in calls; dm = from Instagram DM threads "
+                                   "(counts are threads); all = both, each theme tagged with its source",
+                },
             },
+        },
+    },
+    {
+        "name": "get_dm_stall_points",
+        "description": (
+            "Where this org's Instagram DM conversations go quiet: moments learned from its own "
+            "threads (e.g. \"after we send the VSL link\"), each with how many threads reached it "
+            "(we sent the last message and the lead was silent 24 h+), how many are still silent, "
+            "how many came back and the median minutes until they replied. Worst first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50}},
         },
     },
     {
@@ -1325,6 +1345,11 @@ def _page_sales_signals(signals: Any, args: dict) -> Any:
     return out
 
 
+def _dm_source_guard(source: str, auth_ctx: Optional[dict]) -> str:
+    """DM-derived themes stay inside their own org: an owner proxy read gets call themes only."""
+    return "calls" if (auth_ctx or {}).get("owner_proxy") else source
+
+
 def _run_tool(
     name: str,
     arguments: dict,
@@ -1454,8 +1479,13 @@ def _run_tool(
                 validated_only=bool(args.get("validated_only") or False),
                 limit=int(args.get("limit") or 25),
                 kind=str(args.get("kind") or "all"),
+                source=_dm_source_guard(str(args.get("source") or "calls"), auth_ctx),
             )
         )
+    if name == "get_dm_stall_points":
+        from app.services.dm_stall_points import list_points_payload
+
+        return _text_result({"stall_points": list_points_payload(db, org_id, limit=int(args.get("limit") or 20))})
     if name == "get_org_intelligence_profile":
         from app.services.marketing_intel_bundle import compact_sales_signals
 

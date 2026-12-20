@@ -141,3 +141,47 @@ def test_regroup_merges_and_repoints_threads(db, monkeypatch):
     seen.clear()
     SP.build_org(db, org.id, now=NOW)
     assert seen == {}
+
+
+@pg
+def test_points_payload_worst_first_and_org_scoped(db):
+    a = _org(db)
+    b = _org(db, ig_account="17841400000000002")
+    _stalled_thread(db, a, "after we send the VSL link")
+    _stalled_thread(db, a, "after we send the VSL link")
+    _stalled_thread(db, a, "after we ask about their budget", reply_after_min=30)
+    _stalled_thread(db, b, "after we share the price")
+    for org in (a, b):
+        SP.sync_new_points(db, org.id, now=NOW)
+        SP.recount(db, org.id, now=NOW)
+    out = SP.list_points_payload(db, a.id)
+    assert [p["label"] for p in out] == ["after we send the VSL link", "after we ask about their budget"]
+    assert out[0]["stalled_count"] == 2 and out[1]["median_reply_minutes"] == 30
+    assert SP.list_points_payload(db, a.id, limit=1)[0]["label"] == "after we send the VSL link"
+
+
+def test_mcp_tools_keep_dm_data_inside_the_org():
+    from app.mcp import owner_proxy
+    from app.mcp import server as mcp_server
+
+    names = {t["name"] for t in mcp_server.TOOLS}
+    assert "get_dm_stall_points" in names
+    assert "get_dm_stall_points" not in owner_proxy.proxy_tool_names()
+    assert mcp_server._dm_source_guard("dm", {"owner_proxy": True}) == "calls"
+    assert mcp_server._dm_source_guard("dm", {}) == "dm"
+
+
+def test_list_org_sales_themes_source_passthrough():
+    import uuid as _uuid
+    from unittest.mock import MagicMock, patch
+
+    from app.services.marketing_intel_bundle import list_org_sales_themes_for_mcp
+
+    db, org_id = MagicMock(), _uuid.uuid4()
+    with patch("app.services.marketing_intel_bundle.ensure_org_sales_content_themes_table"), \
+            patch("app.services.marketing_intel_bundle.list_validated_themes_payload", return_value=[]) as lst, \
+            patch("app.services.marketing_intel_bundle.collect_fathom_sales_signals") as fallback:
+        out = list_org_sales_themes_for_mcp(db, org_id, source="dm")
+    lst.assert_called_once_with(db, org_id, kind=None, sources=("dm",))
+    fallback.assert_not_called()  # the call-theme fallback never fills a DM request
+    assert out["source"] == "dm"
