@@ -547,3 +547,25 @@ def test_rest_reads_are_org_scoped_and_keep_the_default_shape(db, fakes):
     assert len(points) == 1 and points[0]["reached_count"] == 3 and points[0]["enough_data"] is True
     assert api.get("/instagram-dm/stall-points?limit=0").status_code == 422
     assert api.get("/instagram-dm/stall-points?limit=51").status_code == 422
+
+
+@pg
+def test_unsend_during_the_model_call_drops_the_stale_result(db, fakes, monkeypatch):
+    from app.services import llm_client
+
+    monkeypatch.setattr(db, "rollback", lambda: None)  # the test session's rollback would drop the fixtures
+    from app.services.instagram_dm_ingest import _wipe_deleted
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    mid = _lead_mid(db, conv)
+
+    def answer_after_unsend(system, user, **kw):
+        _wipe_deleted(db, org.id, mid, participant_id="x", outbound=False, sent_at=NOW)
+        return ANSWER
+
+    llm_client.chat_json = answer_after_unsend  # restored by the fixture's monkeypatch
+    with pytest.raises(S.MiningSkipped, match="changed"):
+        S.mine_thread(db, conv, now=NOW)
+    assert S.get_row(db, conv) is None and _dm_theme_count(db, org) == 0
+    assert S.candidate_threads(db, org.id, now=NOW) == [conv.id]

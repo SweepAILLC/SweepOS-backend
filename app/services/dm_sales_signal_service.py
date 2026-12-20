@@ -305,16 +305,17 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     points = stall_point_labels(db, conv.org_id) if stalled else []
     stage = stalled_stage(db, conv, flags) if stalled else None
     org_id = conv.org_id
+    seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
 
     # Same lock key as the copilot: the two never analyse one thread at the same moment.
     if not copilot._try_lock(conv.id):
         raise MiningSkipped("busy")
     try:
-        if not take_daily_allowance(org_id):
-            raise MiningSkipped("daily cap")
         if not take_hourly_allowance():
             raise MiningSkipped("hour cap")  # the global hour is spent; the rest go next hour
+        if not take_daily_allowance(org_id):
+            raise MiningSkipped("daily cap")
         system = prompt.system_prompt()
         user = prompt.user_prompt(msgs, stalled=stalled, theme_labels=themes, stall_point_labels=points,
                                   copilot_summary=summary)
@@ -341,7 +342,8 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
                                        stall_point_labels=points, lead_names=_lead_names(conv))
         tokens = prompt.estimate_tokens(system, user, raw)
         stalled_at = last.sent_at if stalled else None
-        return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now)
+        return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now,
+                     seen=seen)
     finally:
         copilot._unlock(conv.id)
 
@@ -355,6 +357,22 @@ def _card_stage(db: Session, conv: InstagramConversation) -> Optional[str]:
         .scalar()
     )
     return stage_for_state(state)
+
+
+_FINGERPRINT_SQL = text(
+    """
+    SELECT md5(coalesce(string_agg(
+        id::text || ':' || coalesce(message_type, '') || ':' || coalesce(md5(text_encrypted), ''),
+        ',' ORDER BY id), ''))
+    FROM instagram_dm_events
+    WHERE conversation_id = :conv AND org_id = :org
+    """
+)
+
+
+def thread_fingerprint(db: Session, conv: InstagramConversation) -> str:
+    """Changes when any message of the thread is added, unsent or edited."""
+    return str(db.execute(_FINGERPRINT_SQL, {"conv": str(conv.id), "org": str(conv.org_id)}).scalar() or "")
 
 
 def _still_a_lead(db: Session, conv: InstagramConversation) -> bool:
@@ -414,12 +432,17 @@ def store(
     tokens: Tuple[int, int],
     now: datetime,
     stalled_at: Optional[datetime] = None,
+    seen: Optional[str] = None,
 ) -> InstagramConversationSignal:
     from app.services import dm_sales_theme_writer
 
     if not _still_a_lead(db, conv):
         db.rollback()
         raise MiningSkipped("not a lead")
+    if seen is not None and thread_fingerprint(db, conv) != seen:
+        # A message was unsent, edited or added during the model call: what we read is stale.
+        db.rollback()
+        raise MiningSkipped("changed")
     row = get_row(db, conv)
     if row is None:
         row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id)

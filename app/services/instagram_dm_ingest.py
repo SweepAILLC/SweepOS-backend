@@ -290,6 +290,11 @@ def _forget_signals_for_message(db: Session, org_id: uuid.UUID, mid: str) -> Non
         .first()
     )
     if conv is not None:
+        # Same row lock store() takes: a mining store either finishes first (and is forgotten
+        # here) or runs after and sees the changed message in its fingerprint check.
+        db.query(InstagramConversation.id).filter(
+            InstagramConversation.id == conv.id, InstagramConversation.org_id == org_id
+        ).with_for_update().first()
         forget_thread(db, conv)
 
 
