@@ -42,7 +42,9 @@ from app.services.instagram_dm_pipeline import stage_for_state
 logger = logging.getLogger(__name__)
 
 LLM_TIMEOUT_SEC = 30.0
-MAX_TOKENS = 900
+MAX_TOKENS = 1400  # 5 questions + 5 objections + a stall fit with room; a cut-off answer fails
+MAX_FAILURES = 3  # tries per newest message before the thread waits for a new one
+RETRY_AFTER = timedelta(hours=6)
 THEME_LABELS_MAX = prompt.KNOWN_LABELS_MAX
 
 
@@ -116,6 +118,7 @@ def candidate_threads(
                 sig.prompt_version.is_(None),
                 sig.prompt_version != prompt.PROMPT_VERSION,
                 crossed_stall,
+                and_(sig.failure_count.between(1, MAX_FAILURES - 1), sig.mined_at < now - RETRY_AFTER),
             ),
         )
         .order_by(newest.c.sent_at.desc())
@@ -286,6 +289,8 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     stalled = dm_stall.is_stalled(
         last_direction=last.direction, last_sent_at=last.sent_at, last_inbound_at=conv.last_inbound_at, now=now
     )
+    if stalled and _card_stage(db, conv) in dm_stall.EXCLUDED_STAGES:
+        stalled = False  # booked or bought: their silence is not a stall
     summary, flags = copilot_context(db, conv, newest)
     themes = dm_theme_labels(db, conv.org_id)
     points = stall_point_labels(db, conv.org_id) if stalled else []
@@ -316,6 +321,7 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
             )
         except Exception as exc:
             logger.info("dm signals llm failed org=%s err=%s", org_id, type(exc).__name__)
+            record_failure(db, conv, newest=newest, now=now)
             raise MiningSkipped(type(exc).__name__) from exc
         signals = prompt.parse_signals(raw, msgs=msgs, stalled=stalled, theme_labels=themes,
                                        stall_point_labels=points, lead_names=_lead_names(conv))
@@ -324,6 +330,50 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
         return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now)
     finally:
         copilot._unlock(conv.id)
+
+
+def _card_stage(db: Session, conv: InstagramConversation) -> Optional[str]:
+    if conv.client_id is None:
+        return None
+    state = (
+        db.query(Client.lifecycle_state)
+        .filter(Client.id == conv.client_id, Client.org_id == conv.org_id)
+        .scalar()
+    )
+    return stage_for_state(state)
+
+
+def _still_a_lead(db: Session, conv: InstagramConversation) -> bool:
+    """Re-read under a row lock: turning the lead toggle off during the model call wins, and
+    set_lead's forget runs after this commit if it comes second."""
+    return bool(
+        db.query(InstagramConversation.is_lead)
+        .filter(InstagramConversation.id == conv.id, InstagramConversation.org_id == conv.org_id)
+        .with_for_update()
+        .scalar()
+    )
+
+
+def record_failure(db: Session, conv: InstagramConversation, *, newest: uuid.UUID, now: datetime) -> None:
+    """Note a failed try so the thread is retried a few times, then waits for a new message.
+    Earlier signals stay as they are."""
+    try:
+        if not _still_a_lead(db, conv):
+            db.rollback()
+            return
+        row = get_row(db, conv)
+        if row is None:
+            row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id, failure_count=0)
+            db.add(row)
+        same = row.last_event_id == newest
+        row.failure_count = (int(row.failure_count or 0) + 1) if same else 1
+        row.last_event_id = newest
+        row.mined_at = now
+        row.prompt_version = prompt.PROMPT_VERSION
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning("dm signals: could not record failure conv=%s", conv.id, exc_info=True)
 
 
 def _lead_replied_since(db: Session, conv: InstagramConversation, since: datetime) -> bool:
@@ -353,6 +403,9 @@ def store(
 ) -> InstagramConversationSignal:
     from app.services import dm_sales_theme_writer
 
+    if not _still_a_lead(db, conv):
+        db.rollback()
+        raise MiningSkipped("not a lead")
     row = get_row(db, conv)
     if row is None:
         row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id)
@@ -373,6 +426,7 @@ def store(
     row.prompt_version = prompt.PROMPT_VERSION
     row.model = signals_model() or None
     row.tokens_in, row.tokens_out = tokens
+    row.failure_count = 0
     db.flush()
     dm_sales_theme_writer.apply(db, row, current=signals, previous=previous, now=now)
     db.commit()

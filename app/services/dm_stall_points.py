@@ -200,6 +200,16 @@ def apply_groups(
     """Merge each group into one point and re-point its threads. Caller commits."""
     changed = False
     by_key = {p.key: p for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all()}
+    member_of = {}
+    for gi, g in enumerate(groups):
+        for i in g["members"]:
+            member_of[points[i].key] = gi
+    targets = [g["key"] for g in groups]
+    # A target that is another group's member, or shared by two groups, would be moved twice.
+    groups = [
+        g for gi, g in enumerate(groups)
+        if member_of.get(g["key"], gi) == gi and targets.count(g["key"]) == 1
+    ]
     for g in groups:
         members = [points[i] for i in g["members"]]
         member_keys = {m.key for m in members}

@@ -33,6 +33,8 @@ def fakes(monkeypatch):
         caps = {}
         fail = False
 
+    F.fail = False
+
     def chat_json(system, user, **kw):
         F.calls.append({"system": system, "user": user, **kw})
         if F.fail:
@@ -212,7 +214,8 @@ def test_mine_org_respects_flag_caps_and_failures(db, fakes, monkeypatch):
     fakes.counters, fakes.caps, fakes.fail = {}, {}, True
     out = S.mine_org(db, org.id, limit=10, now=NOW)
     assert out["mined"] == 0 and out["skipped"] == 1
-    assert len(S.candidate_threads(db, org.id, now=NOW)) == 1  # still due, previous signals kept
+    assert S.candidate_threads(db, org.id, now=NOW) == []  # a failure waits before the retry
+    assert len(S.candidate_threads(db, org.id, now=NOW + S.RETRY_AFTER + timedelta(minutes=1))) == 1
 
 
 @pg
@@ -318,3 +321,59 @@ def test_only_connected_orgs_are_mined(db, fakes):
     db.flush()
     orgs = S.orgs_with_threads(db, now=NOW)
     assert connected.id in orgs and gone.id not in orgs
+
+
+@pg
+def test_booked_lead_silence_is_not_a_stall(db, fakes):
+    from app.models.client import Client, LifecycleState
+
+    org = _org(db)
+    client = Client(org_id=org.id, first_name="L", last_name="X", lifecycle_state=LifecycleState.BOOKED)
+    db.add(client)
+    db.flush()
+    conv = _thread(db, org, STALLED, client_id=client.id)
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=NOW)
+    assert row.stall_point_key is None and row.stalled_at is None
+
+
+@pg
+def test_lead_turned_off_during_mining_writes_nothing(db, fakes):
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+
+    def answer_then_toggle(system, user, **kw):
+        conv.is_lead = False  # the coach flips the toggle while the model is thinking
+        db.flush()
+        return ANSWER
+
+    from app.services import llm_client
+    llm_client.chat_json = answer_then_toggle  # restored by monkeypatch in the fixture
+    with pytest.raises(S.MiningSkipped, match="not a lead"):
+        S.mine_thread(db, conv, now=NOW)
+    assert db.query(InstagramConversationSignal).filter_by(conversation_id=conv.id).count() == 0
+    assert db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").count() == 0
+
+
+@pg
+def test_failing_thread_is_retried_a_few_times_then_waits(db, fakes):
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.fail = True
+    t = NOW
+    for attempt in range(1, S.MAX_FAILURES + 1):
+        assert S.candidate_threads(db, org.id, now=t) == [conv.id], attempt
+        with pytest.raises(S.MiningSkipped):
+            S.mine_thread(db, conv, now=t)
+        row = S.get_row(db, conv)
+        assert row.failure_count == attempt and S.read_signals(row) is None
+        assert S.candidate_threads(db, org.id, now=t + timedelta(hours=1)) == []  # not every hour
+        t += S.RETRY_AFTER + timedelta(minutes=1)
+    assert S.candidate_threads(db, org.id, now=t + timedelta(days=2)) == []  # gave up until a new message
+    fakes.fail = False
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=t)
+    assert row.failure_count == 0 and S.read_signals(row)["questions"]

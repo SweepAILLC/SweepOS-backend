@@ -96,8 +96,10 @@ def _add(row: OrgSalesContentTheme, conv_id: str, quote: str, now: datetime) -> 
     if conv_id in ids:
         row.last_seen_at = now
         return
-    if len(ids) < max_ids:
-        ids.append(conv_id)
+    if len(ids) >= max_ids:
+        row.last_seen_at = now  # full: counts stay tied to the ids we can take back
+        return
+    ids.append(conv_id)
     row.contributing_client_ids = ids
     row.occurrence_count = int(row.occurrence_count or 0) + 1
     row.distinct_client_count = len(set(ids))

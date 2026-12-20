@@ -30,7 +30,7 @@ def test_model_columns_match_migration(model_name, table):
     assert model.__tablename__ == table
     cols = _migration_columns(table)
     if table == "instagram_conversation_signals":
-        cols |= {"stalled_at"}  # added by migration 152
+        cols |= {"stalled_at", "failure_count"}  # added by migration 152
     assert {c.name for c in model.__table__.columns} == cols
 
 

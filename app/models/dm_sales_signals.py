@@ -51,6 +51,8 @@ class InstagramConversationSignal(Base):
     stalled_stage = Column(String(16), nullable=True)
     # When it stalled (our last message). Kept after the lead replies, so revivals can be counted.
     stalled_at = Column(DateTime(timezone=True), nullable=True)
+    # Failed mining tries of last_event_id; reset on success. Retried until MAX_FAILURES.
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
     # Newest message the mining read; no call while nothing is newer.
     last_event_id = Column(UUID(as_uuid=True), nullable=True)
     mined_at = Column(DateTime(timezone=True), nullable=True)

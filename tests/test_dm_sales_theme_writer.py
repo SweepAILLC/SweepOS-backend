@@ -133,3 +133,14 @@ def test_source_tag_only_when_dm_requested(db):
         W.apply(db, r, current=_signals(PRICE), now=datetime.now(timezone.utc))
     [item] = list_validated_themes_payload(db, org.id, sources=THEME_SOURCES["all"])
     assert item["source"] == "dm"
+
+
+@pg
+def test_full_theme_does_not_count_unrecorded_threads(db, monkeypatch):
+    monkeypatch.setattr(W.settings, "ORG_SALES_THEME_MAX_CONTRIBUTING_CLIENTS", 1, raising=False)
+    org = _org(db)
+    a, b = _row(db, org), _row(db, org)
+    W.apply(db, a, current=_signals(PRICE), now=NOW)
+    for _ in range(3):  # b re-mined three times while the theme is full
+        W.apply(db, b, current=_signals(PRICE), previous=_signals(PRICE), now=NOW)
+    assert _themes(db, org)["k_price"].occurrence_count == 1

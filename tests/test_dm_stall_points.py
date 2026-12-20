@@ -185,3 +185,26 @@ def test_list_org_sales_themes_source_passthrough():
     lst.assert_called_once_with(db, org_id, kind=None, sources=("dm",))
     fallback.assert_not_called()  # the call-theme fallback never fills a DM request
     assert out["source"] == "dm"
+
+
+@pg
+def test_overlapping_groups_are_ignored(db):
+    org = _org(db)
+    for label in ("after sharing the video", "after sending the VSL", "after we ask about their budget"):
+        _stalled_thread(db, org, label)
+    SP.sync_new_points(db, org.id, now=NOW)
+    SP.recount(db, org.id, now=NOW)
+    by_label = _points(db, org)
+    points = list(by_label.values())
+    budget = by_label["after we ask about their budget"]
+    vsl = by_label["after sending the VSL"]
+    video = by_label["after sharing the video"]
+    groups = [
+        # target is the budget point, which the second group also claims as a member
+        {"key": budget.key, "label": budget.label, "description": "", "members": [points.index(video)]},
+        {"key": "x" * 24, "label": "after money talk", "description": "", "members": [points.index(budget), points.index(vsl)]},
+    ]
+    SP.apply_groups(db, org.id, points, groups, now=NOW)
+    SP.recount(db, org.id, now=NOW)
+    # The first group is dropped; the second merges budget + vsl; video stays on its own.
+    assert set(_points(db, org)) == {"after sharing the video", "after money talk"}
