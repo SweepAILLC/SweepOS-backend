@@ -408,20 +408,6 @@ def record_failure(db: Session, conv: InstagramConversation, *, newest: uuid.UUI
         logger.warning("dm signals: could not record failure conv=%s", conv.id, exc_info=True)
 
 
-def _lead_replied_since(db: Session, conv: InstagramConversation, since: datetime) -> bool:
-    return (
-        db.query(InstagramDmEvent.id)
-        .filter(
-            InstagramDmEvent.org_id == conv.org_id,
-            InstagramDmEvent.conversation_id == conv.id,
-            InstagramDmEvent.direction == "inbound",
-            InstagramDmEvent.sent_at > since,
-        )
-        .first()
-        is not None
-    )
-
-
 def store(
     db: Session,
     conv: InstagramConversation,
@@ -453,10 +439,8 @@ def store(
         row.stall_point_key = stall["stall_point_key"]
         row.stalled_stage = stage or None
         row.stalled_at = stalled_at
-    elif row.stall_point_key and row.stalled_at and _lead_replied_since(db, conv, row.stalled_at):
-        pass  # revived: keep where and when it stalled, so the stall point counts the comeback
-    else:
-        row.stall_point_key = row.stalled_stage = row.stalled_at = None
+    # Not stalled now: keep where and when it last stalled. A follow-up and a later reply are
+    # what the stall point counts as a comeback; only a new stall replaces it.
     row.last_event_id = newest
     row.mined_at = now
     row.prompt_version = prompt.PROMPT_VERSION
@@ -466,7 +450,13 @@ def store(
     db.flush()
     written = dm_sales_theme_writer.apply(db, row, current=signals, previous=previous, now=now)
     # Which sample quote this thread owns in which theme, so a forget removes exactly that.
-    row.signals_encrypted = copilot._encrypt({**signals, "theme_quotes": written})
+    blob = {**signals, "theme_quotes": written}
+    if not stall and row.stall_point_key:
+        # Remember the stall the row still counts, so a new stall point can be labelled from it.
+        kept = (previous or {}).get("stall") or (previous or {}).get("last_stall")
+        if isinstance(kept, dict) and kept.get("stall_point_key") == row.stall_point_key:
+            blob["last_stall"] = kept
+    row.signals_encrypted = copilot._encrypt(blob)
     db.commit()
     return row
 

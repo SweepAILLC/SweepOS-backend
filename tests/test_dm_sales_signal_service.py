@@ -569,3 +569,37 @@ def test_unsend_during_the_model_call_drops_the_stale_result(db, fakes, monkeypa
         S.mine_thread(db, conv, now=NOW)
     assert S.get_row(db, conv) is None and _dm_theme_count(db, org) == 0
     assert S.candidate_threads(db, org.id, now=NOW) == [conv.id]
+
+
+@pg
+def test_follow_up_before_the_reply_still_counts_as_a_comeback(db, fakes):
+    from app.core.encryption import encrypt_token
+    from app.models.instagram_dm_event import InstagramDmEvent
+    from app.services import dm_stall_points as SP
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)  # our VSL link went out 30 h ago
+    fakes.answer = ANSWER
+    first = S.mine_thread(db, conv, now=NOW)
+    key, stalled_at = first.stall_point_key, first.stalled_at
+
+    def add(direction, at, body):
+        db.add(InstagramDmEvent(org_id=org.id, conversation_id=conv.id, direction=direction,
+                                sent_by="lead" if direction == "inbound" else "business", sent_at=at,
+                                text_encrypted=encrypt_token(body), raw_ig_message_id=f"m-{uuid.uuid4().hex}"))
+        conv.last_message_at = at
+        if direction == "inbound":
+            conv.last_inbound_at = at
+        db.flush()
+
+    later = NOW + timedelta(hours=12)
+    add("outbound", NOW - timedelta(hours=2), "just checking you saw this?")  # the nudge
+    fakes.answer = {**ANSWER, "stall": None}
+    row = S.mine_thread(db, conv, now=later)  # mined after the nudge, before any reply
+    assert (row.stall_point_key, row.stalled_at) == (key, stalled_at)
+    add("inbound", NOW + timedelta(hours=4), "yes! what does it cost?")
+    S.mine_thread(db, conv, now=later + timedelta(hours=12))
+    SP.sync_new_points(db, org.id, now=later)
+    SP.recount(db, org.id, now=later)
+    [point] = SP.list_points_payload(db, org.id)
+    assert (point["reached_count"], point["stalled_count"], point["revived_count"]) == (1, 0, 1)

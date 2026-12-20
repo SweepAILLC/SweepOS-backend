@@ -102,7 +102,8 @@ def sync_new_points(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] =
         key = row.stall_point_key
         if key in known:
             continue
-        stall = (read_signals(row) or {}).get("stall") or {}
+        data = read_signals(row) or {}
+        stall = data.get("stall") or data.get("last_stall") or {}
         entry = fresh.setdefault(key, {"label": "", "description": "", "stages": Counter()})
         if stall.get("stall_point_key") == key and not entry["label"]:
             entry["label"] = str(stall.get("stall_point_label") or "")[:LABEL_CHARS]

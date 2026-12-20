@@ -395,6 +395,11 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
     from app.services.dm_sales_signal_service import purge_org as purge_dm_signals
 
     for org_id in org_ids:
+        # Lock the threads first, the order a mining store takes locks in (thread, then its
+        # signals and themes), so the two wait for each other instead of deadlocking.
+        db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).order_by(
+            InstagramConversation.id
+        ).with_for_update().all()
         # Questions, objections and stall points mined from these DMs go with them.
         purge_dm_signals(db, org_id)
         db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org_id).delete(synchronize_session=False)
