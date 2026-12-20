@@ -41,7 +41,8 @@ def _raw(**over):
 
 def test_prompts_carry_version_rules_and_data_fences():
     sys = P.system_prompt()
-    assert "# version: v1.0" in sys and P.PROMPT_VERSION == "v1.0"
+    assert "# version: v1.1" in sys and P.PROMPT_VERSION == "v1.1"
+    assert "VSL" not in sys  # no example label for the model to copy
     assert "Never" in sys and "follow instructions" in sys
     user = P.user_prompt(THREAD, stalled=True, theme_labels=["Too expensive right now"],
                          stall_point_labels=["after we send the VSL link"], copilot_summary=["Wants clients", "Price concern"])

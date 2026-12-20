@@ -27,8 +27,8 @@ from app.services.dm_copilot_playbook import redact_sample
 from app.services.dm_copilot_thread import RECENT_MESSAGES, Msg, format_messages, older_digest
 from app.services.org_sales_theme_normalize import theme_key_and_label_from_phrase
 
-# version: v1.0
-PROMPT_VERSION = "v1.0"
+# version: v1.1
+PROMPT_VERSION = "v1.1"
 FEATURE = "dm_sales_signals"
 MIN_CONFIDENCE = 0.6
 
@@ -44,7 +44,7 @@ OBJECTION_CATEGORIES = ("price", "time", "trust", "fit", "timing", "partner", "o
 _REF_RE = re.compile(r"^m(\d{1,4})$")
 
 _TASK = """
-# version: v1.0
+# version: v1.1
 Task: read one Instagram DM thread between a coaching business and a prospect, and pull out
 what marketing can learn from it: the questions the prospect asked, the objections they
 raised and, when the thread has stalled, what the last exchange was.
@@ -73,9 +73,10 @@ Rules:
   same thing, return that label exactly; otherwise write a new one.
 - "stall" only when <state> says stalled; otherwise null. "description" is one line under
   160 characters about the business's last message and what was on the table, with no names.
-  "stall_point" is the moment the thread died at, in this business's own words (for example
-  "after we send the VSL link"): return a label from <stall_points> exactly when one fits,
-  otherwise a new short one.
+  "stall_point" names the moment the thread died at, from what the business last sent or
+  asked, in a few words starting with "after" and specific to this thread. Return a label
+  from <stall_points> exactly when one fits; otherwise write a new one. Never use a generic
+  placeholder.
 - Return empty lists when there is nothing real. Lower "confidence" when the thread is too
   short or unclear.
 """.strip().replace("CATEGORIES", "|".join(OBJECTION_CATEGORIES))
