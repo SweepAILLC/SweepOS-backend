@@ -282,24 +282,21 @@ def read_signals(row: Optional[InstagramConversationSignal]) -> Optional[Dict[st
     return data if isinstance(data, dict) else None
 
 
-def _lead_names(db: Session, conv: InstagramConversation) -> List[str]:
-    """Everything that names the lead, redacted from quotes, labels and stall text: their
-    handle and, when the thread is linked to a card, the card's first and last name."""
-    names: List[str] = []
+def _lead_names(conv: InstagramConversation) -> List[str]:
     handle = (conv.participant_username or "").strip().lstrip("@")
-    if handle:
-        names.append(handle)
-    if conv.client_id is not None:
-        row = (
-            db.query(Client.first_name, Client.last_name)
-            .filter(Client.id == conv.client_id, Client.org_id == conv.org_id)
-            .first()
-        )
-        for part in (row or ()):
-            for word in str(part or "").split():
-                if len(word) >= 2 and word not in names:
-                    names.append(word)
-    return names
+    return [handle] if handle else []
+
+
+def _card_names(db: Session, conv: InstagramConversation) -> List[str]:
+    """The linked client card's first and last name, redacted as whole words only."""
+    if conv.client_id is None:
+        return []
+    row = (
+        db.query(Client.first_name, Client.last_name)
+        .filter(Client.id == conv.client_id, Client.org_id == conv.org_id)
+        .first()
+    )
+    return prompt.card_name_words(*(row or ()))
 
 
 def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datetime] = None) -> InstagramConversationSignal:
@@ -324,7 +321,7 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     themes = dm_theme_labels(db, conv.org_id)
     points = stall_point_labels(db, conv.org_id) if stalled else []
     stage = stalled_stage(db, conv, flags) if stalled else None
-    names = _lead_names(db, conv)
+    names, cards = _lead_names(conv), _card_names(db, conv)
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
@@ -360,7 +357,7 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
             record_failure(db, conv, newest=newest, now=now)
             raise MiningSkipped(type(exc).__name__) from exc
         signals = prompt.parse_signals(raw, msgs=msgs, stalled=stalled, theme_labels=themes,
-                                       stall_point_labels=points, lead_names=names)
+                                       stall_point_labels=points, lead_names=names, card_names=cards)
         tokens = prompt.estimate_tokens(system, user, raw)
         stalled_at = last.sent_at if stalled else None
         return store(db, conv, signals, newest=newest, stage=stage, stalled_at=stalled_at, tokens=tokens, now=now,

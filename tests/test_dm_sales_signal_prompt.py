@@ -135,3 +135,38 @@ def test_same_label_as_question_and_objection_counts_once_as_the_question():
     out = P.parse_signals(raw, msgs=THREAD, stalled=True)
     assert [q["label"] for q in out["questions"]] == ["Does it work with a small following?"]
     assert out["objections"] == []
+
+
+def test_card_names_are_redacted_as_whole_words_only():
+    msgs = _msgs(
+        ("outbound", "hey Tim!"),
+        ("inbound", "I'm Tim Okafor, how much time does it take? I don't have much"),
+        ("outbound", "here are the time slots for a call"),
+    )
+    cards = P.card_name_words("Tim", "Okafor")
+    raw = {"questions": [{"label": "How much time does it take?", "quote": "I'm Tim Okafor, how much time does it take?",
+                          "evidence": "m2", "confidence": 0.9}],
+           "objections": [], "confidence": 0.9,
+           "stall": {"description": "We sent Tim the time slots", "stall_point": "after sending the time slots"}}
+    out = P.parse_signals(raw, msgs=msgs, stalled=True, card_names=cards)
+    q = out["questions"][0]
+    assert q["label"] == "How much time does it take?"
+    assert q["quote"] == "I'm [name] [name], how much time does it take?"
+    assert out["stall"]["stall_point_label"] == "after sending the time slots"
+    assert out["stall"]["description"] == "We sent [name] the time slots"
+
+
+def test_placeholder_and_everyday_word_names_are_not_redacted():
+    assert P.card_name_words("Instagram lead", None) == []
+    assert P.card_name_words("Will", "Mark") == []
+    assert P.card_name_words("Al", "Nguyen") == ["Nguyen"]
+
+
+def test_a_known_label_keeps_its_key_even_when_it_contains_the_name():
+    msgs = _msgs(("outbound", "hi"), ("inbound", "does it work for a Jordan market?"))
+    raw = {"questions": [{"label": "Does it work in the Jordan market?", "quote": "does it work for a Jordan market",
+                          "evidence": "m2", "confidence": 0.9}], "objections": [], "stall": None, "confidence": 0.9}
+    out = P.parse_signals(raw, msgs=msgs, stalled=False, theme_labels=["Does it work in the Jordan market?"],
+                          card_names=["Jordan"])
+    assert out["questions"][0]["label"] == "Does it work in the Jordan market?"
+    assert "[name]" in out["questions"][0]["quote"]

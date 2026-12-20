@@ -141,13 +141,47 @@ def _squash(s: str) -> str:
     return re.sub(r"[^\w]+", " ", (s or "").lower()).strip()
 
 
-def _redact(s: str, names: Sequence[str], size: int) -> str:
-    return redact_sample(s, extra_names=names)[:size].strip()
+# First names that are also everyday words: matching them would cut ordinary words out of
+# quotes and labels ("Will it work?", "the art of selling"), so they are never redacted.
+_COMMON_WORD_NAMES = frozenset(
+    "will may mark bill grace hope joy faith rose april june august art don guy sue pat rich "
+    "frank max ray sky summer dawn eve rob gene jack chase drew hunter mason page rod sage "
+    "skip wade case cash bob ben jay kim lee".split()
+)
 
 
-def _pick_label(raw_label: str, known: Dict[str, str], names: Sequence[str]) -> Optional[tuple]:
-    """(key, label): the org's existing label when the model returned it, else a new one."""
-    label = _redact(_text(raw_label, LABEL_CHARS), names, LABEL_CHARS)
+def card_name_words(*parts: Optional[str]) -> List[str]:
+    """Words of a client card's name worth redacting as whole words: at least 3 letters, not a
+    placeholder like "Instagram lead", and not an everyday word."""
+    out: List[str] = []
+    for part in parts:
+        for word in re.findall(r"[^\W\d_][\w'-]*", str(part or "")):
+            low = word.lower()
+            if len(word) < 3 or low in _COMMON_WORD_NAMES or low in ("instagram", "lead", "client", "unknown"):
+                continue
+            if word not in out:
+                out.append(word)
+    return out
+
+
+def _redact(s: str, names: Sequence[str], size: int, card_names: Sequence[str] = ()) -> str:
+    """Handles are cut wherever they appear; card names only as whole words, so a lead called
+    Tim never turns "time" into "[name]e"."""
+    out = redact_sample(s, extra_names=names)
+    for name in card_names:
+        out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "[name]", out, flags=re.IGNORECASE)
+    return out[:size].strip()
+
+
+def _pick_label(
+    raw_label: str, known: Dict[str, str], names: Sequence[str], card_names: Sequence[str] = ()
+) -> Optional[tuple]:
+    """(key, label): the org's existing label when the model returned it, else a new one.
+    A known label was redacted when it was first stored, so it is matched as returned."""
+    exact = theme_key_and_label_from_phrase(_text(raw_label, LABEL_CHARS))
+    if exact and exact[0] in known:
+        return exact[0], known[exact[0]]
+    label = _redact(_text(raw_label, LABEL_CHARS), names, LABEL_CHARS, card_names)
     parsed = theme_key_and_label_from_phrase(label)
     if not parsed:
         return None
@@ -170,6 +204,7 @@ def _items(
     by_ref: Dict[str, Msg],
     known: Dict[str, str],
     names: Sequence[str],
+    card_names: Sequence[str] = (),
     with_category: bool,
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
@@ -185,14 +220,14 @@ def _items(
             continue
         if _squash(quote) not in _squash(msg.text):
             continue
-        picked = _pick_label(it.get("label"), known, names)
+        picked = _pick_label(it.get("label"), known, names, card_names)
         if not picked or picked[0] in seen:
             continue
         seen.add(picked[0])
         item = {
             "key": picked[0],
             "label": picked[1],
-            "quote": _redact(quote, names, QUOTE_CHARS),
+            "quote": _redact(quote, names, QUOTE_CHARS, card_names),
             "message_id": str(msg.event_id),
             "confidence": _conf(it.get("confidence")),
         }
@@ -217,6 +252,7 @@ def parse_signals(
     theme_labels: Sequence[str] = (),
     stall_point_labels: Sequence[str] = (),
     lead_names: Sequence[str] = (),
+    card_names: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Coerce the model's JSON into the stored shape. Anything unproven is dropped."""
     if not isinstance(raw, dict):
@@ -227,9 +263,10 @@ def parse_signals(
     by_ref = {m.ref: m for m in msgs[-RECENT_MESSAGES:]}
     known_themes = _known(theme_labels)
     names = [n for n in lead_names if n]
+    cards = [n for n in card_names if n]
     out = {
-        "questions": _items(raw.get("questions"), by_ref=by_ref, known=known_themes, names=names, with_category=False),
-        "objections": _items(raw.get("objections"), by_ref=by_ref, known=known_themes, names=names, with_category=True),
+        "questions": _items(raw.get("questions"), by_ref=by_ref, known=known_themes, names=names, card_names=cards, with_category=False),
+        "objections": _items(raw.get("objections"), by_ref=by_ref, known=known_themes, names=names, card_names=cards, with_category=True),
         "stall": None,
         "confidence": confidence,
     }
@@ -239,9 +276,9 @@ def parse_signals(
     out["objections"] = [o for o in out["objections"] if o["key"] not in asked]
     stall = raw.get("stall")
     if stalled and isinstance(stall, dict):
-        desc = _redact(_text(stall.get("description"), STALL_CHARS), names, STALL_CHARS)
+        desc = _redact(_text(stall.get("description"), STALL_CHARS), names, STALL_CHARS, cards)
         known_points = _known(stall_point_labels)
-        picked = _pick_label(stall.get("stall_point"), known_points, names)
+        picked = _pick_label(stall.get("stall_point"), known_points, names, cards)
         if desc and picked:
             out["stall"] = {
                 "description": desc,
