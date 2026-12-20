@@ -1,0 +1,231 @@
+"""DM sales signals mining job: which threads are due, what one mining stores, the caps,
+and the hourly queue. The LLM, the caps and the lock are faked; nothing leaves the test."""
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.services import dm_sales_signal_prompt as P
+from app.services import dm_sales_signal_service as S
+from tests.test_instagram_dm_ingest import IG, _encryption_key, _org, db, pg  # noqa: F401  (fixtures)
+
+NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+
+def test_fair_share(monkeypatch):
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 120)
+    assert S.fair_share(0) == 0
+    assert S.fair_share(1) == 120
+    assert S.fair_share(7) == 18
+    assert S.fair_share(500) == 1
+
+
+@pytest.fixture
+def fakes(monkeypatch):
+    """Enabled, a model that answers from `fakes.answer`, in-memory caps and lock."""
+    from app.services import dm_copilot_thread as copilot
+    from app.services import llm_client
+
+    class F:
+        answer = None
+        calls = []
+        counters = {}
+        caps = {}
+        fail = False
+
+    def chat_json(system, user, **kw):
+        F.calls.append({"system": system, "user": user, **kw})
+        if F.fail:
+            raise TimeoutError("slow")
+        return F.answer
+
+    def take(key, cap, window):
+        F.counters[key] = F.counters.get(key, 0) + 1
+        limit = F.caps.get(key.split(":")[0])
+        return limit is None or F.counters[key] <= limit
+
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_ENABLED", True)
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_SETTLE_HOURS", 6)
+    monkeypatch.setattr(S.settings, "DM_STALL_HOURS", 24)
+    monkeypatch.setattr(llm_client, "llm_available", lambda: True)
+    monkeypatch.setattr(llm_client, "chat_json", chat_json)
+    monkeypatch.setattr(S, "_take", take)
+    monkeypatch.setattr(copilot, "_redis", lambda: None)
+    F.calls = []
+    F.counters = {}
+    F.caps = {}
+    return F
+
+
+def _thread(db, org, events, *, is_lead=True, client_id=None, username="sam.fit"):
+    """events: (direction, hours_ago, text)."""
+    from app.core.encryption import encrypt_token
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    times = [NOW - timedelta(hours=h) for _, h, _ in events]
+    inbound = [t for (d, _, _), t in zip(events, times) if d == "inbound"]
+    conv = InstagramConversation(org_id=org.id, ig_thread_id=f"ms-{uuid.uuid4().hex[:8]}", is_lead=is_lead,
+                                 client_id=client_id, participant_username=username,
+                                 last_message_at=max(times), last_inbound_at=max(inbound) if inbound else None)
+    db.add(conv)
+    db.flush()
+    for (direction, _, body), t in zip(events, times):
+        db.add(InstagramDmEvent(org_id=org.id, conversation_id=conv.id, direction=direction,
+                                sent_by="lead" if direction == "inbound" else "business", sent_at=t,
+                                text_encrypted=encrypt_token(body), raw_ig_message_id=f"m-{uuid.uuid4().hex}"))
+    db.flush()
+    return conv
+
+
+STALLED = [
+    ("outbound", 60, "hey, what are you working on?"),
+    ("inbound", 55, "Does this work if I only have 2k followers?"),
+    ("outbound", 30, "here's the VSL link, tell me what you think"),
+]
+ANSWER = {
+    "questions": [{"label": "Does it work with a small following?", "quote": "only have 2k followers",
+                   "evidence": "m2", "confidence": 0.9}],
+    "objections": [],
+    "stall": {"description": "We sent the VSL link and asked for thoughts", "stall_point": "after we send the VSL link"},
+    "confidence": 0.9,
+}
+
+
+@pg
+def test_candidate_threads_rules(db, fakes):
+    org = _org(db)
+    due = _thread(db, org, STALLED)
+    _thread(db, org, [("inbound", 50, "hi"), ("outbound", 2, "hey!")])  # not settled
+    _thread(db, org, STALLED, is_lead=False)
+    _thread(db, org, [("outbound", 50, "cold opener")])  # lead never wrote
+    other = _org(db, ig_account="17841400000000002")
+    _thread(db, other, STALLED)
+    assert S.candidate_threads(db, org.id, now=NOW) == [due.id]
+
+
+@pg
+def test_mined_threads_come_back_only_when_something_changed(db, fakes):
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.services import dm_copilot_thread as copilot
+
+    org = _org(db)
+    conv = _thread(db, org, [("inbound", 20, "can I pay monthly?"), ("outbound", 10, "yes!")])
+    newest = copilot.newest_event_id(db, conv)
+    row = InstagramConversationSignal(org_id=org.id, conversation_id=conv.id, last_event_id=newest,
+                                      prompt_version=P.PROMPT_VERSION, mined_at=NOW - timedelta(hours=3))
+    db.add(row)
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=NOW) == []  # unchanged
+    # Crossing the 24 h stall line brings it back once.
+    later = NOW + timedelta(hours=15)
+    assert S.candidate_threads(db, org.id, now=later) == [conv.id]
+    row.mined_at = later
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=later + timedelta(hours=1)) == []
+    # A new prompt version brings it back.
+    row.prompt_version = "v0.9"
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=later + timedelta(hours=1)) == [conv.id]
+
+
+@pg
+def test_mine_thread_stores_encrypted_signals_with_copilot_context(db, fakes):
+    from app.models.dm_copilot import InstagramConversationInsight
+    from app.services import dm_copilot_thread as copilot
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    newest = copilot.newest_event_id(db, conv)
+    db.add(InstagramConversationInsight(
+        org_id=org.id, conversation_id=conv.id, last_event_id=newest,
+        analysis_encrypted=copilot._encrypt({"summary": ["Wants clients from IG", "Asked about small accounts"]}),
+        stage_flags={"unaware": True, "problem": True, "solution": False, "product": False}))
+    db.flush()
+    fakes.answer = ANSWER
+
+    row = S.mine_thread(db, conv, now=NOW)
+    call = fakes.calls[0]
+    assert call["feature"] == P.FEATURE and call["prompt_version"] == P.PROMPT_VERSION and call["org_id"] == org.id
+    assert "Wants clients from IG Asked about small accounts" in call["user"]
+    assert "<state>stalled</state>" in call["user"]
+    assert row.last_event_id == newest and row.prompt_version == P.PROMPT_VERSION
+    assert row.stalled_stage == "problem"  # furthest met copilot stage
+    assert row.stall_point_key and len(row.stall_point_key) == 24
+    assert "followers" not in (row.signals_encrypted or "")  # encrypted at rest
+    data = S.read_signals(row)
+    assert data["questions"][0]["label"] == "Does it work with a small following?"
+    assert data["stall"]["stall_point_label"] == "after we send the VSL link"
+    assert row.tokens_in > 0 and row.tokens_out > 0
+
+
+@pg
+def test_stale_copilot_summary_is_ignored_and_stage_falls_back_to_card(db, fakes):
+    from app.models.client import Client, LifecycleState
+    from app.models.dm_copilot import InstagramConversationInsight
+    from app.services import dm_copilot_thread as copilot
+
+    org = _org(db)
+    client = Client(org_id=org.id, first_name="L", last_name="X", lifecycle_state=LifecycleState.ENGAGED)
+    db.add(client)
+    db.flush()
+    conv = _thread(db, org, STALLED, client_id=client.id)
+    db.add(InstagramConversationInsight(org_id=org.id, conversation_id=conv.id, last_event_id=uuid.uuid4(),
+                                        analysis_encrypted=copilot._encrypt({"summary": ["OLD SUMMARY"]}),
+                                        stage_flags={"unaware": True}))
+    db.flush()
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=NOW)
+    assert "OLD SUMMARY" not in fakes.calls[0]["user"]
+    assert row.stalled_stage == "engaged_lead"
+
+
+@pg
+def test_not_stalled_thread_stores_no_stall(db, fakes):
+    org = _org(db)
+    conv = _thread(db, org, [("outbound", 30, "hey"), ("inbound", 10, "Does this work if I only have 2k followers?")])
+    fakes.answer = ANSWER
+    row = S.mine_thread(db, conv, now=NOW)
+    assert row.stall_point_key is None and row.stalled_stage is None
+    assert S.read_signals(row)["stall"] is None
+
+
+@pg
+def test_mine_org_respects_flag_caps_and_failures(db, fakes, monkeypatch):
+    org = _org(db)
+    for _ in range(3):
+        _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_ENABLED", False)
+    assert S.mine_org(db, org.id, limit=10, now=NOW) == {"mined": 0, "skipped": 0, "failed": 0}
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_ENABLED", True)
+
+    fakes.caps = {"dm_signals_hour": 1}
+    assert S.mine_org(db, org.id, limit=10, now=NOW)["mined"] == 1  # global hour spent after one
+
+    fakes.counters, fakes.caps = {}, {"dm_signals_day": 1}
+    out = S.mine_org(db, org.id, limit=10, now=NOW)
+    assert out["mined"] == 1 and out["skipped"] == 1  # second hits the daily cap and stops
+
+    fakes.counters, fakes.caps, fakes.fail = {}, {}, True
+    out = S.mine_org(db, org.id, limit=10, now=NOW)
+    assert out["mined"] == 0 and out["skipped"] == 1
+    assert len(S.candidate_threads(db, org.id, now=NOW)) == 1  # still due, previous signals kept
+
+
+@pg
+def test_queue_hourly(db, fakes, monkeypatch):
+    import app.long_jobs as long_jobs
+
+    a = _org(db)
+    b = _org(db, ig_account="17841400000000002")
+    queued = []
+    monkeypatch.setattr(long_jobs, "schedule_background_work", lambda fn, bt, *args, **kw: queued.append(args))
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_MAX_THREADS_PER_HOUR", 10)
+    monkeypatch.setattr(S, "orgs_with_threads", lambda db, now=None: [a.id, b.id])
+    assert S.queue_hourly(db, now=NOW) == 2
+    assert sorted(queued) == sorted([(str(a.id), 5), (str(b.id), 5)])
+
+    monkeypatch.setattr(S.settings, "DM_SIGNALS_ENABLED", False)
+    assert S.queue_hourly(db, now=NOW) == 0
