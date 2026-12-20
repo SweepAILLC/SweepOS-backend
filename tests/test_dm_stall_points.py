@@ -237,3 +237,28 @@ def test_lead_who_booked_after_stalling_leaves_the_counts(db):
     p = _points(db, org)["after sending the booking link"]
     assert (p.reached_count, p.stalled_count) == (1, 1)
     assert SP.list_points_payload(db, org.id)[0]["enough_data"] is False
+
+
+@pg
+def test_revived_then_booked_still_counts_as_a_comeback(db):
+    from sqlalchemy import text
+
+    from app.models.client import Client
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.models.instagram_conversation import InstagramConversation
+
+    org = _org(db)
+    _stalled_thread(db, org, "after sending the VSL")
+    _stalled_thread(db, org, "after sending the VSL", reply_after_min=90)
+    SP.sync_new_points(db, org.id, now=NOW)
+    revived = [s for s in db.query(InstagramConversationSignal).filter_by(org_id=org.id).all()]
+    client = Client(org_id=org.id, first_name="L", last_name="X")
+    db.add(client)
+    db.flush()
+    db.execute(text("UPDATE clients SET lifecycle_state = 'BOOKED' WHERE id = :id"), {"id": str(client.id)})
+    for s in revived:  # both threads' cards are booked now; only one lead had replied
+        db.query(InstagramConversation).get(s.conversation_id).client_id = client.id
+    db.flush()
+    SP.recount(db, org.id, now=NOW)
+    p = _points(db, org)["after sending the VSL"]
+    assert (p.reached_count, p.stalled_count, p.revived_count, p.median_reply_minutes) == (1, 0, 1, 90)

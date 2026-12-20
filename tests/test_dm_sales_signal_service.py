@@ -419,3 +419,20 @@ def test_one_mining_pass_per_org_at_a_time(db):
             assert first is True and second is False
     with S.org_mining_lock(db, org.id) as again:
         assert again is True
+
+
+@pg
+def test_error_after_the_model_call_counts_as_a_failure(db, fakes, monkeypatch):
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+
+    def broken_store(*a, **kw):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(S, "store", broken_store)
+    monkeypatch.setattr(db, "rollback", lambda: None)  # the test session's rollback would drop the fixtures
+    out = S.mine_org(db, org.id, limit=5, now=NOW)
+    assert out["failed"] == 1
+    assert S.get_row(db, conv).failure_count == 1
+    assert S.candidate_threads(db, org.id, now=NOW + timedelta(hours=1)) == []

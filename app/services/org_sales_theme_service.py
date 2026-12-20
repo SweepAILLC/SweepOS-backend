@@ -455,7 +455,9 @@ def list_validated_themes_payload(
             "sample_quotes": (r.sample_quotes or [])[:5],
         }
         if tuple(sources) != ("check_in",):
-            item["source"] = r.source  # only when DM themes may be mixed in; default shape unchanged
+            # Only when DM themes may be mixed in; default shape unchanged. With both pools the
+            # same theme_key can appear once per source: key on (theme_key, source).
+            item["source"] = r.source
         if detail:
             item["kind"] = r.kind
             item["closed_won_count"] = int(r.closed_won_count or 0)

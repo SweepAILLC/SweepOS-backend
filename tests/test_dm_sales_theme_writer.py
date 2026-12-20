@@ -144,3 +144,35 @@ def test_full_theme_does_not_count_unrecorded_threads(db, monkeypatch):
     for _ in range(3):  # b re-mined three times while the theme is full
         W.apply(db, b, current=_signals(PRICE), previous=_signals(PRICE), now=NOW)
     assert _themes(db, org)["k_price"].occurrence_count == 1
+
+
+def _stored(sig, written):
+    """What store() keeps: the signals plus which quote the thread owns in which theme."""
+    return {**sig, "theme_quotes": written}
+
+
+@pg
+def test_forget_after_near_duplicate_merge_removes_the_quote(db):
+    org = _org(db)
+    a, b = _row(db, org), _row(db, org)
+    W.apply(db, a, current=_signals(("objection", "k1", "Program is too expensive right now", "too expensive")), now=NOW)
+    sig_b = _signals(("objection", "k2", "Program too expensive for now right", "pricey"))
+    written = W.apply(db, b, current=sig_b, now=NOW)
+    assert written == {"k1": "pricey"}
+    W.take_back_thread(db, b, _stored(sig_b, written))
+    assert _themes(db, org)["k1"].sample_quotes == ["too expensive"]
+
+
+@pg
+def test_remine_with_a_new_quote_then_forget_leaves_nothing(db):
+    org = _org(db)
+    a, t = _row(db, org), _row(db, org)
+    W.apply(db, a, current=_signals(PRICE), now=NOW)
+    first = _signals(("objection", "k_price", "Too expensive right now", "cannot pay that"))
+    w1 = W.apply(db, t, current=first, now=NOW)
+    second = _signals(("objection", "k_price", "Too expensive right now", "I can't afford it"))
+    w2 = W.apply(db, t, current=second, previous=_stored(first, w1), now=NOW)
+    theme = _themes(db, org)["k_price"]
+    assert theme.occurrence_count == 2 and "cannot pay that" not in theme.sample_quotes
+    W.take_back_thread(db, t, _stored(second, w2))
+    assert _themes(db, org)["k_price"].sample_quotes == ["too expensive for me"]

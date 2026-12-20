@@ -309,6 +309,8 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     try:
         if not take_daily_allowance(org_id):
             raise MiningSkipped("daily cap")
+        if not take_hourly_allowance():
+            raise MiningSkipped("hour cap")  # the global hour is spent; the rest go next hour
         system = prompt.system_prompt()
         user = prompt.user_prompt(msgs, stalled=stalled, theme_labels=themes, stall_point_labels=points,
                                   copilot_summary=summary)
@@ -420,7 +422,6 @@ def store(
         db.add(row)
     previous = read_signals(row)
     stall = signals.get("stall") or None
-    row.signals_encrypted = copilot._encrypt(signals)
     if stall:
         row.stall_point_key = stall["stall_point_key"]
         row.stalled_stage = stage or None
@@ -436,7 +437,9 @@ def store(
     row.tokens_in, row.tokens_out = tokens
     row.failure_count = 0
     db.flush()
-    dm_sales_theme_writer.apply(db, row, current=signals, previous=previous, now=now)
+    written = dm_sales_theme_writer.apply(db, row, current=signals, previous=previous, now=now)
+    # Which sample quote this thread owns in which theme, so a forget removes exactly that.
+    row.signals_encrypted = copilot._encrypt({**signals, "theme_quotes": written})
     db.commit()
     return row
 
@@ -452,8 +455,6 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
     if not enabled():
         return stats
     for conv_id in candidate_threads(db, org_id, now=now, limit=limit):
-        if not take_hourly_allowance():
-            break  # the global hour is spent; the rest go next hour
         conv = (
             db.query(InstagramConversation)
             .filter(InstagramConversation.id == conv_id, InstagramConversation.org_id == org_id)
@@ -467,12 +468,15 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
         except MiningSkipped as exc:
             # Raised before anything is written, so there is nothing to roll back.
             stats["skipped"] += 1
-            if str(exc) in ("daily cap", "no model", "budget"):
+            if str(exc) in ("daily cap", "hour cap", "no model", "budget"):
                 break
         except Exception:
             db.rollback()
             stats["failed"] += 1
             logger.exception("dm signals: thread failed org=%s", org_id)
+            newest = copilot.newest_event_id(db, conv)
+            if newest is not None:
+                record_failure(db, conv, newest=newest, now=now or datetime.now(timezone.utc))
     return stats
 
 

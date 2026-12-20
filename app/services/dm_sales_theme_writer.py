@@ -42,6 +42,16 @@ def _contributions(signals: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, str
     return out
 
 
+def written_quotes(signals: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Theme key -> the sample quote this thread put there, as recorded at store time (keys
+    are the themes it joined, including near-duplicate merges). Older rows fall back to
+    their own keys and quotes."""
+    recorded = (signals or {}).get("theme_quotes")
+    if isinstance(recorded, dict):
+        return {str(k): str(v or "") for k, v in recorded.items()}
+    return {k: v["quote"] for k, v in _contributions(signals).items()}
+
+
 def _words(label: str) -> set:
     return set(_word_core(label).split())
 
@@ -91,24 +101,31 @@ def _get_or_create(db: Session, org_id: uuid.UUID, key: str, label: str, kind: s
     )
 
 
-def _add(row: OrgSalesContentTheme, conv_id: str, quote: str, now: datetime) -> None:
+def _add(row: OrgSalesContentTheme, conv_id: str, quote: str, prev_written: str, now: datetime) -> str:
+    """Count the thread once and keep its one sample quote current. Returns the quote this
+    thread now owns in sample_quotes ("" when none), so it can be taken back exactly."""
     max_ids = int(getattr(settings, "ORG_SALES_THEME_MAX_CONTRIBUTING_CLIENTS", 500) or 500)
     max_samples = int(getattr(settings, "ORG_SALES_THEME_MAX_SAMPLE_QUOTES", 8) or 8)
     ids = [str(x) for x in (row.contributing_client_ids or []) if x]
-    if conv_id in ids:
-        row.last_seen_at = now
-        return
-    if len(ids) >= max_ids:
-        row.last_seen_at = now  # full: counts stay tied to the ids we can take back
-        return
-    ids.append(conv_id)
-    row.contributing_client_ids = ids
-    row.occurrence_count = int(row.occurrence_count or 0) + 1
-    row.distinct_client_count = len(set(ids))
     row.last_seen_at = now
+    if conv_id not in ids:
+        if len(ids) >= max_ids:
+            return ""  # full: counts stay tied to the ids we can take back
+        ids.append(conv_id)
+        row.contributing_client_ids = ids
+        row.occurrence_count = int(row.occurrence_count or 0) + 1
+        row.distinct_client_count = len(set(ids))
     samples = [str(s) for s in (row.sample_quotes or []) if s]
-    if quote and quote not in samples and len(samples) < max_samples:
-        row.sample_quotes = samples + [quote]
+    if prev_written and prev_written != quote:
+        samples = [s for s in samples if s != prev_written]  # the thread now says something else
+    written = ""
+    if quote and quote in samples:
+        written = quote if prev_written == quote else ""
+    elif quote and len(samples) < max_samples:
+        samples.append(quote)
+        written = quote
+    row.sample_quotes = samples
+    return written
 
 
 def _take_back(db: Session, row: OrgSalesContentTheme, conv_id: str, quote: str) -> None:
@@ -135,7 +152,7 @@ def apply(
     """Bring the org's DM themes in line with this thread's current signals. Returns the
     theme keys the thread now contributes to (also stored on the row). Caller commits."""
     conv_id = str(row.conversation_id)
-    prev_quotes = {k: v["quote"] for k, v in _contributions(previous).items()}
+    prev_quotes = written_quotes(previous)
     before = set(row.theme_keys or [])
     existing = _org_rows(db, row.org_id)
     after: Dict[str, Dict[str, str]] = {}
@@ -149,20 +166,21 @@ def apply(
         theme = existing.get(key)
         if theme is not None:
             _take_back(db, theme, conv_id, prev_quotes.get(key, ""))
+    written: Dict[str, str] = {}
     for key, item in after.items():
         theme = existing.get(key) or _get_or_create(db, row.org_id, key, item["label"], item["kind"], now)
         existing[key] = theme
-        _add(theme, conv_id, item["quote"], now)
+        written[key] = _add(theme, conv_id, item["quote"], prev_quotes.get(key, ""), now)
 
     row.theme_keys = sorted(after)
     db.flush()
-    return row.theme_keys
+    return written
 
 
 def take_back_thread(db: Session, row: InstagramConversationSignal, previous: Optional[Dict[str, Any]]) -> None:
     """A deleted thread or a disconnected account: remove everything it contributed."""
     conv_id = str(row.conversation_id)
-    quotes = {k: v["quote"] for k, v in _contributions(previous).items()}
+    quotes = written_quotes(previous)
     existing = _org_rows(db, row.org_id)
     for key in row.theme_keys or []:
         theme = existing.get(key)

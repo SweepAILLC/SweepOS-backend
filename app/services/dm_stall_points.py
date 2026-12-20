@@ -273,7 +273,8 @@ _COUNTS_SQL = text(
       AND s.stall_point_key IS NOT NULL
       AND s.stalled_at >= :cutoff
       -- a lead who booked or bought later is not stuck here, even without a DM reply
-      AND (cl.id IS NULL OR lower(cl.lifecycle_state::text) NOT IN :excluded)
+      -- (a lead who replied first still counts as a comeback)
+      AND (r.first_reply IS NOT NULL OR cl.id IS NULL OR lower(cl.lifecycle_state::text) NOT IN :excluded)
     GROUP BY s.stall_point_key
     """
 ).bindparams(bindparam("excluded", expanding=True))
