@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 
 LLM_TIMEOUT_SEC = 30.0
 MAX_TOKENS = 1400  # 5 questions + 5 objections + a stall fit with room; a cut-off answer fails
+JOB_TIMEOUT_SEC = 1800
+# A pass stops taking threads early enough that the last model call finishes inside the job.
+PASS_BUDGET_SEC = JOB_TIMEOUT_SEC - 4 * 30 - 120
 MAX_FAILURES = 3  # tries per newest message before the thread waits for a new one
 RETRY_AFTER = timedelta(hours=6)
 THEME_LABELS_MAX = prompt.KNOWN_LABELS_MAX
@@ -454,7 +458,10 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
     stats = {"mined": 0, "skipped": 0, "failed": 0}
     if not enabled():
         return stats
+    deadline = time.monotonic() + PASS_BUDGET_SEC
     for conv_id in candidate_threads(db, org_id, now=now, limit=limit):
+        if time.monotonic() >= deadline:
+            break  # the rest go next hour; the job must not be killed mid-pass
         conv = (
             db.query(InstagramConversation)
             .filter(InstagramConversation.id == conv_id, InstagramConversation.org_id == org_id)
@@ -470,7 +477,9 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
             stats["skipped"] += 1
             if str(exc) in ("daily cap", "hour cap", "no model", "budget"):
                 break
-        except Exception:
+        except Exception as exc:
+            if type(exc).__name__ in ("JobTimeoutException", "TimeoutException"):
+                raise  # the job ran out of time: not this thread's fault
             db.rollback()
             stats["failed"] += 1
             logger.exception("dm signals: thread failed org=%s", org_id)
@@ -548,7 +557,7 @@ def queue_hourly(db: Session, *, now: Optional[datetime] = None) -> int:
     queued = 0
     for org_id in org_ids:
         try:
-            schedule_background_work(mine_org_job, None, str(org_id), share, prefer_rq=True, job_timeout=1800)
+            schedule_background_work(mine_org_job, None, str(org_id), share, prefer_rq=True, job_timeout=JOB_TIMEOUT_SEC)
             queued += 1
         except Exception:
             logger.exception("dm signals: queue failed org=%s", org_id)

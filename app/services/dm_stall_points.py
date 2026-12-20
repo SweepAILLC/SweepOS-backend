@@ -185,14 +185,18 @@ def regroup(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -
         return False
     if not sliding_window_try_acquire(f"dm_stall_regroup:{org_id}", 1, REGROUP_WINDOW_SEC):
         return False
+    keys = [p.key for p in points]
+    user = user_prompt(points)
     db.commit()  # no row locks held across the model call
     try:
-        raw = chat_json(system_prompt(), user_prompt(points), temperature=0.1, timeout=LLM_TIMEOUT_SEC, org_id=org_id,
+        raw = chat_json(system_prompt(), user, temperature=0.1, timeout=LLM_TIMEOUT_SEC, org_id=org_id,
                         model=signals_model() or None, max_tokens=1200, feature=FEATURE, prompt_version=PROMPT_VERSION)
     except Exception as exc:
         logger.info("dm stall regroup llm failed org=%s err=%s", org_id, type(exc).__name__)
         return False
-    return apply_groups(db, org_id, points, parse_groups(raw, len(points)), now=now)
+    # A point may have been deleted (a forget recounted) during the call: those slots are None.
+    alive = {p.key: p for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all()}
+    return apply_groups(db, org_id, [alive.get(k) for k in keys], parse_groups(raw, len(keys)), now=now)
 
 
 def apply_groups(
@@ -204,7 +208,8 @@ def apply_groups(
     member_of = {}
     for gi, g in enumerate(groups):
         for i in g["members"]:
-            member_of[points[i].key] = gi
+            if points[i] is not None:
+                member_of[points[i].key] = gi
     targets = [g["key"] for g in groups]
     # A target that is another group's member, or shared by two groups, would be moved twice.
     groups = [
@@ -212,7 +217,9 @@ def apply_groups(
         if member_of.get(g["key"], gi) == gi and targets.count(g["key"]) == 1
     ]
     for g in groups:
-        members = [points[i] for i in g["members"]]
+        members = [points[i] for i in g["members"] if points[i] is not None]
+        if not members:
+            continue
         member_keys = {m.key for m in members}
         if len(members) == 1 and members[0].key == g["key"]:
             continue

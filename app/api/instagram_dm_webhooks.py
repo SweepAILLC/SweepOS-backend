@@ -399,6 +399,9 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         purge_dm_signals(db, org_id)
         db.query(InstagramDmEvent).filter(InstagramDmEvent.org_id == org_id).delete(synchronize_session=False)
         db.query(InstagramConversation).filter(InstagramConversation.org_id == org_id).delete(synchronize_session=False)
+        # Again after the threads are gone: a mining store that held a thread's row lock has
+        # committed by now, and any theme row it added is visible to this delete.
+        purge_dm_signals(db, org_id)
         db.query(InboundWebhookEvent).filter(
             InboundWebhookEvent.org_id == org_id, InboundWebhookEvent.provider == PROVIDER
         ).delete(synchronize_session=False)

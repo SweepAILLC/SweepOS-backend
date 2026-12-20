@@ -436,3 +436,114 @@ def test_error_after_the_model_call_counts_as_a_failure(db, fakes, monkeypatch):
     assert out["failed"] == 1
     assert S.get_row(db, conv).failure_count == 1
     assert S.candidate_threads(db, org.id, now=NOW + timedelta(hours=1)) == []
+
+
+def _dm_theme_count(db, org):
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    return db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").count()
+
+
+def _lead_mid(db, conv):
+    from app.models.instagram_dm_event import InstagramDmEvent
+
+    return (db.query(InstagramDmEvent.raw_ig_message_id)
+            .filter_by(conversation_id=conv.id, direction="inbound").first()[0])
+
+
+@pg
+def test_unsent_message_takes_its_quotes_back(db, fakes):
+    from app.services.instagram_dm_ingest import _wipe_deleted
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    S.mine_thread(db, conv, now=NOW)
+    assert _dm_theme_count(db, org) == 1
+    _wipe_deleted(db, org.id, _lead_mid(db, conv), participant_id="x", outbound=False, sent_at=NOW)
+    assert S.get_row(db, conv) is None and _dm_theme_count(db, org) == 0
+    assert S.candidate_threads(db, org.id, now=NOW) == [conv.id]  # re-mined from what is left
+
+
+@pg
+def test_edited_message_takes_its_quotes_back(db, fakes):
+    from app.services.instagram_dm_ingest import _apply_edit
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    S.mine_thread(db, conv, now=NOW)
+    _apply_edit(db, org.id, _lead_mid(db, conv), "never mind")
+    assert S.get_row(db, conv) is None and _dm_theme_count(db, org) == 0
+
+
+@pg
+def test_pass_stops_at_its_time_budget(db, fakes, monkeypatch):
+    org = _org(db)
+    _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    monkeypatch.setattr(S, "PASS_BUDGET_SEC", -1)
+    assert S.mine_org(db, org.id, limit=5, now=NOW) == {"mined": 0, "skipped": 0, "failed": 0}
+
+
+@pg
+def test_job_timeout_is_not_blamed_on_the_thread(db, fakes, monkeypatch):
+    class JobTimeoutException(Exception):
+        pass
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+
+    def slow_store(*a, **kw):
+        raise JobTimeoutException("1800s")
+
+    monkeypatch.setattr(S, "store", slow_store)
+    with pytest.raises(JobTimeoutException):
+        S.mine_org(db, org.id, limit=5, now=NOW)
+    assert S.get_row(db, conv) is None
+
+
+def _api(db, user):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import auth, instagram_dm
+    from app.api.deps import get_current_user, get_db
+
+    app = FastAPI()
+    app.include_router(auth.router, prefix="/auth")
+    app.include_router(instagram_dm.router, prefix="/instagram-dm")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    return TestClient(app)
+
+
+@pg
+def test_rest_reads_are_org_scoped_and_keep_the_default_shape(db, fakes):
+    from app.models.user import User
+    from app.services import dm_stall_points as SP
+
+    org = _org(db)
+    other = _org(db, ig_account="17841400000000002")
+    for o in (org, other):
+        for _ in range(3):
+            fakes.answer = ANSWER
+            S.mine_thread(db, _thread(db, o, STALLED), now=datetime.now(timezone.utc))
+        SP.sync_new_points(db, o.id)
+        SP.recount(db, o.id)
+    user = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(user)
+    db.flush()
+    api = _api(db, user)
+
+    calls = api.get("/auth/me/sales-content-themes").json()["themes"]
+    assert all("source" not in t for t in calls)  # default: calls only, old shape
+    dm = api.get("/auth/me/sales-content-themes?source=dm").json()["themes"]
+    assert len(dm) == 1 and dm[0]["source"] == "dm" and dm[0]["distinct_client_count"] == 3
+    assert api.get("/auth/me/sales-content-themes?source=bogus").status_code == 422
+
+    points = api.get("/instagram-dm/stall-points").json()["stall_points"]
+    assert len(points) == 1 and points[0]["reached_count"] == 3 and points[0]["enough_data"] is True
+    assert api.get("/instagram-dm/stall-points?limit=0").status_code == 422
+    assert api.get("/instagram-dm/stall-points?limit=51").status_code == 422
