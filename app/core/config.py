@@ -383,6 +383,18 @@ class Settings(BaseSettings):
     DM_COPILOT_PLAYBOOK_MODEL: Optional[str] = None
     # Thread reads + "More like this" calls per org per rolling 24 h (0 = no cap).
     DM_COPILOT_MAX_CALLS_PER_DAY_PER_ORG: int = 800
+    # DM sales signals: mine settled threads for questions, objections and stall points.
+    # Off until the privacy policy names LLM processing of DM text (see the DM sales signals PRD).
+    DM_SIGNALS_ENABLED: bool = False
+    DM_SIGNALS_MAX_THREADS_PER_DAY_PER_ORG: int = 300
+    # All orgs together per hour, shared fairly, so one big inbox cannot starve the rest.
+    DM_SIGNALS_MAX_THREADS_PER_HOUR: int = 120
+    # A thread is mined once no message has arrived for this long.
+    DM_SIGNALS_SETTLE_HOURS: int = 6
+    DM_SIGNALS_LOOKBACK_DAYS: int = 120
+    DM_SIGNALS_LLM_MODEL: Optional[str] = None  # defaults to DM_COPILOT_PLAYBOOK_MODEL, then HEALTH_SCORE_LLM_MODEL
+    # Stalled: we sent the last message and the lead has not replied for this long.
+    DM_STALL_HOURS: int = 24
     # Raised for schema v2 (combined narrative+score sections, intentionality/emotional
     # critique, weaknesses root-cause) — deeper analysis needs more transcript in and
     # more room to write out, vs. the old compact per-dimension mini-verdicts.
