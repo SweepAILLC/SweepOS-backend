@@ -25,6 +25,19 @@ from app.services.instagram_dm_pipeline import stage_for_state
 EXCLUDED_STAGES = frozenset({"booked", "closed"})
 
 
+def excluded_lifecycle_values() -> list:
+    """Client lifecycle values whose card sits in a booked or closed column."""
+    from app.services.instagram_dm_pipeline import STATE_TO_STAGE
+
+    return sorted(v for v, stage in STATE_TO_STAGE.items() if stage in EXCLUDED_STAGES)
+
+
+def excluded_lifecycle_states() -> list:
+    from app.models.client import LifecycleState
+
+    return [LifecycleState(v) for v in excluded_lifecycle_values()]
+
+
 @dataclass(frozen=True)
 class StalledThread:
     conversation_id: uuid.UUID

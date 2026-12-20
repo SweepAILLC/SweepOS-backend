@@ -208,3 +208,32 @@ def test_overlapping_groups_are_ignored(db):
     SP.recount(db, org.id, now=NOW)
     # The first group is dropped; the second merges budget + vsl; video stays on its own.
     assert set(_points(db, org)) == {"after sharing the video", "after money talk"}
+
+
+@pg
+def test_lead_who_booked_after_stalling_leaves_the_counts(db):
+    from app.models.client import Client
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.models.instagram_conversation import InstagramConversation
+
+    org = _org(db)
+    _stalled_thread(db, org, "after sending the booking link")
+    key = _stalled_thread(db, org, "after sending the booking link")
+    SP.sync_new_points(db, org.id, now=NOW)
+    SP.recount(db, org.id, now=NOW)
+    assert _points(db, org)["after sending the booking link"].stalled_count == 2
+
+    # One lead books through the calendar without another DM; the legacy lowercase label counts too.
+    sig = db.query(InstagramConversationSignal).filter_by(org_id=org.id, stall_point_key=key).first()
+    conv = db.query(InstagramConversation).get(sig.conversation_id)
+    client = Client(org_id=org.id, first_name="L", last_name="X")
+    db.add(client)
+    db.flush()
+    from sqlalchemy import text
+    db.execute(text("UPDATE clients SET lifecycle_state = 'booked' WHERE id = :id"), {"id": str(client.id)})
+    conv.client_id = client.id
+    db.flush()
+    SP.recount(db, org.id, now=NOW)
+    p = _points(db, org)["after sending the booking link"]
+    assert (p.reached_count, p.stalled_count) == (1, 1)
+    assert SP.list_points_payload(db, org.id)[0]["enough_data"] is False

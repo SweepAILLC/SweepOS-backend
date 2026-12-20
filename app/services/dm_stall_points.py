@@ -21,7 +21,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.core.ai_persona import SWEEPBOT_SYSTEM
@@ -42,6 +42,7 @@ DESCRIPTION_CHARS = 240
 MAX_POINTS_IN = 60
 REGROUP_WINDOW_SEC = 86400
 LLM_TIMEOUT_SEC = 30.0
+MIN_THREADS_FOR_PATTERN = 3  # same bar as a validated theme; fewer is shown as early
 
 _TASK = """
 # version: v1.0
@@ -258,6 +259,8 @@ _COUNTS_SQL = text(
            min(s.stalled_at) AS first_seen,
            max(s.stalled_at) AS last_seen
     FROM instagram_conversation_signals s
+    JOIN instagram_conversations c ON c.id = s.conversation_id AND c.org_id = s.org_id
+    LEFT JOIN clients cl ON cl.id = c.client_id AND cl.org_id = c.org_id
     LEFT JOIN LATERAL (
         SELECT min(e.sent_at) AS first_reply
         FROM instagram_dm_events e
@@ -269,16 +272,21 @@ _COUNTS_SQL = text(
     WHERE s.org_id = :org
       AND s.stall_point_key IS NOT NULL
       AND s.stalled_at >= :cutoff
+      -- a lead who booked or bought later is not stuck here, even without a DM reply
+      AND (cl.id IS NULL OR lower(cl.lifecycle_state::text) NOT IN :excluded)
     GROUP BY s.stall_point_key
     """
-)
+).bindparams(bindparam("excluded", expanding=True))
 
 
 def recount(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> int:
     """Set every point's counts from this org's threads; drop points with no threads.
     Returns how many points remain."""
     now = now or datetime.now(timezone.utc)
-    counts = {r.key: r for r in db.execute(_COUNTS_SQL, {"org": str(org_id), "cutoff": _lookback_cutoff(now)}).all()}
+    from app.services.dm_stall import excluded_lifecycle_values
+
+    params = {"org": str(org_id), "cutoff": _lookback_cutoff(now), "excluded": excluded_lifecycle_values()}
+    counts = {r.key: r for r in db.execute(_COUNTS_SQL, params).all()}
     remaining = 0
     for p in db.query(OrgDmStallPoint).filter(OrgDmStallPoint.org_id == org_id).all():
         c = counts.get(p.key)
@@ -328,6 +336,7 @@ def list_points_payload(db: Session, org_id: uuid.UUID, *, limit: int = 20) -> L
             "description": p.description,
             "playbook_stage": p.playbook_stage,
             "reached_count": int(p.reached_count or 0),
+            "enough_data": int(p.reached_count or 0) >= MIN_THREADS_FOR_PATTERN,
             "stalled_count": int(p.stalled_count or 0),
             "revived_count": int(p.revived_count or 0),
             "median_reply_minutes": p.median_reply_minutes,

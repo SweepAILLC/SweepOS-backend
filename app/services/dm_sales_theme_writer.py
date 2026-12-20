@@ -67,6 +67,8 @@ def _org_rows(db: Session, org_id: uuid.UUID) -> Dict[str, OrgSalesContentTheme]
     rows = (
         db.query(OrgSalesContentTheme)
         .filter(OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == SOURCE)
+        .order_by(OrgSalesContentTheme.theme_key)
+        .with_for_update()  # read-modify-write of ids and counts: a parallel store or forget waits
         .all()
     )
     return {r.theme_key: r for r in rows}

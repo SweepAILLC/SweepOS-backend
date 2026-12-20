@@ -377,3 +377,45 @@ def test_failing_thread_is_retried_a_few_times_then_waits(db, fakes):
     fakes.answer = ANSWER
     row = S.mine_thread(db, conv, now=t)
     assert row.failure_count == 0 and S.read_signals(row)["questions"]
+
+
+@pg
+def test_budget_errors_skip_without_counting_a_failure(db, fakes):
+    from app.core.llm_exceptions import LLMBudgetExceededError
+    from app.services import llm_client
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+
+    def over_budget(system, user, **kw):
+        raise LLMBudgetExceededError("over")
+
+    llm_client.chat_json = over_budget  # restored by the fixture's monkeypatch
+    with pytest.raises(S.MiningSkipped, match="budget"):
+        S.mine_thread(db, conv, now=NOW)
+    assert S.get_row(db, conv) is None
+    assert S.candidate_threads(db, org.id, now=NOW) == [conv.id]
+
+
+@pg
+def test_booked_lead_is_not_remined_at_the_stall_line(db, fakes):
+    from app.models.client import Client, LifecycleState
+
+    org = _org(db)
+    client = Client(org_id=org.id, first_name="L", last_name="X", lifecycle_state=LifecycleState.BOOKED)
+    db.add(client)
+    db.flush()
+    conv = _thread(db, org, [("inbound", 40, "booked!"), ("outbound", 20, "see you thursday")], client_id=client.id)
+    fakes.answer = {**ANSWER, "stall": None}
+    S.mine_thread(db, conv, now=NOW - timedelta(hours=12))  # mined once it settled
+    assert S.candidate_threads(db, org.id, now=NOW) == []  # 24 h line crossed, but it is booked
+
+
+@pg
+def test_one_mining_pass_per_org_at_a_time(db):
+    org = _org(db)
+    with S.org_mining_lock(db, org.id) as first:
+        with S.org_mining_lock(db, org.id) as second:
+            assert first is True and second is False
+    with S.org_mining_lock(db, org.id) as again:
+        assert again is True

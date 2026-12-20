@@ -21,14 +21,16 @@ import json
 import logging
 import math
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.client import Client
+from app.core.llm_exceptions import LLMBudgetExceededError, LLMSlotUnavailableError
+from app.models.client import Client, lifecycle_state_in
 from app.models.dm_copilot import InstagramConversationInsight
 from app.models.dm_sales_signals import InstagramConversationSignal, OrgDmStallPoint
 from app.models.instagram_conversation import InstagramConversation
@@ -99,12 +101,15 @@ def candidate_threads(
         newest.c.direction == "outbound",
         newest.c.sent_at <= now - timedelta(hours=hours),
         sig.mined_at < newest.c.sent_at + timedelta(hours=hours),
+        # A booked or closed lead's silence is not a stall: no second call for it.
+        or_(Client.id.is_(None), ~lifecycle_state_in(*dm_stall.excluded_lifecycle_states())),
     )
     rows = (
         db.query(InstagramConversation.id)
         .select_from(InstagramConversation)
         .join(newest, newest.c.id.isnot(None))
         .outerjoin(sig, and_(sig.conversation_id == InstagramConversation.id, sig.org_id == InstagramConversation.org_id))
+        .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == InstagramConversation.org_id))
         .filter(
             InstagramConversation.org_id == org_id,
             InstagramConversation.is_lead.is_(True),
@@ -319,6 +324,9 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
                 feature=prompt.FEATURE,
                 prompt_version=prompt.PROMPT_VERSION,
             )
+        except (LLMBudgetExceededError, LLMSlotUnavailableError) as exc:
+            # Nothing was asked of the model: not the thread's fault, so no failure is counted.
+            raise MiningSkipped("budget") from exc
         except Exception as exc:
             logger.info("dm signals llm failed org=%s err=%s", org_id, type(exc).__name__)
             record_failure(db, conv, newest=newest, now=now)
@@ -459,7 +467,7 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
         except MiningSkipped as exc:
             # Raised before anything is written, so there is nothing to roll back.
             stats["skipped"] += 1
-            if str(exc) in ("daily cap", "no model"):
+            if str(exc) in ("daily cap", "no model", "budget"):
                 break
         except Exception:
             db.rollback()
@@ -468,17 +476,47 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
     return stats
 
 
+@contextmanager
+def org_mining_lock(db: Session, org_id: uuid.UUID) -> Iterator[bool]:
+    """One mining pass per org at a time: a Postgres advisory lock on its own connection, so it
+    survives the pass's commits. Same pattern as instagram_sync_service.org_sync_lock."""
+    import hashlib
+
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    if engine.dialect.name != "postgresql":
+        yield True
+        return
+    key = int.from_bytes(hashlib.blake2b(f"dm_signals:{org_id}".encode(), digest_size=8).digest(), "big", signed=True)
+    with engine.connect() as lock_conn:
+        if not lock_conn.execute(text("select pg_try_advisory_lock(:k)"), {"k": key}).scalar():
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                lock_conn.execute(text("select pg_advisory_unlock(:k)"), {"k": key})
+                lock_conn.commit()
+            except Exception:
+                lock_conn.invalidate()
+
+
 def mine_org_job(org_id: str, limit: int = 50) -> None:
     """Background entry point (RQ / thread)."""
     from app.db.session import SessionLocal
 
     db = SessionLocal()
     try:
-        stats = mine_org(db, uuid.UUID(org_id), limit=limit)
-        if enabled():
-            from app.services.dm_stall_points import build_org
+        with org_mining_lock(db, uuid.UUID(org_id)) as acquired:
+            if not acquired:
+                logger.info("dm signals: a pass is already running org=%s; skipped", org_id)
+                return
+            stats = mine_org(db, uuid.UUID(org_id), limit=limit)
+            if enabled():
+                from app.services.dm_stall_points import build_org
 
-            build_org(db, uuid.UUID(org_id))
+                build_org(db, uuid.UUID(org_id))
         if stats["mined"] or stats["failed"]:
             logger.info("dm signals org=%s mined=%d skipped=%d failed=%d", org_id, stats["mined"],
                         stats["skipped"], stats["failed"])
