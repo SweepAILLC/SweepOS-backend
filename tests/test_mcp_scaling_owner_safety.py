@@ -256,7 +256,8 @@ def test_proxy_allowlist_is_exactly_the_read_only_org_tools():
     for t in mcp_server.TOOLS:
         expect = (t["annotations"]["readOnlyHint"] and not t["name"].startswith("owner_")
                   and t["name"] not in ("get_connection_context", "get_intelligence_bank",
-                                         "list_brevo_lists", "get_brevo_import_status"))
+                                         "list_brevo_lists", "get_brevo_import_status",
+                                         "get_dm_stall_points"))
         assert (t["name"] in allowed) is expect, t["name"]
     for wanted in ("get_scaling_roadmap", "list_organic_posts_ranked", "get_content_to_client",
                    "get_instagram_performance", "get_sales_dashboard", "get_messaging_matrix",
