@@ -325,6 +325,8 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
+    if not still_connected(db, conv.org_id):
+        raise MiningSkipped("disconnected")  # disconnected after mine_org's check
 
     # Same lock key as the copilot: the two never analyse one thread at the same moment.
     if not copilot._try_lock(conv.id):
@@ -528,7 +530,7 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
         except MiningSkipped as exc:
             # Raised before anything is written, so there is nothing to roll back.
             stats["skipped"] += 1
-            if str(exc) in ("daily cap", "hour cap", "no model", "budget"):
+            if str(exc) in ("daily cap", "hour cap", "no model", "budget", "disconnected"):
                 break
         except Exception as exc:
             if type(exc).__name__ in ("JobTimeoutException", "TimeoutException"):
@@ -579,7 +581,9 @@ def mine_org_job(org_id: str, limit: int = 50) -> None:
                 logger.info("dm signals: a pass is already running org=%s; skipped", org_id)
                 return
             stats = mine_org(db, uuid.UUID(org_id), limit=limit)
-            if enabled():
+            # Regrouping stall points sends their labels (drawn from the DMs) to the model:
+            # never for an org that has disconnected Instagram.
+            if enabled() and still_connected(db, uuid.UUID(org_id)):
                 from app.services.dm_stall_points import build_org
 
                 build_org(db, uuid.UUID(org_id))
