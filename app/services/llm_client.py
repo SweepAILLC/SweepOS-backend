@@ -258,10 +258,11 @@ def _openai_chat_json(
         return _parse_json_object(text), usage
     except ValueError:
         logger.warning(
-            "openai JSON parse failed model=%s finish=%s content_head=%r",
+            # Length only: the output can quote clients and leads verbatim (unredacted).
+            "openai JSON parse failed model=%s finish=%s content_len=%d",
             model_name,
             finish_reason,
-            text[:300],
+            len(text or ""),
         )
         raise
 
