@@ -362,6 +362,11 @@ def transcribe_voice_note(db: Session, org_id: uuid.UUID, event: InstagramDmEven
     index = voice_index(event)
     if index is None:
         raise MediaError("This message has no voice note.", status_code=422)
+    from app.services.dm_sales_signal_service import still_connected
+
+    if not still_connected(db, org_id):
+        # Disconnecting Instagram stops all analysis: no DM audio goes to Whisper.
+        raise MediaError("Instagram is disconnected. Reconnect it to transcribe voice notes.", status_code=409)
     body, ctype = fetch_attachment(db, org_id, event, index)
     if not ctype.startswith(("audio/", "video/")):
         raise MediaError("This attachment is not audio.", status_code=422)

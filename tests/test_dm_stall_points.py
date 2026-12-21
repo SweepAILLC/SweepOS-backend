@@ -1,5 +1,6 @@
 """Per-org stall points: synced from mining, grouped by a (faked) model at most daily,
 counted by query (reached, still stalled, revived, median reply), and kept per org."""
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -293,3 +294,24 @@ def test_a_thread_counts_once_at_its_most_recent_stall(db):
     SP.recount(db, org.id, now=NOW)
     p = _points(db, org)
     assert set(p) == {label} and (p[label].reached_count, p[label].stalled_count) == (1, 1)
+
+
+def test_mcp_serves_no_dm_data_after_instagram_is_disconnected():
+    import uuid as _uuid
+    from unittest.mock import MagicMock, patch
+
+    from app.mcp import server as mcp_server
+
+    db, org_id = MagicMock(), _uuid.uuid4()
+    with patch.object(mcp_server, "_dm_data_allowed", return_value=False), \
+            patch.object(mcp_server, "list_org_sales_themes_for_mcp", return_value={}) as lst, \
+            patch("app.services.dm_stall_points.list_points_payload") as points:
+        mcp_server._run_tool("list_org_sales_themes", {"source": "dm"}, org_id, db)
+        assert lst.call_args.kwargs["source"] == "calls"  # DM quotes never leave after disconnect
+        out = mcp_server._run_tool("get_dm_stall_points", {}, org_id, db)
+        points.assert_not_called()
+        assert json.loads(out["content"][0]["text"])["stall_points"] == []
+    with patch.object(mcp_server, "_dm_data_allowed", return_value=True), \
+            patch.object(mcp_server, "list_org_sales_themes_for_mcp", return_value={}) as lst:
+        mcp_server._run_tool("list_org_sales_themes", {"source": "dm"}, org_id, db)
+        assert lst.call_args.kwargs["source"] == "dm"

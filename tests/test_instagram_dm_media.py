@@ -279,6 +279,24 @@ def test_voice_note_is_transcribed_once_logged_and_searchable(monkeypatch, db):
 
 
 @pg
+def test_no_transcription_after_instagram_is_disconnected(monkeypatch, db):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import instagram_transcript_service as T
+
+    org = _org(db)
+    c, t, msgs = _voice(db, org, "vn9")
+    monkeypatch.setattr(I, "check_sliding_window", lambda *a, **k: None)
+    monkeypatch.setattr(M, "download", lambda url: (b"\x00\x00\x00 ftypM4A", "audio/mp4"))
+    calls = []
+    monkeypatch.setattr(T, "_whisper_transcribe", lambda *a, **k: calls.append(1) or "hi")
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.commit()
+    url = f"/inbox/threads/{t['id']}/messages/{msgs[0]['id']}/transcript"
+    assert c.post(url).status_code == 409
+    assert calls == []  # the CDN link still works, but no audio goes to Whisper
+
+
+@pg
 def test_transcribe_refuses_non_voice_and_other_orgs(monkeypatch, db):
     org = _org(db)
     other = _org(db, "17841400000000666")

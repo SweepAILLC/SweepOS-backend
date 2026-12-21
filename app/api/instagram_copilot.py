@@ -63,7 +63,7 @@ class CopilotResponse(BaseModel):
     analyzed_at: Optional[str] = None
     # True when the thread has messages the analysis has not read yet.
     stale: bool
-    # "not_lead" or "closed": the copilot makes no model calls for this thread.
+    # "not_lead", "closed" or "disconnected": the copilot makes no model calls for this thread.
     paused: Optional[str] = None
     has_analysis: bool
     has_playbook: bool

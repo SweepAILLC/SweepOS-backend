@@ -1351,6 +1351,14 @@ def _dm_source_guard(source: str, auth_ctx: Optional[dict]) -> str:
     return "calls" if (auth_ctx or {}).get("owner_proxy") else source
 
 
+def _dm_data_allowed(db: Session, org_id: uuid.UUID) -> bool:
+    """DM-derived data (themes with quotes, stall points) is served only while the org is
+    still connected to Instagram: disconnecting stops every use of DM content by an AI."""
+    from app.services.dm_sales_signal_service import still_connected
+
+    return still_connected(db, org_id)
+
+
 def _run_tool(
     name: str,
     arguments: dict,
@@ -1473,6 +1481,9 @@ def _run_tool(
     if name == "get_org_sales_signals":
         return _text_result(_page_sales_signals(get_org_sales_signals_for_mcp(db, org_id), args))
     if name == "list_org_sales_themes":
+        source = _dm_source_guard(str(args.get("source") or "calls"), auth_ctx)
+        if source != "calls" and not _dm_data_allowed(db, org_id):
+            source = "calls"
         return _text_result(
             list_org_sales_themes_for_mcp(
                 db,
@@ -1480,12 +1491,14 @@ def _run_tool(
                 validated_only=bool(args.get("validated_only") or False),
                 limit=int(args.get("limit") or 25),
                 kind=str(args.get("kind") or "all"),
-                source=_dm_source_guard(str(args.get("source") or "calls"), auth_ctx),
+                source=source,
             )
         )
     if name == "get_dm_stall_points":
         from app.services.dm_stall_points import list_points_payload
 
+        if not _dm_data_allowed(db, org_id):
+            return _text_result({"stall_points": [], "note": "Instagram is disconnected."})
         return _text_result({"stall_points": list_points_payload(db, org_id, limit=int(args.get("limit") or 20))})
     if name == "get_org_intelligence_profile":
         from app.services.marketing_intel_bundle import compact_sales_signals
