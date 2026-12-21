@@ -200,7 +200,10 @@ def load_voice_samples(db: Session, org_id: uuid.UUID) -> Tuple[List[str], int]:
     lead's side of the conversation never enters the playbook.
     """
     from app.core.encryption import decrypt_token
+    from app.services.dm_sales_signal_service import still_connected
 
+    if not still_connected(db, org_id):
+        return [], 0  # disconnected: no DM text goes into a rebuilt playbook
     senders = list(HUMAN_SENDERS)
     rows = db.execute(
         text(

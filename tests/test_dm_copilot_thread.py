@@ -498,3 +498,28 @@ def test_effective_playbook_blanks_filler_from_old_builds():
 )
 def test_speak_replaces_prompt_labels(text, expected):
     assert T._speak(text) == expected
+
+
+def _disconnect(db, org):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+
+
+@pg
+def test_copilot_is_off_after_instagram_is_disconnected(db):
+    org = _org(db)
+    conv = _thread(db, org)
+    assert T.paused_reason(db, conv) is None
+    _disconnect(db, org)
+    assert T.paused_reason(db, conv) == "disconnected"  # stored DMs never reach the model again
+
+
+@pg
+def test_disconnected_org_gives_the_playbook_no_dm_text(db):
+    org = _org(db)
+    _thread(db, org)
+    assert P.load_voice_samples(db, org.id)[1] >= 1
+    _disconnect(db, org)
+    assert P.load_voice_samples(db, org.id) == ([], 0)

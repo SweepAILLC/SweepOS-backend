@@ -602,8 +602,13 @@ class CopilotPaused(Exception):
 
 
 def paused_reason(db: Session, conv: InstagramConversation) -> Optional[str]:
-    """Why the copilot spends nothing on this thread: "not_lead" (lead toggle off) or
-    "closed" (its pipeline card is in the Closed stage). None when it runs."""
+    """Why the copilot spends nothing on this thread: "disconnected" (the org disconnected
+    Instagram; stored threads stay readable but no DM text goes to the model), "not_lead"
+    (lead toggle off) or "closed" (its pipeline card is in the Closed stage). None when it runs."""
+    from app.services.dm_sales_signal_service import still_connected
+
+    if not still_connected(db, conv.org_id):
+        return "disconnected"
     if conv.is_lead is False:
         return "not_lead"
     if conv.client_id is not None:

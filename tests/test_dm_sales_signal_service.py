@@ -324,6 +324,79 @@ def test_only_connected_orgs_are_mined(db, fakes):
 
 
 @pg
+def test_disconnect_stops_a_queued_or_running_pass(db, fakes, monkeypatch):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    for _ in range(3):
+        _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    real = S.mine_thread
+    calls = []
+
+    def mine_then_disconnect(db_, conv, **kw):
+        calls.append(conv.id)
+        out = real(db_, conv, **kw)
+        # The org disconnects Instagram while the pass is running.
+        db_.query(OAuthToken).filter(
+            OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+        ).delete()
+        db_.flush()
+        return out
+
+    monkeypatch.setattr(S, "mine_thread", mine_then_disconnect)
+    out = S.mine_org(db, org.id, limit=10, now=NOW)
+    assert out["mined"] == 1 and len(calls) == 1  # nothing more goes to the model
+
+    # A pass queued before the disconnect mines nothing at all.
+    calls.clear()
+    assert S.mine_org(db, org.id, limit=10, now=NOW) == {"mined": 0, "skipped": 0, "failed": 0}
+    assert calls == []
+
+
+@pg
+def test_disconnect_between_the_check_and_the_model_call_sends_nothing(db, fakes, monkeypatch):
+    org = _org(db)
+    _thread(db, org, STALLED)
+    _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    seen = []
+    real = S.still_connected
+
+    def connected_once(db_, org_id):
+        seen.append(org_id)
+        return len(seen) == 1  # mine_org's check passes; mine_thread's re-check finds it gone
+
+    monkeypatch.setattr(S, "still_connected", connected_once)
+    out = S.mine_org(db, org.id, limit=10, now=NOW)
+    assert out == {"mined": 0, "skipped": 1, "failed": 0}
+    assert fakes.calls == []  # nothing went to the model
+    monkeypatch.setattr(S, "still_connected", real)
+
+
+@pg
+def test_disconnected_org_job_skips_the_stall_point_regroup(db, fakes, monkeypatch):
+    import app.services.dm_stall_points as SP
+
+    org = _org(db)
+    built = []
+    monkeypatch.setattr(SP, "build_org", lambda db_, org_id, **kw: built.append(org_id))
+    monkeypatch.setattr(S, "mine_org", lambda db_, org_id, **kw: {"mined": 0, "skipped": 0, "failed": 0})
+    monkeypatch.setattr("app.db.session.SessionLocal", lambda: db)
+    monkeypatch.setattr(db, "close", lambda: None)
+
+    S.mine_org_job(str(org.id))
+    assert built == [org.id]  # connected: stall points regroup as before
+
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    S.mine_org_job(str(org.id))
+    assert built == [org.id]  # disconnected: no regroup call to the model
+
+
+@pg
 def test_booked_lead_silence_is_not_a_stall(db, fakes):
     from app.models.client import Client, LifecycleState
 

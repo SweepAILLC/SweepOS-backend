@@ -325,6 +325,8 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
+    if not still_connected(db, conv.org_id):
+        raise MiningSkipped("disconnected")  # disconnected after mine_org's check
 
     # Same lock key as the copilot: the two never analyse one thread at the same moment.
     if not copilot._try_lock(conv.id):
@@ -490,6 +492,20 @@ def store(
 # ---------------------------------------------------------------------------
 
 
+def still_connected(db: Session, org_id: uuid.UUID) -> bool:
+    """True while the org has an Instagram DM token. Disconnecting deletes the token, and the
+    privacy policy promises that disconnecting stops this analysis, so a queued or running pass
+    checks again before every thread."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    return (
+        db.query(OAuthToken.id)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .first()
+        is not None
+    )
+
+
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:
     """Mine up to `limit` due threads of one org. Never raises for one thread's failure."""
     stats = {"mined": 0, "skipped": 0, "failed": 0}
@@ -499,6 +515,8 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
     for conv_id in candidate_threads(db, org_id, now=now, limit=limit):
         if time.monotonic() >= deadline:
             break  # the rest go next hour; the job must not be killed mid-pass
+        if not still_connected(db, org_id):
+            break  # Instagram was disconnected after this pass was queued or started
         conv = (
             db.query(InstagramConversation)
             .filter(InstagramConversation.id == conv_id, InstagramConversation.org_id == org_id)
@@ -512,7 +530,7 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
         except MiningSkipped as exc:
             # Raised before anything is written, so there is nothing to roll back.
             stats["skipped"] += 1
-            if str(exc) in ("daily cap", "hour cap", "no model", "budget"):
+            if str(exc) in ("daily cap", "hour cap", "no model", "budget", "disconnected"):
                 break
         except Exception as exc:
             if type(exc).__name__ in ("JobTimeoutException", "TimeoutException"):
@@ -563,7 +581,9 @@ def mine_org_job(org_id: str, limit: int = 50) -> None:
                 logger.info("dm signals: a pass is already running org=%s; skipped", org_id)
                 return
             stats = mine_org(db, uuid.UUID(org_id), limit=limit)
-            if enabled():
+            # Regrouping stall points sends their labels (drawn from the DMs) to the model:
+            # never for an org that has disconnected Instagram.
+            if enabled() and still_connected(db, uuid.UUID(org_id)):
                 from app.services.dm_stall_points import build_org
 
                 build_org(db, uuid.UUID(org_id))
