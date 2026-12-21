@@ -208,6 +208,11 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
 
     change = LeadChange()
     conv.is_lead = bool(is_lead)
+    if not is_lead:
+        from app.services.dm_sales_signal_service import forget_thread
+
+        # Friends and family: their messages stop counting toward DM themes and stall points.
+        forget_thread(db, conv)
     if not is_lead and conv.client_id:
         client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
         conv.client_id = None

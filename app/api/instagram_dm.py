@@ -657,6 +657,19 @@ def get_graph_conversation_messages(
     return MessagesResponse(messages=messages)
 
 
+@router.get("/stall-points")
+def get_dm_stall_points(
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Where the org's DM conversations go quiet, learned from its own threads. Each thread
+    counts once, at its most recent stall point."""
+    from app.services.dm_stall_points import list_points_payload
+
+    return {"stall_points": list_points_payload(db, _org_id(current_user), limit=limit)}
+
+
 @router.delete("/disconnect")
 def disconnect_instagram_dm(
     db: Session = Depends(get_db),

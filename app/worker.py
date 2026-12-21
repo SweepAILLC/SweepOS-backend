@@ -464,6 +464,15 @@ def _dispatcher_loop() -> None:
                             LOG.info("messaging matrix scheduled refresh queued for %d org(s)", n)
                     except Exception:
                         LOG.exception("messaging matrix scheduled refresh check failed")
+                    # Same hourly tick: DM sales signals (a no-op while DM_SIGNALS_ENABLED is off).
+                    try:
+                        from app.services.dm_sales_signal_service import queue_hourly
+
+                        n = queue_hourly(db)
+                        if n:
+                            LOG.info("dm sales signals mining queued for %d org(s)", n)
+                    except Exception:
+                        LOG.exception("dm sales signals queue failed")
                     last_matrix_refresh_check = now
                 if (
                     closeloop_sync_check_interval > 0

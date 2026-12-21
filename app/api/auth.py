@@ -583,6 +583,7 @@ def get_user_settings(
 def get_my_org_sales_content_themes(
     detail: bool = False,
     kind: Optional[str] = Query(None, pattern="^(objection|question|other)$"),
+    source: str = Query("calls", pattern="^(calls|dm|all)$"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -590,11 +591,13 @@ def get_my_org_sales_content_themes(
     Recurring objection/circumstance themes validated across multiple clients in the current org.
     `detail=true` adds kind, won-deal count and first/last seen dates (Sales Dashboard).
     `kind` narrows to one kind (the dashboard asks for "question" themes).
+    `source`: "calls" (default, check-in calls), "dm" (Instagram DM threads) or "all"; with
+    "dm" or "all" each theme carries its `source`.
     """
-    from app.services.org_sales_theme_service import list_validated_themes_payload
+    from app.services.org_sales_theme_service import THEME_SOURCES, list_validated_themes_payload
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
-    themes = list_validated_themes_payload(db, org_id, kind=kind, detail=detail)
+    themes = list_validated_themes_payload(db, org_id, kind=kind, detail=detail, sources=THEME_SOURCES[source])
     return {"themes": themes}
 
 

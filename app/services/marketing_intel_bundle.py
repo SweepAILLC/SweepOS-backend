@@ -295,6 +295,7 @@ def list_org_sales_themes_for_mcp(
     validated_only: bool = False,
     limit: int = 25,
     kind: str = "all",
+    source: str = "calls",
 ) -> Dict[str, Any]:
     """`kind`: "objection" | "question" | "all" (default). "question" surfaces real points of
     client confusion mined from calls, separately from recurring objections — see issue 8 in
@@ -307,9 +308,15 @@ def list_org_sales_themes_for_mcp(
     except Exception:
         return {"org_id": str(org_id), "themes": [], "validated_only": validated_only}
 
+    from app.services.org_sales_theme_service import THEME_SOURCES
+
     kind_filter = None if kind in (None, "all") else kind
-    themes = list_validated_themes_payload(db, org_id, kind=kind_filter)
-    if not themes and not validated_only and kind_filter is None:
+    source = source if source in THEME_SOURCES else "calls"
+    if source == "calls":
+        themes = list_validated_themes_payload(db, org_id, kind=kind_filter)
+    else:
+        themes = list_validated_themes_payload(db, org_id, kind=kind_filter, sources=THEME_SOURCES[source])
+    if not themes and not validated_only and kind_filter is None and source == "calls":
         # Reuse collect path which already falls back to top recurring themes
         themes = collect_fathom_sales_signals(db, org_id).get("themes") or []
     lim = max(1, min(int(limit or 25), 50))
@@ -317,6 +324,7 @@ def list_org_sales_themes_for_mcp(
         "org_id": str(org_id),
         "validated_only": validated_only,
         "kind": kind or "all",
+        "source": source,
         "themes": themes[:lim],
         "count": min(len(themes), lim),
     }

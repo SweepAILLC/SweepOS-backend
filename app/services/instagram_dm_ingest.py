@@ -231,6 +231,7 @@ def _wipe_deleted(
         synchronize_session=False,
     )
     if updated:
+        _forget_signals_for_message(db, org_id, mid)  # quotes mined from it go too
         return
     # Meta does not guarantee order: the delete can arrive before the message. Leave a
     # tombstone under the same message id so the late original is dropped on arrival.
@@ -270,6 +271,31 @@ def _apply_edit(db: Session, org_id: uuid.UUID, mid: str, text: Any) -> None:
         InstagramDmEvent.raw_ig_message_id == mid[:255],
         InstagramDmEvent.message_type != "deleted",
     ).update({"text_encrypted": enc}, synchronize_session=False)
+    _forget_signals_for_message(db, org_id, mid)  # re-mined from the edited text
+
+
+def _forget_signals_for_message(db: Session, org_id: uuid.UUID, mid: str) -> None:
+    """A message changed after it may have been mined: drop the thread's DM signals and their
+    theme quotes. The thread has no signal row then, so the next pass mines what is left."""
+    from app.services.dm_sales_signal_service import forget_thread
+
+    conv = (
+        db.query(InstagramConversation)
+        .join(InstagramDmEvent, InstagramDmEvent.conversation_id == InstagramConversation.id)
+        .filter(
+            InstagramDmEvent.org_id == org_id,
+            InstagramDmEvent.raw_ig_message_id == mid[:255],
+            InstagramConversation.org_id == org_id,
+        )
+        .first()
+    )
+    if conv is not None:
+        # Same row lock store() takes: a mining store either finishes first (and is forgotten
+        # here) or runs after and sees the changed message in its fingerprint check.
+        db.query(InstagramConversation.id).filter(
+            InstagramConversation.id == conv.id, InstagramConversation.org_id == org_id
+        ).with_for_update().first()
+        forget_thread(db, conv)
 
 
 def ingest_messaging_event(
