@@ -490,6 +490,20 @@ def store(
 # ---------------------------------------------------------------------------
 
 
+def still_connected(db: Session, org_id: uuid.UUID) -> bool:
+    """True while the org has an Instagram DM token. Disconnecting deletes the token, and the
+    privacy policy promises that disconnecting stops this analysis, so a queued or running pass
+    checks again before every thread."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    return (
+        db.query(OAuthToken.id)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .first()
+        is not None
+    )
+
+
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:
     """Mine up to `limit` due threads of one org. Never raises for one thread's failure."""
     stats = {"mined": 0, "skipped": 0, "failed": 0}
@@ -499,6 +513,8 @@ def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[dateti
     for conv_id in candidate_threads(db, org_id, now=now, limit=limit):
         if time.monotonic() >= deadline:
             break  # the rest go next hour; the job must not be killed mid-pass
+        if not still_connected(db, org_id):
+            break  # Instagram was disconnected after this pass was queued or started
         conv = (
             db.query(InstagramConversation)
             .filter(InstagramConversation.id == conv_id, InstagramConversation.org_id == org_id)

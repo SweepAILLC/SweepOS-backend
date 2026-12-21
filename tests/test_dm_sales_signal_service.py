@@ -324,6 +324,37 @@ def test_only_connected_orgs_are_mined(db, fakes):
 
 
 @pg
+def test_disconnect_stops_a_queued_or_running_pass(db, fakes, monkeypatch):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    for _ in range(3):
+        _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    real = S.mine_thread
+    calls = []
+
+    def mine_then_disconnect(db_, conv, **kw):
+        calls.append(conv.id)
+        out = real(db_, conv, **kw)
+        # The org disconnects Instagram while the pass is running.
+        db_.query(OAuthToken).filter(
+            OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+        ).delete()
+        db_.flush()
+        return out
+
+    monkeypatch.setattr(S, "mine_thread", mine_then_disconnect)
+    out = S.mine_org(db, org.id, limit=10, now=NOW)
+    assert out["mined"] == 1 and len(calls) == 1  # nothing more goes to the model
+
+    # A pass queued before the disconnect mines nothing at all.
+    calls.clear()
+    assert S.mine_org(db, org.id, limit=10, now=NOW) == {"mined": 0, "skipped": 0, "failed": 0}
+    assert calls == []
+
+
+@pg
 def test_booked_lead_silence_is_not_a_stall(db, fakes):
     from app.models.client import Client, LifecycleState
 
