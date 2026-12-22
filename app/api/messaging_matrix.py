@@ -118,6 +118,24 @@ def patch_messaging_angle(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+@router.post("/gaps/{theme_id}/angle", status_code=status.HTTP_201_CREATED)
+def add_gap_as_angle(
+    theme_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    org_id: uuid.UUID = Depends(require_matrix_org_id),
+    current_user: User = Depends(require_admin_or_owner),
+):
+    """"Add as angle" on a theme prospects raise that no angle answers yet: creates an
+    unscored angle (or reuses one with the same name) and tags the theme to it."""
+    from app.services import messaging_matrix_demand as demand
+
+    try:
+        angle = demand.add_gap_as_angle(db, org_id, theme_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return mm.angle_out(angle)
+
+
 @router.post("/angles/{angle_id}/recreate")
 def recreate_messaging_angle(
     angle_id: uuid.UUID,
