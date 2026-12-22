@@ -161,7 +161,7 @@ def test_stage_tag_creates_a_pipeline_card_and_follows_the_board(db):
     expected = {
         "engaged_lead": LifecycleState.ENGAGED,
         "no_show": LifecycleState.NO_SHOW,
-        "no_close": LifecycleState.DEAD,
+        "no_close": LifecycleState.NO_CLOSE,
         "closed": LifecycleState.ACTIVE,
     }
     for stage, state in expected.items():

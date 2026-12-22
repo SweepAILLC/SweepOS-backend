@@ -23,6 +23,9 @@ class LifecycleState(str, enum.Enum):
     ENGAGED = "engaged"
     BOOKED = "booked"
     NO_SHOW = "no_show"
+    # The sales call happened and did not close. No follow-up clock: the card stays
+    # until someone moves it, the lead books again, or pays.
+    NO_CLOSE = "no_close"
     ACTIVE = "active"
     OFFBOARDING = "offboarding"
     DEAD = "dead"
@@ -94,6 +97,7 @@ PRE_PAYMENT_LIFECYCLE_STATES = frozenset(
         LifecycleState.ENGAGED,
         LifecycleState.BOOKED,
         LifecycleState.NO_SHOW,
+        LifecycleState.NO_CLOSE,
     }
 )
 

@@ -68,8 +68,6 @@ class TestDowngradeRulesStillRespectManualLock:
         ) as protected, patch(
             "app.services.client_automation.update_booked_to_no_show"
         ) as to_no_show, patch(
-            "app.services.client_automation.update_booked_to_engaged"
-        ) as to_engaged, patch(
             "app.services.client_automation.revert_booked_without_sales_call"
         ) as revert, patch(
             "app.services.client_automation.update_expired_follow_ups"
@@ -78,7 +76,6 @@ class TestDowngradeRulesStillRespectManualLock:
         assert result is False
         protected.assert_called_once()
         to_no_show.assert_not_called()
-        to_engaged.assert_not_called()
         revert.assert_not_called()
         to_cold.assert_not_called()
 
@@ -94,7 +91,7 @@ class TestDowngradeRulesStillRespectManualLock:
         ), patch(
             "app.services.client_automation.update_booked_to_no_show", return_value=False
         ), patch(
-            "app.services.client_automation.update_booked_to_engaged", return_value=True
+            "app.services.client_automation.revert_booked_without_sales_call", return_value=True
         ) as to_engaged:
             result = apply_automatic_lifecycle_for_client(None, client)
         assert result is True
@@ -114,7 +111,7 @@ class TestForceBypassesManualLockExplicitly:
         ) as protected, patch(
             "app.services.client_automation.update_booked_to_no_show", return_value=False
         ), patch(
-            "app.services.client_automation.update_booked_to_engaged", return_value=True
+            "app.services.client_automation.revert_booked_without_sales_call", return_value=True
         ) as to_engaged:
             result = apply_automatic_lifecycle_for_client(None, client, force=True)
         assert result is True

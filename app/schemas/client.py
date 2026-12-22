@@ -2,7 +2,7 @@ import re
 import uuid
 from decimal import Decimal
 from datetime import datetime, timezone
-from typing import Literal, List, Optional, Union
+from typing import Dict, Literal, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -203,6 +203,9 @@ class Client(ClientBase):
     lead_score_factors: Optional[List[dict]] = None
     lead_score_at: Optional[datetime] = None
     lead_priority_override: Optional[str] = None
+    # Booked cards only, on the board list: the sales call the card waits on
+    # ({"call_at", "booked_at"}, naive UTC). The Booked bar runs from booked_at to call_at.
+    booked_call: Optional[Dict[str, datetime]] = None
     created_at: datetime
     updated_at: datetime
 

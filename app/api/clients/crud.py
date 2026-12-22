@@ -59,6 +59,7 @@ router = APIRouter()
 
 from app.schemas.client import Client as ClientSchema, ClientCreate, ClientUpdate, MergeClientsRequest
 from app.services.client_automation import (
+    booked_calls_for_clients,
     apply_manual_lifecycle_change,
     apply_automatic_lifecycle_for_client,
     resolve_lifecycle_state,
@@ -99,6 +100,9 @@ def list_clients(
         # Pipeline lifecycle rules run on calendar sync, payments, and worker jobs — not on
         # every board read (that reverted manual column moves and doubled query cost).
 
+        booked_ids = [c.id for c in clients if getattr(c.lifecycle_state, "value", c.lifecycle_state) == LifecycleState.BOOKED.value]
+        booked_calls = booked_calls_for_clients(db, org_id, booked_ids) if booked_ids else {}
+
         # Convert each client with proper error handling
         result = []
         for client in clients:
@@ -119,6 +123,8 @@ def list_clients(
                 # Skip invalid clients for now
                 continue
         
+        for item in result:
+            item.booked_call = booked_calls.get(item.id)
         return result
     except Exception as e:
         import traceback
@@ -527,6 +533,7 @@ def merge_clients(
         LifecycleState.OFFBOARDING: 6,
         LifecycleState.BOOKED: 5,
         LifecycleState.NO_SHOW: 4,
+        LifecycleState.NO_CLOSE: 4,
         LifecycleState.ENGAGED: 3,
         LifecycleState.COLD_LEAD: 2,
         LifecycleState.DEAD: 1,

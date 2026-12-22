@@ -260,6 +260,7 @@ def _ensure_schema_columns_on_startup() -> None:
             "engaged",
             "booked",
             "no_show",
+            "no_close",
             "active",
             "offboarding",
             "dead",
