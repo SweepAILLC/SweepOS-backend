@@ -174,15 +174,11 @@ def test_weekly_series_counts_organic_only_and_new_client_cash(db):
 
 
 @pg
-def test_consistency_ignores_weeks_before_first_post_and_reads_survey(db):
-    from app.models.onboarding_survey_response import OnboardingSurveyResponse
-
+def test_consistency_ignores_weeks_before_first_post(db):
     org = _org(db)
     for k in range(1, 7):  # six full weeks, 3 posts each
         for d in range(3):
             _post(db, org, _at(MON - timedelta(weeks=k) + timedelta(days=d)), 100)
-    db.add(OnboardingSurveyResponse(org_id=org.id, started_following_date=TODAY - timedelta(days=40), submitted_at=_at(TODAY - timedelta(days=10)), content_contribution="Your reel on pricing"))
-    db.add(OnboardingSurveyResponse(org_id=org.id, started_following_date=TODAY - timedelta(days=20), submitted_at=_at(TODAY - timedelta(days=10))))
     db.flush()
 
     v = ca.build_content_attribution(db, org.id, days=180, today=TODAY)
@@ -190,10 +186,7 @@ def test_consistency_ignores_weeks_before_first_post_and_reads_survey(db):
     # Only the six weeks since the first post are scored, all on target.
     assert v["consistency"]["weeks"] == 6
     assert v["consistency"]["pct"] == 100.0 and v["consistency"]["streak_weeks"] == 6
-    s = v["survey"]
-    assert s["responses"] == 2 and s["named_content"] == 1
-    assert s["median_days_following_before_buying"] == 20
-    assert s["quotes"] == ["Your reel on pricing"]
+    assert "survey" not in v  # the onboarding survey is retired
 
     coach = ca.build_content_attribution(db, org.id, days=180, today=TODAY, coach_posts_per_week=4)
     assert coach["target"]["source"] == "coach" and coach["consistency"]["pct"] == 0.0

@@ -1,5 +1,5 @@
 """Tests for the MCP growth tools: sales dashboard / call audits, Meta Ads drill-downs,
-Content Engine survey, and funnel snapshots (read, model, gated save)."""
+and funnel snapshots (read, model, gated save)."""
 
 from __future__ import annotations
 
@@ -111,21 +111,10 @@ def test_call_audit_respects_tab_lock_and_org_scope():
     assert any("org_id" in c for c in clauses)
 
 
-def test_survey_strips_referral_contact_and_respects_tab_lock():
-    from app.api import onboarding_survey as survey
+def test_survey_tool_is_gone():
+    from app.mcp import growth_tools
 
-    rows = [{"respondent_name": "A", "referral_contact": "x@example.com", "problem_to_solve": "p"}] * 3
-    fake = MagicMock(return_value={"total_submitted": 3, "responses": rows, "top_selected_content": []})
-    fake.__name__ = "get_onboarding_survey_dashboard"
-    with patch("app.mcp.extra_tools._gate_content_studio", return_value=None), \
-            patch.object(survey, "get_onboarding_survey_dashboard", fake):
-        out = _run("get_content_engine_survey", {"limit": 2})
-    assert len(out["responses"]) == 2
-    assert all("referral_contact" not in r for r in out["responses"])
-
-    with patch("app.api.deps.check_tab_access", return_value=False):
-        out = _run("get_content_engine_survey")
-    assert "not enabled" in out["error"]
+    assert "get_content_engine_survey" not in {t["name"] for t in growth_tools.GROWTH_TOOLS}
 
 
 # ---------------------------------------------------------------- snapshot math

@@ -31,8 +31,6 @@ MIN_BOOKED_CALL_ADS = 3  # ads with >= 1 booked call needed before cost per call
 MIN_CASH_ADS = 3  # ads with attributed cash needed before cash per dollar is used
 PILLAR_WEIGHTS = {"growth": 1.0, "organic": 1.0, "paid": 1.0}
 # Growth value per post (see growth_value).
-SURVEY_PICK_POINTS = 3.0  # per client who named the post, up to MAX_SURVEY_PICKS
-MAX_SURVEY_PICKS = 5
 MAX_FOLLOWER_LIFT = 4.0  # follower gain over the usual gain, in multiples above usual
 SPIKE_FLOOR = 10  # followers gained that count as a lift when the usual gain is unknown or 0
 JEV_POINTS = 5.0  # Jev's P(contributed) scaled to this, replacing the follower/buyer part
@@ -67,15 +65,13 @@ def shrunk_mean(scores: Iterable[float], *, k: int = SHRINK_K) -> Optional[float
 def growth_value(ev: Optional[Mapping[str, object]], jev_probability: Optional[float] = None) -> float:
     """How much a post grew the business, in points (0 = no sign of growth).
 
-    - Clients who named it in the onboarding survey: SURVEY_PICK_POINTS each (strongest).
     - Jev's P(contributed) * JEV_POINTS when Jev answered with confidence; otherwise
       follower lift (gain over the usual 3-day gain, in multiples, capped) plus the share of
       organic buyers in the 14 days after that this post can claim (buyers / posts in that span).
     """
     if not ev:
         return 0.0
-    picks = min(int(ev.get("survey_picks") or 0), MAX_SURVEY_PICKS)
-    value = SURVEY_PICK_POINTS * picks
+    value = 0.0
     if jev_probability is not None:
         return round(value + JEV_POINTS * float(jev_probability), 4)
     gain, usual = ev.get("follower_gain"), ev.get("typical_follower_gain")

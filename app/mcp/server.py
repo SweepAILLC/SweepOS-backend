@@ -2306,7 +2306,7 @@ _TAB_GATED_TOOLS = {
         "get_meta_ads_campaign_breakdown", "get_funnel_creative_grid",
         "get_meta_ads_funnel_mappings", "get_meta_ads_status",
         "list_instagram_posts", "get_instagram_post", "get_instagram_account_history",
-        "transcribe_instagram_post", "get_content_engine_survey", "list_content_transcript_analyses",
+        "transcribe_instagram_post", "list_content_transcript_analyses",
         "get_content_to_client", "list_organic_posts_ranked",
     },
     "call_library": {"get_sales_dashboard", "list_sales_call_audits", "get_sales_call_audit"},

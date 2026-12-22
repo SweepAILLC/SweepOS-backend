@@ -32,7 +32,6 @@ from sqlalchemy.orm import Session
 
 from app.models.instagram_media import InstagramMedia
 from app.models.instagram_story import InstagramStory
-from app.models.onboarding_survey_response import OnboardingSurveyResponse
 
 # A new account with under HISTORY_WEEKS of posting gets the starter target.
 STARTER_POSTS_PER_WEEK = 3
@@ -341,42 +340,6 @@ def _organic_clients_and_cash(
     return clients, _new_client_cash(db, org_id, organic)
 
 
-def _survey_evidence(db: Session, org_id: uuid.UUID, start: date, end: date) -> Dict[str, Any]:
-    """Post-sale onboarding survey: how long clients followed before buying, and what
-    they said about the content."""
-    lo = datetime.combine(start, datetime.min.time())
-    hi = datetime.combine(end + timedelta(days=1), datetime.min.time())
-    rows = (
-        db.query(
-            OnboardingSurveyResponse.started_following_date,
-            OnboardingSurveyResponse.submitted_at,
-            OnboardingSurveyResponse.content_contribution,
-            OnboardingSurveyResponse.content_selected_ids,
-        )
-        .filter(
-            OnboardingSurveyResponse.org_id == org_id,
-            OnboardingSurveyResponse.submitted_at >= lo,
-            OnboardingSurveyResponse.submitted_at < hi,
-        )
-        .order_by(OnboardingSurveyResponse.submitted_at.desc())
-        .all()
-    )
-    follow_days = [
-        (submitted.date() - followed).days
-        for followed, submitted, _c, _s in rows
-        if followed and submitted and submitted.date() >= followed
-    ]
-    named = [r for r in rows if (r[2] or "").strip() or r[3]]
-    quotes = [(r[2] or "").strip()[:280] for r in rows if (r[2] or "").strip()][:5]
-    return {
-        "responses": len(rows),
-        "median_days_following_before_buying": int(median(follow_days)) if follow_days else None,
-        "named_content": len(named),
-        "named_content_pct": round(100.0 * len(named) / len(rows), 1) if rows else None,
-        "quotes": quotes,
-    }
-
-
 MIN_WINDOW_DAYS = 28
 MAX_WINDOW_DAYS = 730
 
@@ -484,7 +447,6 @@ def build_content_attribution(
             "min_weeks": MIN_LAG_PAIRS,
             "min_clients": MIN_CLIENTS,
         },
-        "survey": _survey_evidence(db, org_id, start_week, today),
     }
 
 

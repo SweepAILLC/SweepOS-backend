@@ -37,11 +37,10 @@ def test_follower_gain_and_typical_gain():
     assert cg.typical_gain({d0: 1, d0 + timedelta(days=4): 2}) is None  # too few spans
 
 
-def test_rule_read_survey_pick_or_follower_spike():
-    assert cg.rule_read({"survey_picks": 0, "follower_gain": 5, "typical_follower_gain": 4})["drove_growth"] is False
-    named = cg.rule_read({"survey_picks": 2})
-    assert named["drove_growth"] is True and "2 clients" in named["reasons"][0]
-    spike = cg.rule_read({"survey_picks": 0, "follower_gain": 60, "typical_follower_gain": 20})
+def test_rule_read_follower_spike():
+    assert cg.rule_read({"follower_gain": 5, "typical_follower_gain": 4})["drove_growth"] is False
+    assert cg.rule_read({})["drove_growth"] is False
+    spike = cg.rule_read({"follower_gain": 60, "typical_follower_gain": 20})
     assert spike["drove_growth"] is True and spike["source"] == "rules"
     # Big absolute gain but normal for the account: not a spike.
     assert cg.rule_read({"follower_gain": 30, "typical_follower_gain": 25})["drove_growth"] is False
@@ -52,7 +51,6 @@ def test_rule_read_survey_pick_or_follower_spike():
 # ----- Jev read ----------------------------------------------------------------------------
 
 EV = {
-    "survey_picks": 1,
     "follower_gain": 40,
     "typical_follower_gain": 12.0,
     "organic_clients_after": 2,
@@ -84,7 +82,7 @@ def _result(p=0.9, conf=0.8, role="sales"):
 def test_state_has_post_and_evidence_and_needs_a_transcript():
     state = cgj.build_state(_post(), EV)
     assert "Stop chasing leads" in state and "Comment SYSTEM" in state
-    assert "onboarding survey: 1" in state and "3 days after posting: 40" in state
+    assert "onboarding survey" not in state and "3 days after posting: 40" in state
     assert "within 14 days after: 2" in state and "not over yet" not in state
     assert cgj.build_state(_post(transcript=""), EV) == ""
     assert "not over yet" in cgj.build_state(_post(), {**EV, "client_window_complete": False})
@@ -105,7 +103,7 @@ def test_worker_asks_once_per_state_and_read_uses_the_answer():
         kw = ask.call_args.kwargs
         assert kw["feature"] == "content_growth" and kw["question_set_version"] == "content-growth-v1"
         assert set(ask.call_args.args[1]) == {"contributed", "role"}
-        cgj.refresh_post(None, p, {**EV, "survey_picks": 3}, rule_decision=True)  # new evidence
+        cgj.refresh_post(None, p, {**EV, "organic_clients_after": 3}, rule_decision=True)  # new evidence
         assert ask.call_count == 2
     assert cgj.stored_read(p) == {"drove_growth": True, "probability": 0.9, "role": "sales"}
 
@@ -189,6 +187,16 @@ def _org(db):
     return o
 
 
+def _follower_spike(db, org, day):
+    """Follower snapshots around `day` showing +100 in the 3 days after it (no snapshots
+    elsewhere, so no other post gets a gain)."""
+    from app.models.instagram_account_snapshot import InstagramAccountSnapshot
+
+    db.add(InstagramAccountSnapshot(org_id=org.id, snapshot_date=day - timedelta(days=1), followers_count=1000))
+    db.add(InstagramAccountSnapshot(org_id=org.id, snapshot_date=day + timedelta(days=cg.FOLLOW_WINDOW_DAYS), followers_count=1100))
+    db.flush()
+
+
 def _media(db, org, when, eng, *, views=2000, media_type="VIDEO", product="REELS", transcript=None, url="https://cdn.example.test/v.mp4"):
     from app.models.instagram_media import InstagramMedia
 
@@ -204,15 +212,12 @@ def _media(db, org, when, eng, *, views=2000, media_type="VIDEO", product="REELS
 
 @pg
 def test_gallery_lists_every_post_with_tiers_and_growth(db):
-    from app.models.onboarding_survey_response import OnboardingSurveyResponse
-
     org = _org(db)
     now = datetime.utcnow()
     posts = [_media(db, org, now - timedelta(days=2 + i), eng=1.0 + i, transcript="hi" if i % 3 == 0 else None) for i in range(12)]
     story = _media(db, org, now - timedelta(days=1), eng=50.0, product="STORY")
     db.flush()
-    db.add(OnboardingSurveyResponse(org_id=org.id, content_selected_ids=[posts[0].id]))
-    db.flush()
+    _follower_spike(db, org, posts[0].posted_at.date())
 
     out = cg.build_gallery(db, org.id, days=30, limit=100)
     ids = [i["id"] for i in out["items"]]
@@ -222,7 +227,7 @@ def test_gallery_lists_every_post_with_tiers_and_growth(db):
     by_id = {i["id"]: i for i in out["items"]}
     assert by_id[str(posts[11].id)]["tier"] == "top" and by_id[str(posts[11].id)]["rank"] == 1
     assert by_id[str(posts[0].id)]["tier"] == "under"
-    assert by_id[str(posts[0].id)]["growth"]["drove_growth"] is True  # named in the survey
+    assert by_id[str(posts[0].id)]["growth"]["drove_growth"] is True  # follower spike after it
     assert out["counts"]["growth"] == 1 and out["counts"]["transcribed"] == 4
     assert by_id[str(posts[0].id)]["transcript"] == "hi"  # page transcripts load for the copy button
     assert by_id[str(posts[1].id)]["transcript"] is None
@@ -268,7 +273,6 @@ def test_new_videos_are_transcribed_once_and_old_ones_wait(db):
 @pg
 def test_matrix_angle_detail_shows_which_posts_drove_growth(db):
     from app.models.messaging_angle import SOURCE_INSTAGRAM, MessagingAngle, MessagingAngleSource
-    from app.models.onboarding_survey_response import OnboardingSurveyResponse
     from app.services import messaging_matrix_service as mm
 
     org = _org(db)
@@ -280,8 +284,8 @@ def test_matrix_angle_detail_shows_which_posts_drove_growth(db):
     db.flush()
     for m in (named, plain):
         db.add(MessagingAngleSource(org_id=org.id, angle_id=angle.id, source_type=SOURCE_INSTAGRAM, source_id=m.id, item_score=50.0))
-    db.add(OnboardingSurveyResponse(org_id=org.id, content_selected_ids=[named.id]))
     db.flush()
+    _follower_spike(db, org, named.posted_at.date())
 
     out = mm.angle_detail(db, org.id, angle.id)
     flags = {s["source_id"]: s["drove_growth"] for s in out["sources"]}

@@ -345,7 +345,7 @@ _BUNDLE_INSIGHTS = 12
 _BUNDLE_ACTIVE_CLIENTS = 8
 _INSIGHT_DROP = {"client_state_synthesis"}
 _ACTIVE_CLIENT_DROP = {"client_state_synthesis", "next_steps"}
-_IDEA_KEEP = ("id", "format", "title", "hook", "priority_reference")
+_IDEA_KEEP = ("id", "format", "title", "hook")
 
 
 def _rows_without(rows: Any, drop: set, limit: int) -> List[Any]:
