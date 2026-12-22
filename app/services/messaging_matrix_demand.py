@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.ai_persona import SWEEPBOT_SYSTEM
@@ -83,6 +84,18 @@ def demand_themes(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = N
 def _theme_hash(theme: OrgSalesContentTheme) -> str:
     # Label and kind only: sample quotes rotate as threads come and go, the meaning does not.
     return hashlib.sha256(f"{theme.kind}|{(theme.label or '').strip().lower()}".encode()).hexdigest()
+
+
+def _angle_set_hash(angles: List[MessagingAngle]) -> str:
+    return hashlib.sha256("|".join(sorted(str(a.id) for a in angles)).encode()).hexdigest()
+
+
+def _tag_hash(theme: OrgSalesContentTheme, matched: bool, angle_set: str) -> str:
+    """What a tag row was decided on. A gap also depends on the angles it was compared with,
+    so it is asked again when the angle set changes (an angle that answers it may now exist)."""
+    if matched:
+        return _theme_hash(theme)
+    return hashlib.sha256(f"{_theme_hash(theme)}|{angle_set}".encode()).hexdigest()
 
 
 def _theme_line(i: int, theme: OrgSalesContentTheme) -> str:
@@ -168,10 +181,11 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
             db.delete(row)  # the theme was taken back or merged away
             rows.pop(source_id)
     db.flush()
+    angle_set = _angle_set_hash(angles)
     due = [
         t for t in themes
         if t.id not in rows
-        or rows[t.id].transcript_hash != _theme_hash(t)
+        or rows[t.id].transcript_hash != _tag_hash(t, rows[t.id].angle_id is not None, angle_set)
         or rows[t.id].prompt_version != THEME_TAG_PROMPT_VERSION
     ]
     if not due:
@@ -213,7 +227,7 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
         row.quote = None
         row.item_score = None
         row.tag_confidence = confidence
-        row.transcript_hash = _theme_hash(theme)
+        row.transcript_hash = _tag_hash(theme, angle is not None, angle_set)
         row.prompt_version = THEME_TAG_PROMPT_VERSION
         stats["themes_tagged" if angle else "themes_unmatched"] += 1
     db.flush()
@@ -312,6 +326,10 @@ def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[
     return out[:3]
 
 
+class GapAlreadyAdded(Exception):
+    """A concurrent "Add as angle" on the same theme won the race."""
+
+
 def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> MessagingAngle:
     """Create an unscored angle from a gap theme and tag the theme to it. Reuses an existing
     angle with the same or a near-identical name. Raises LookupError when the theme is not one
@@ -350,7 +368,11 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
         db.add(row)
     row.angle_id = angle.id
     row.tag_confidence = 1.0  # a person made this match
-    row.transcript_hash = _theme_hash(theme)
+    row.transcript_hash = _tag_hash(theme, True, "")
     row.prompt_version = THEME_TAG_PROMPT_VERSION
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:  # two clicks at once: the other one already tagged it
+        db.rollback()
+        raise GapAlreadyAdded("This theme was just added as an angle") from exc
     return angle

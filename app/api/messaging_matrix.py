@@ -131,6 +131,8 @@ def add_gap_as_angle(
 
     try:
         angle = demand.add_gap_as_angle(db, org_id, theme_id)
+    except demand.GapAlreadyAdded as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return mm.angle_out(angle)

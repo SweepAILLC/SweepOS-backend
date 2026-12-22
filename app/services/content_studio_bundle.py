@@ -1237,6 +1237,9 @@ Fingerprint (opaque): {fingerprint}
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "batch_id": batch_id,
         "source": "llm",
+        # Built with DM themes or stall points in the prompt: dropped when Instagram is
+        # disconnected, the account changes, or Meta asks for deletion (dm_sales_signal_service).
+        "dm_grounded": bool(signals.get("dm_themes") or signals.get("dm_stall_points")),
         "stages": stages_out,
     }
 

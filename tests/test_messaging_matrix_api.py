@@ -161,3 +161,13 @@ def test_add_gap_as_angle_needs_an_admin_and_uses_the_session_org(monkeypatch):
 
     monkeypatch.setattr(demand, "add_gap_as_angle", missing)
     assert _client().post(f"/content-studio/messaging-matrix/gaps/{theme}/angle").status_code == 404
+
+
+def test_add_gap_as_angle_race_is_a_conflict(monkeypatch):
+    from app.services import messaging_matrix_demand as demand
+
+    def raced(db, org_id, theme_id):
+        raise demand.GapAlreadyAdded("This theme was just added as an angle")
+
+    monkeypatch.setattr(demand, "add_gap_as_angle", raced)
+    assert _client().post(f"/content-studio/messaging-matrix/gaps/{uuid.uuid4()}/angle").status_code == 409

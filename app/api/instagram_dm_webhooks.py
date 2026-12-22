@@ -346,22 +346,31 @@ def record_disconnect(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
         ),
         {"id": uuid.uuid4(), "org_id": org_id, "rt": _DISCONNECT_RESOURCE, "rid": account_ref(ig_user_id)},
     )
+    # Stored output written from DM text (idea bundle, Recreate drafts) goes with the connection.
+    from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+    forget_dm_derived_output(db, org_id)
 
 
 def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> int:
     """On connect: threads stored before the account was recorded on them (migration 153 left
     them NULL because the org was disconnected then) belong to this account only when this org
     disconnected this same account earlier. A different account never takes them, so their
-    DMs are not analysed again. Runs in the caller's transaction; returns rows claimed."""
+    DMs are not analysed again. Then, if what was mined came from another account, it is
+    purged. Runs in the caller's transaction; returns rows claimed."""
     from app.models.instagram_conversation import InstagramConversation
+    from app.services.dm_sales_signal_service import purge_if_account_changed
 
-    if org_id not in _disconnected_org_ids(db, ig_user_id):
-        return 0
-    return (
-        db.query(InstagramConversation)
-        .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None))
-        .update({"ig_account_id": ig_user_id}, synchronize_session=False)
-    )
+    claimed = 0
+    if org_id in _disconnected_org_ids(db, ig_user_id):
+        claimed = (
+            db.query(InstagramConversation)
+            .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None))
+            .update({"ig_account_id": ig_user_id}, synchronize_session=False)
+        )
+    # Anything mined from another account's threads goes, so it never reaches a prompt again.
+    purge_if_account_changed(db, org_id, ig_user_id)
+    return claimed
 
 
 def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:

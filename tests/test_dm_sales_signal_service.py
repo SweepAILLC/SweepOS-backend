@@ -816,3 +816,89 @@ def test_threads_without_a_recorded_account_are_not_mined(db, fakes):
     )
     db.flush()
     assert S.candidate_threads(db, org.id, now=NOW) == []
+
+
+def _dm_outputs(db, org, *, dm=True):
+    """A stored Content Studio bundle and a Matrix Recreate draft, written from DM text or not."""
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+
+    db.add(ContentStudioGeneration(org_id=org.id, batch_id=uuid.uuid4(),
+                                   ideas_json={"version": 12, "dm_grounded": dm, "stages": []}))
+    angle = MessagingAngle(org_id=org.id, name=f"angle {uuid.uuid4().hex[:6]}", status="active",
+                           organic_samples=0, paid_samples=0,
+                           last_draft={"channel": "organic", "hooks": ["h"], "uses_dm": dm})
+    db.add(angle)
+    db.flush()
+    return angle
+
+
+def _bundles(db, org):
+    from app.models.content_studio_generation import ContentStudioGeneration
+
+    return db.query(ContentStudioGeneration).filter_by(org_id=org.id).count()
+
+
+@pg
+def test_disconnect_drops_output_written_from_dms(db, fakes):
+    from app.api.instagram_dm_webhooks import record_disconnect
+
+    org = _org(db)
+    angle = _dm_outputs(db, org, dm=True)
+    record_disconnect(db, org.id, IG)
+    db.flush()
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+
+
+@pg
+def test_disconnect_keeps_output_written_from_calls_only(db, fakes):
+    from app.api.instagram_dm_webhooks import record_disconnect
+
+    org = _org(db)
+    angle = _dm_outputs(db, org, dm=False)
+    record_disconnect(db, org.id, IG)
+    db.flush()
+    db.refresh(angle)
+    assert _bundles(db, org) == 1 and angle.last_draft is not None
+
+
+@pg
+def test_meta_data_deletion_drops_output_written_from_dms(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    angle = _dm_outputs(db, org, dm=True)
+    delete_account_data(db, IG)
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+
+
+@pg
+def test_connecting_another_account_purges_what_the_old_one_produced(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    _dm_outputs(db, org, dm=True)
+    new_account = "17841400000000077"
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+        {"account_id": new_account}, synchronize_session=False
+    )
+    claim_unrecorded_threads(db, org.id, new_account)
+    db.flush()
+    assert _dm_counts(db, org) == (0, 0, 0)
+    assert _bundles(db, org) == 0
+
+
+@pg
+def test_reconnecting_the_same_account_keeps_its_signals(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    claim_unrecorded_threads(db, org.id, IG)
+    db.flush()
+    assert _dm_counts(db, org) == (1, 1, 1)

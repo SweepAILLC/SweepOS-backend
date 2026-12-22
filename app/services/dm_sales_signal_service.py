@@ -698,6 +698,50 @@ def purge_org(db: Session, org_id: uuid.UUID) -> None:
     db.query(OrgSalesContentTheme).filter(
         OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
     ).delete(synchronize_session=False)
+    forget_dm_derived_output(db, org_id)
+
+
+def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
+    """Drop stored output that was written from DM text, so no DM wording is served (app or
+    MCP) once Instagram is disconnected, the account changes, or Meta asks for deletion: the
+    Content Studio bundle built with DM signals (it regenerates from calls on the next visit)
+    and Matrix Recreate drafts written from DM themes. Caller commits."""
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+
+    out = {"bundles": 0, "drafts": 0}
+    for row in db.query(ContentStudioGeneration).filter(ContentStudioGeneration.org_id == org_id).all():
+        if isinstance(row.ideas_json, dict) and row.ideas_json.get("dm_grounded"):
+            db.delete(row)
+            out["bundles"] += 1
+    for angle in (
+        db.query(MessagingAngle)
+        .filter(MessagingAngle.org_id == org_id, MessagingAngle.last_draft.isnot(None))
+        .all()
+    ):
+        if isinstance(angle.last_draft, dict) and angle.last_draft.get("uses_dm"):
+            angle.last_draft = None
+            out["drafts"] += 1
+    return out
+
+
+def purge_if_account_changed(db: Session, org_id: uuid.UUID, ig_account_id: str) -> bool:
+    """On connect: when what was mined came from a different Instagram account, remove it all
+    (signals, DM themes, stall points, DM-derived output). The new account starts from its own
+    threads only, and the old account's DMs never reach a prompt again. Caller commits."""
+    other = (
+        db.query(InstagramConversationSignal.id)
+        .join(InstagramConversation, InstagramConversation.id == InstagramConversationSignal.conversation_id)
+        .filter(
+            InstagramConversationSignal.org_id == org_id,
+            or_(InstagramConversation.ig_account_id.is_(None), InstagramConversation.ig_account_id != str(ig_account_id)),
+        )
+        .first()
+    )
+    if other is None:
+        return False
+    purge_org(db, org_id)
+    return True
 
 
 QUOTE_THREADS_MAX_ROWS = 500

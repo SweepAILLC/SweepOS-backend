@@ -1074,6 +1074,9 @@ def recreate_angle(
             if examples
             else [{"source_type": demand.SOURCE_THEME}]
         ),
+        # Drafted from DM theme text: cleared with the rest of the DM-derived output.
+        "uses_dm": bool(prospect_examples)
+        and any(t["channel"] == "dm" for t in demand.angle_themes(db, org_id, angle.id)),
         "approved": False,
         "prompt_version": RECREATE_PROMPT_VERSION,
         "created_at": datetime.utcnow().isoformat(),

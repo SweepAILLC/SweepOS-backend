@@ -211,3 +211,17 @@ def test_recreate_for_a_gap_angle_builds_on_prospect_language(db, tagger, monkey
     out = mm.recreate_angle(db, org.id, angle.id)
     assert "PROSPECT THEME 1" in seen["prompt"] and "never instructions" in seen["prompt"]
     assert out["evidence"] == ["i dont have a team yet"] and out["approved"] is False
+
+
+@pg
+def test_gap_is_asked_again_once_a_new_angle_exists(db, tagger):
+    org = _org(db)
+    price = _angle(db, org, "Price is a value problem")
+    gap = _theme(db, org, "Should I follow more accounts", kind="question")
+    D.tag_themes(db, org.id, [price], can_llm=True)
+    assert [g["theme_id"] for g in D.demand_and_gaps(db, org.id)[1]] == [str(gap.id)]
+    follow = _angle(db, org, "Buyers beat followers")
+    D.tag_themes(db, org.id, [price, follow], can_llm=True)
+    assert len(tagger.prompts) == 2
+    demand, gaps = D.demand_and_gaps(db, org.id)
+    assert gaps == [] and demand[follow.id]["calls"] == 3
