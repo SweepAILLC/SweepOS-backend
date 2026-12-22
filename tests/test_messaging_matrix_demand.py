@@ -225,3 +225,43 @@ def test_gap_is_asked_again_once_a_new_angle_exists(db, tagger):
     assert len(tagger.prompts) == 2
     demand, gaps = D.demand_and_gaps(db, org.id)
     assert gaps == [] and demand[follow.id]["calls"] == 3
+
+
+@pg
+def test_disconnect_during_a_dm_recreate_saves_nothing(db, tagger, monkeypatch):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import llm_client
+
+    org = _org(db)
+    gap = _theme(db, org, "Do I need to be on camera", kind="question", source="dm", quote="do i have to show my face")
+    D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+    angle = D.add_gap_as_angle(db, org.id, gap.id)
+
+    def draft_then_disconnect(system, prompt, *, feature, prompt_version, **kw):
+        db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+        db.flush()
+        return {"hooks": ["a", "b", "c"], "outline": ["1", "2", "3", "4"], "cta": "Book",
+                "evidence": ["do i have to show my face"], "confidence": 0.8}
+
+    monkeypatch.setattr(llm_client, "chat_json", draft_then_disconnect)
+    monkeypatch.setattr(llm_client, "llm_available", lambda: True)
+    with pytest.raises(ValueError):
+        mm.recreate_angle(db, org.id, angle.id)
+    db.refresh(angle)
+    assert angle.last_draft is None
+
+
+@pg
+def test_dm_output_is_saved_only_for_the_account_it_came_from(db):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services.dm_sales_signal_service import dm_output_still_allowed
+
+    org = _org(db)
+    from tests.test_instagram_dm_ingest import IG
+
+    assert dm_output_still_allowed(db, org.id, IG)
+    assert not dm_output_still_allowed(db, org.id, None)
+    assert not dm_output_still_allowed(db, org.id, "17841400000000099")
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    assert not dm_output_still_allowed(db, org.id, IG)

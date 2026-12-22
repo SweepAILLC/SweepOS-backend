@@ -709,6 +709,10 @@ def disconnect_instagram_dm(
 
             # A data deletion request for this account must still find this org later.
             record_disconnect(db, org_id, str(token.account_id))
+        else:
+            from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+            forget_dm_derived_output(db, org_id)
         db.delete(token)
         db.commit()
     return {"ok": True, "connected": False}

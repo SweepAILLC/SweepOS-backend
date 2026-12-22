@@ -249,6 +249,14 @@ def _regenerate_bundle_outside_session(
                 )
                 return
             bundle = default_bundle_placeholder(fingerprint)
+        if bundle.get("dm_grounded"):
+            from app.services.dm_sales_signal_service import dm_output_still_allowed
+
+            if not dm_output_still_allowed(db2, org_id, signals.get("dm_account")):
+                # Instagram was disconnected or switched during the model call: drop this
+                # DM-grounded draft; the next visit regenerates from calls only.
+                logger.info("content studio: dropped DM-grounded bundle after disconnect org=%s", org_id)
+                return
         bid = uuid.UUID(str(bundle["batch_id"]))
         css.upsert_generation(db2, org_id, urow.id if urow else user_id, bid, bundle)
         if urow:

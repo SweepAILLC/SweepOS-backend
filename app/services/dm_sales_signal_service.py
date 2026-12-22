@@ -531,6 +531,20 @@ def still_connected(db: Session, org_id: uuid.UUID) -> bool:
     )
 
 
+def dm_output_still_allowed(db: Session, org_id: uuid.UUID, account: Optional[str]) -> bool:
+    """Just before saving output written from DM text after a long model call: the account the
+    DM data came from must still be the connected one. A disconnect or switch during the call
+    already ran forget_dm_derived_output, so saving now would bring DM wording back."""
+    if not account:
+        return False
+    try:
+        return connected_account(db, org_id) == account
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.exception("dm signals: connection re-check failed org=%s", org_id)
+        db.rollback()
+        return False
+
+
 def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:
     """The Instagram account id the org has connected now, or None when disconnected."""
     from app.models.oauth_token import OAuthProvider, OAuthToken

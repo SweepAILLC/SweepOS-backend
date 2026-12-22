@@ -191,3 +191,11 @@ def test_quote_threads_finds_the_thread_behind_each_sample_quote(db, fakes):
     assert links, "every stored sample quote maps to a thread"
     assert set(links.values()) <= {str(c.id) for c in convs}  # never another org's thread
     assert (theme["theme_key"], theme["sample_quotes"][0]) in links
+
+
+def test_dm_only_signals_do_not_make_a_call_playbook():
+    from app.services.content_studio_fathom_context import build_sales_playbook_for_studio
+
+    signals = {"has_any": True, "has_call_signals": False, "dm_themes": [{"label": "x"}]}
+    source, paragraphs = build_sales_playbook_for_studio(None, None, use_llm_synthesis=False, signals=signals)
+    assert source == "default" and paragraphs

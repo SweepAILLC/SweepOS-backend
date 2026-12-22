@@ -379,15 +379,23 @@ def collect_fathom_sales_signals(db: Session, org_id: uuid.UUID) -> Dict[str, An
     sales_call_questions = _sales_call_questions_payload(db, org_id)
     dm_themes: List[Dict[str, Any]] = []
     dm_stall_points: List[Dict[str, Any]] = []
+    dm_account: Optional[str] = None
     if _dm_data_allowed(db, org_id):
         dm_themes = _dm_themes_payload(db, org_id)
         dm_stall_points = _dm_stall_points_payload(db, org_id)
-    has_any = bool(
+        if dm_themes or dm_stall_points:
+            from app.services.dm_sales_signal_service import connected_account
+
+            # Output built from these is saved only if this account is still connected then.
+            dm_account = connected_account(db, org_id)
+    has_call_signals = bool(
         themes or insights or summaries or active_insights
         or won_deal_objection_handling or client_faq_themes
-        or sales_call_questions or dm_themes or dm_stall_points
     )
+    has_any = bool(has_call_signals or sales_call_questions or dm_themes or dm_stall_points)
     return {
+        "has_call_signals": has_call_signals,
+        "dm_account": dm_account,
         "themes": themes,
         "insights": insights,
         "active_client_insights": active_insights,
@@ -560,7 +568,8 @@ def build_sales_playbook_for_studio(
     """
     if signals is None:
         signals = collect_fathom_sales_signals(db, org_id)
-    if not signals["has_any"]:
+    # The playbook is written from call signals only; DM themes alone do not make one.
+    if not signals.get("has_call_signals", signals["has_any"]):
         return "default", list(DEFAULT_SALES_PLAYBOOK_PARAGRAPHS)
 
     if not use_llm_synthesis:

@@ -1052,6 +1052,14 @@ def recreate_angle(
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
+    uses_dm = bool(prospect_examples) and any(
+        t["channel"] == "dm" for t in demand.angle_themes(db, org_id, angle.id)
+    )
+    dm_account = None
+    if uses_dm:
+        from app.services.dm_sales_signal_service import connected_account
+
+        dm_account = connected_account(db, org_id)
     parsed = chat_json(
         SWEEPBOT_SYSTEM,
         build_recreate_prompt(angle, examples, fmt)
@@ -1075,13 +1083,17 @@ def recreate_angle(
             else [{"source_type": demand.SOURCE_THEME}]
         ),
         # Drafted from DM theme text: cleared with the rest of the DM-derived output.
-        "uses_dm": bool(prospect_examples)
-        and any(t["channel"] == "dm" for t in demand.angle_themes(db, org_id, angle.id)),
+        "uses_dm": uses_dm,
         "approved": False,
         "prompt_version": RECREATE_PROMPT_VERSION,
         "created_at": datetime.utcnow().isoformat(),
         "created_by_user_id": str(user_id) if user_id else None,
     }
+    if uses_dm:
+        from app.services.dm_sales_signal_service import dm_output_still_allowed
+
+        if not dm_output_still_allowed(db, org_id, dm_account):
+            raise ValueError("Instagram was disconnected while drafting. Try again to draft from calls only.")
     angle.last_draft = draft
     db.commit()
     return draft
