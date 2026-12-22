@@ -708,11 +708,61 @@ def forget_thread(db: Session, conv: InstagramConversation) -> bool:
     row = get_row(db, conv)
     if row is None:
         return False
-    dm_sales_theme_writer.take_back_thread(db, row, read_signals(row))
+    previous = read_signals(row)
+    quotes = [q for q in dm_sales_theme_writer.written_quotes(previous).values() if q]
+    dm_sales_theme_writer.take_back_thread(db, row, previous)
     db.delete(row)
     db.flush()
     recount(db, conv.org_id)
+    forget_output_quoting(db, conv.org_id, conv.id, quotes)
     return True
+
+
+QUOTE_NEEDLE_CHARS = 40  # stored output may hold a shortened quote: match on its start
+
+
+def forget_output_quoting(db: Session, org_id: uuid.UUID, conversation_id: uuid.UUID, quotes: List[str]) -> int:
+    """A thread's quotes were taken back (message unsent or edited, thread no longer a lead):
+    drop stored DM-written output that links to the thread or repeats one of its quotes, so a
+    lead's withdrawn words are not served from a saved bundle or Recreate draft. Output that
+    never used this thread stays. Caller commits."""
+    import json
+
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    needles = [q.strip()[:QUOTE_NEEDLE_CHARS] for q in quotes if q and len(q.strip()) >= 8]
+    conv = str(conversation_id)
+    # Token first, like forget_dm_derived_output: a save holding it FOR SHARE finishes, then is checked.
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
+    dropped = 0
+    for row in db.query(ContentStudioGeneration).filter(
+        ContentStudioGeneration.org_id == org_id,
+        ContentStudioGeneration.ideas_json["dm_grounded"].as_boolean().is_(True),
+    ):
+        text = json.dumps(row.ideas_json, ensure_ascii=False, default=str)
+        if conv in text or any(n in text for n in needles):
+            db.delete(row)
+            dropped += 1
+    if dropped:
+        from app.services.marketing_intel_bundle import forget_org_cache
+
+        forget_org_cache(org_id)
+    if needles:
+        for angle in db.query(MessagingAngle).filter(
+            MessagingAngle.org_id == org_id, MessagingAngle.last_draft.isnot(None)
+        ):
+            draft = angle.last_draft
+            if isinstance(draft, dict) and draft.get("uses_dm"):
+                text = json.dumps(draft, ensure_ascii=False, default=str)
+                if any(n in text for n in needles):
+                    angle.last_draft = None
+                    dropped += 1
+    db.flush()
+    return dropped
 
 
 def purge_org(db: Session, org_id: uuid.UUID) -> None:

@@ -1010,3 +1010,31 @@ def test_meta_deletion_of_the_connected_account_drops_its_output_beside_older_th
     from app.models.instagram_conversation import InstagramConversation
 
     assert {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)} == {older.id}
+
+
+@pg
+def test_forgetting_a_thread_drops_stored_output_that_quotes_it_only(db, fakes):
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+    from app.services.dm_sales_theme_writer import written_quotes
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    quote = next(q for q in written_quotes(S.read_signals(S.get_row(db, conv))).values() if q)
+    quoting = ContentStudioGeneration(org_id=org.id, batch_id=uuid.uuid4(), ideas_json={
+        "version": 12, "dm_grounded": True,
+        "stages": [{"concepts": [{"evidence": [{"quote": quote, "conversation_id": str(conv.id)}]}]}]})
+    db.add(quoting)
+    draft_angle = MessagingAngle(org_id=org.id, name="quotes it", status="active", organic_samples=0,
+                                 paid_samples=0, last_draft={"uses_dm": True, "evidence": [{"quote": quote}]})
+    other_angle = MessagingAngle(org_id=org.id, name="other", status="active", organic_samples=0,
+                                 paid_samples=0, last_draft={"uses_dm": True, "hooks": ["never used this thread"]})
+    db.add(other_angle)
+    db.add(draft_angle)
+    db.flush()
+    assert S.forget_thread(db, conv)  # e.g. the coach marked it not a lead, or a message was unsent
+    db.refresh(draft_angle)
+    db.refresh(other_angle)
+    assert db.query(ContentStudioGeneration).filter_by(id=quoting.id).count() == 0
+    assert draft_angle.last_draft is None
+    assert other_angle.last_draft is not None
