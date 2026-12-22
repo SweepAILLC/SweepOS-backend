@@ -333,7 +333,13 @@ class GapAlreadyAdded(Exception):
 def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> MessagingAngle:
     """Create an unscored angle from a gap theme and tag the theme to it. Reuses an existing
     angle with the same or a near-identical name. Raises LookupError when the theme is not one
-    of the org's current gaps."""
+    of the org's current gaps.
+
+    Owner decision 2026-12-21: once a person adopts a gap as an angle, the angle (its name is
+    the theme's short summary label, never a lead's quote) is the org's own content like any
+    other angle. It stays after an Instagram disconnect, account switch or Meta deletion
+    request, and keeps taking part in Matrix prompts and MCP. The DM theme and its quotes
+    themselves are still gated and purged as before."""
     from app.services.messaging_matrix_service import find_near_duplicate
 
     theme = next((t for t in demand_themes(db, org_id) if t.id == theme_id), None)
