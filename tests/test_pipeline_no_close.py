@@ -203,3 +203,29 @@ def test_backfill_moves_only_leads_still_in_their_no_close_spell():
     assert not still({"no_close": {"at": "garbage"}})
     assert not still({"follow_up_anchor_at": "2026-12-01T10:00:00"})
     assert not still(None)
+
+
+def test_no_close_during_the_call_slot_stays_no_close_until_a_new_booking(db):
+    """The closer reports 'no close' while the slot is still open: the next lifecycle pass
+    must not pull the card back to Booked on that same call; a new booking does."""
+    from app.models.client import LifecycleState
+    from app.schemas.close_survey import CloseSurveySubmitRequest
+    from app.services.client_automation import apply_automatic_lifecycle_for_client
+    from app.services.close_survey_service import submit_close_survey
+
+    org = _org(db)
+    cl = _client(db, org, "booked")
+    now = datetime.now(timezone.utc)
+    _call(db, org, cl, now - timedelta(minutes=20))  # 45-minute slot, still open
+    submit_close_survey(db, org, CloseSurveySubmitRequest(client_id=cl.id, closed=False))
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.NO_CLOSE
+
+    apply_automatic_lifecycle_for_client(db, cl, force=True)
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.NO_CLOSE
+
+    _call(db, org, cl, now + timedelta(days=2), created=now)
+    apply_automatic_lifecycle_for_client(db, cl, force=True)
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.BOOKED

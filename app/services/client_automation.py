@@ -339,27 +339,41 @@ def _has_upcoming_sales_call(
     client_id: uuid.UUID,
     *,
     now: Optional[datetime] = None,
+    starts_after: Optional[datetime] = None,
 ) -> bool:
-    """Upcoming check-in marked (or event-typed) as a sales call."""
+    """Upcoming check-in marked (or event-typed) as a sales call.
+
+    starts_after: only count calls that start after this moment (a new booking, not the
+    call that is still inside its slot).
+    """
     from app.models.client_checkin import ClientCheckIn
     from app.services.calendar_booking_time import effective_end_sql_expression, ensure_utc
 
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     effective_end = effective_end_sql_expression()
-    row = (
-        db.query(ClientCheckIn.id)
-        .filter(
-            ClientCheckIn.org_id == org_id,
-            ClientCheckIn.client_id == client_id,
-            ClientCheckIn.is_sales_call.is_(True),
-            ClientCheckIn.cancelled.is_(False),
-            ClientCheckIn.no_show.is_(False),
-            effective_end >= now_utc,
-        )
-        .limit(1)
-        .first()
+    q = db.query(ClientCheckIn.id).filter(
+        ClientCheckIn.org_id == org_id,
+        ClientCheckIn.client_id == client_id,
+        ClientCheckIn.is_sales_call.is_(True),
+        ClientCheckIn.cancelled.is_(False),
+        ClientCheckIn.no_show.is_(False),
+        effective_end >= now_utc,
     )
-    return row is not None
+    if starts_after is not None:
+        q = q.filter(ClientCheckIn.start_time > ensure_utc(starts_after))
+    return q.limit(1).first() is not None
+
+
+def _no_close_marked_at(client: Client) -> Optional[datetime]:
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    mark = meta.get("no_close")
+    if not isinstance(mark, dict) or not isinstance(mark.get("at"), str):
+        return None
+    try:
+        dt = datetime.fromisoformat(mark["at"].replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _has_unclosed_past_sales_call(
@@ -535,7 +549,12 @@ def update_to_booked_on_upcoming_sales_call(db: Session, client: Client) -> bool
         return False
     if client_has_recorded_payment(db, client.org_id, client.id):
         return False
-    if not _has_upcoming_sales_call(db, client.org_id, client.id):
+    # A No Close lead rebooks only on a call that starts after the no-close: the call the
+    # closer just reported on can still be inside its slot when the survey comes in.
+    starts_after = None
+    if state == LifecycleState.NO_CLOSE.value:
+        starts_after = _no_close_marked_at(client) or datetime.now(timezone.utc)
+    if not _has_upcoming_sales_call(db, client.org_id, client.id, starts_after=starts_after):
         return False
     print(
         f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
