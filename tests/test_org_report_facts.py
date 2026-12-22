@@ -250,6 +250,15 @@ def test_quiet_high_score_leads_and_pins(db):
 
 
 @pg
+def test_quiet_no_close_lead_is_listed(db):
+    """A high-score lead whose sales call didn't close sits in No Close; the report still nudges it."""
+    org = _org(db)
+    lead = _lead(db, org, "no_close", score=88, band="high", idle_days=5)
+    s = F.leads_section(db, org.id, PERIOD, now=NOW)
+    assert [f.data["client_id"] for f in s.facts] == [str(lead.id)]
+
+
+@pg
 def test_events_rank_before_quiet_leads_and_cap(db):
     org = _org(db)
     for i in range(8):

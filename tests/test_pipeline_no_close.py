@@ -162,3 +162,44 @@ def test_board_list_carries_booked_call_for_booked_cards_only(db):
     rows = {r.id: r for r in list_clients(lifecycle_state=None, limit=50, db=db, current_user=_User())}
     assert rows[booked.id].booked_call["call_at"] == start.replace(tzinfo=None)
     assert rows[engaged.id].booked_call is None
+
+
+def test_close_survey_no_moves_booked_lead_to_no_close_and_marks_it(db):
+    from app.models.client import LifecycleState
+    from app.schemas.close_survey import CloseSurveySubmitRequest
+    from app.services.close_survey_service import submit_close_survey
+
+    org = _org(db)
+    cl = _client(db, org, "booked")
+    submit_close_survey(db, org, CloseSurveySubmitRequest(client_id=cl.id, closed=False))
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.NO_CLOSE
+    assert isinstance((cl.meta or {}).get("no_close"), dict)
+
+
+def _migration_155():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "155_pipeline_no_close.py"
+    spec = importlib.util.spec_from_file_location("mig155", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_backfill_moves_only_leads_still_in_their_no_close_spell():
+    still = _migration_155()._still_in_no_close_spell
+    mark = {"at": "2026-12-01T10:00:00+00:00", "source": "close_survey"}
+    # Old flow: moved to Engaged and restarted the window when it stamped the mark.
+    assert still({"no_close": mark, "follow_up_anchor_at": "2026-12-01T10:00:01+00:00"})
+    assert still({"no_close": mark})
+    # Re-entered Engaged later (decayed and opted in again, no-show clock): stays Engaged.
+    assert not still({"no_close": mark, "follow_up_anchor_at": "2026-12-12T09:00:00+00:00"})
+    # An operator moved the card after the mark: their choice stands.
+    assert not still({"no_close": mark, "lifecycle_manual_at": "2026-12-03T09:00:00"})
+    assert still({"no_close": mark, "lifecycle_manual_at": "2026-11-20T09:00:00"})
+    # No mark, or one without a readable time: left alone.
+    assert not still({"no_close": {"at": "garbage"}})
+    assert not still({"follow_up_anchor_at": "2026-12-01T10:00:00"})
+    assert not still(None)

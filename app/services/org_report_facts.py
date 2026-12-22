@@ -285,7 +285,7 @@ _KIND_STILL_DUE = {
     "no_show_reengaged": {"no_show", "engaged", "cold_lead"},
     "entered_offboarding": {"offboarding"},
 }
-_OPEN_LEAD_STATES = ("engaged", "no_show")
+_OPEN_LEAD_STATES = ("engaged", "no_show", "no_close")
 
 
 def _state(value: Any) -> str:
