@@ -537,8 +537,18 @@ def dm_output_still_allowed(db: Session, org_id: uuid.UUID, account: Optional[st
     already ran forget_dm_derived_output, so saving now would bring DM wording back."""
     if not account:
         return False
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
     try:
-        return connected_account(db, org_id) == account
+        # FOR SHARE: a disconnect's token delete waits until the caller's save commits, so its
+        # forget_dm_derived_output then sees (and drops) what was just saved.
+        row = (
+            db.query(OAuthToken.account_id)
+            .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+            .with_for_update(read=True)
+            .first()
+        )
+        return row is not None and str(row[0] or "") == account
     except Exception:  # noqa: BLE001 - fail closed
         logger.exception("dm signals: connection re-check failed org=%s", org_id)
         db.rollback()

@@ -225,7 +225,7 @@ def get_org_intelligence_for_mcp(
         ),
     }
     intelligence_empty = not out["intelligence_profile"] and not out["offer_ladder"]
-    if intelligence_empty and not signals.get("has_any"):
+    if intelligence_empty and not signals.get("has_call_signals", signals.get("has_any")):
         out["hint"] = (
             "No Intelligence profile configured for this org yet, and no call-derived "
             "signals are available either. Fill in the Intelligence tab in SweepOS "
@@ -275,7 +275,8 @@ def get_org_sales_signals_for_mcp(db: Session, org_id: uuid.UUID) -> Dict[str, A
         "insights": insights,
         "active_client_insights": active,
         "meeting_summaries": signals.get("meeting_summaries") or [],
-        "has_any": bool(signals.get("has_any")),
+        # Call-derived only: this payload carries no DM fields.
+        "has_any": bool(signals.get("has_call_signals", signals.get("has_any"))),
         "field_guide": {
             "themes": "Validated/recurring objection themes across the org (sample_quotes = prospect language).",
             "insights[].objection_quotes": "Verbatim-style objection language from sales calls.",

@@ -842,8 +842,9 @@ def list_matrix(
         ],
         "gaps": gaps,
         "demand_note": (
-            f"Demand: how many DM threads and calls raised this angle's questions and objections in the "
-            f"last {demand.DEMAND_WINDOW_DAYS} days. Not part of the overall score."
+            "Demand: how many DM threads and calls have raised this angle's questions and objections, "
+            f"counted over each theme's whole history; only themes raised in the last "
+            f"{demand.DEMAND_WINDOW_DAYS} days count. Gap counts work the same way. Not part of the overall score."
         ),
         "total_angles": len(rows),
         "tagged_items": int(counts.get(False, 0)),

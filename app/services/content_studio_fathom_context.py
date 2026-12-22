@@ -155,14 +155,14 @@ def _dm_stall_points_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, A
     from app.services.dm_stall_points import list_points_payload
 
     try:
-        points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2)
+        with db.begin_nested():  # a failure rolls back this savepoint, not the caller's work
+            points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2)
     except Exception as e:
         from sqlalchemy.exc import ProgrammingError
 
         if not (isinstance(e, ProgrammingError) or "does not exist" in str(e).lower()):
             # A DM read failure must not take call-only Content Studio and MCP down with it.
             logger.exception("content_studio: DM stall point read failed org=%s", org_id)
-        db.rollback()
         return []
     out: List[Dict[str, Any]] = []
     for p in points:
@@ -200,10 +200,11 @@ def _dm_data_allowed(db: Session, org_id: uuid.UUID) -> bool:
     from app.services.dm_sales_signal_service import still_connected
 
     try:
-        return still_connected(db, org_id)
+        with db.begin_nested():
+            return still_connected(db, org_id)
     except Exception:
+        # The savepoint is rolled back; the caller's transaction (e.g. the copilot's) stays.
         logger.exception("content_studio: Instagram connection check failed org=%s", org_id)
-        db.rollback()
         return False
 
 
