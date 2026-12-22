@@ -186,7 +186,9 @@ def test_consistency_ignores_weeks_before_first_post(db):
     # Only the six weeks since the first post are scored, all on target.
     assert v["consistency"]["weeks"] == 6
     assert v["consistency"]["pct"] == 100.0 and v["consistency"]["streak_weeks"] == 6
-    assert "survey" not in v  # the onboarding survey is retired
+    # The onboarding survey is retired: only an empty block for the old frontend remains.
+    assert v["survey"] == {"responses": 0, "median_days_following_before_buying": None,
+                           "named_content": 0, "named_content_pct": None, "quotes": []}
 
     coach = ca.build_content_attribution(db, org.id, days=180, today=TODAY, coach_posts_per_week=4)
     assert coach["target"]["source"] == "coach" and coach["consistency"]["pct"] == 0.0
