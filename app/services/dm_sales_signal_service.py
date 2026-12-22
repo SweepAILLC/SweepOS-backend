@@ -536,10 +536,14 @@ def still_connected(db: Session, org_id: uuid.UUID) -> bool:
     )
 
 
-def dm_output_still_allowed(db: Session, org_id: uuid.UUID, account: Optional[str]) -> bool:
+def dm_output_still_allowed(
+    db: Session, org_id: uuid.UUID, account: Optional[str], quotes: Optional[List[str]] = None
+) -> bool:
     """Just before saving output written from DM text after a long model call: the account the
-    DM data came from must still be the connected one. A disconnect or switch during the call
-    already ran forget_dm_derived_output, so saving now would bring DM wording back."""
+    DM data came from must still be the connected one, and every DM quote the prompt carried
+    must still be in the org's DM themes. A disconnect, switch or forgotten thread (message
+    unsent or edited, not a lead) during the call already dropped stored output, so saving
+    now would bring withdrawn wording back."""
     if not account:
         return False
     from app.models.oauth_token import OAuthProvider, OAuthToken
@@ -553,11 +557,31 @@ def dm_output_still_allowed(db: Session, org_id: uuid.UUID, account: Optional[st
             .with_for_update(read=True)
             .first()
         )
-        return row is not None and str(row[0] or "") == account
+        if row is None or str(row[0] or "") != account:
+            return False
+        return dm_quotes_still_current(db, org_id, quotes or [])
     except Exception:  # noqa: BLE001 - fail closed
         logger.exception("dm signals: connection re-check failed org=%s", org_id)
         db.rollback()
         return False
+
+
+def dm_quotes_still_current(db: Session, org_id: uuid.UUID, quotes: List[str]) -> bool:
+    """True when each quote (as it went into a prompt: sanitised, capped at 280) is still a
+    sample quote of one of the org's DM themes. A forget_thread takes its quotes back under
+    the token lock the caller holds, so a withdrawn quote is seen here."""
+    from app.core.prompt_security import sanitize_llm_text
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    needed = {q for q in quotes if q}
+    if not needed:
+        return True
+    current = set()
+    for (samples,) in db.query(OrgSalesContentTheme.sample_quotes).filter(
+        OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
+    ):
+        current.update(sanitize_llm_text(str(q), 280) for q in (samples or []) if q)
+    return needed <= current
 
 
 def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:

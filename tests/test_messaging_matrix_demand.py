@@ -345,3 +345,26 @@ def test_adopted_angle_stays_listed_after_its_theme_is_purged(db, tagger):
     db.flush()
     D.tag_themes(db, org.id, [price, angle], can_llm=True)  # the next refresh
     assert str(angle.id) in [a["id"] for a in mm.list_matrix(db, org.id)["angles"]]
+
+
+@pg
+def test_a_quote_withdrawn_during_a_dm_recreate_saves_nothing(db, tagger, monkeypatch):
+    from app.services import llm_client
+
+    org = _org(db)
+    gap = _theme(db, org, "Do I need to be on camera", kind="question", source="dm", quote="do i have to show my face")
+    D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+    angle = D.add_gap_as_angle(db, org.id, gap.id)
+
+    def draft_then_withdraw(system, prompt, *, feature, prompt_version, **kw):
+        gap.sample_quotes = []  # the lead unsent it: forget_thread took the quote back
+        db.flush()
+        return {"hooks": ["a", "b", "c"], "outline": ["1", "2", "3", "4"], "cta": "Book",
+                "evidence": ["do i have to show my face"], "confidence": 0.8}
+
+    monkeypatch.setattr(llm_client, "chat_json", draft_then_withdraw)
+    monkeypatch.setattr(llm_client, "llm_available", lambda: True)
+    with pytest.raises(ValueError):
+        mm.recreate_angle(db, org.id, angle.id)
+    db.refresh(angle)
+    assert angle.last_draft is None

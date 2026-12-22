@@ -252,9 +252,13 @@ def _regenerate_bundle_outside_session(
         if bundle.get("dm_grounded"):
             from app.services.dm_sales_signal_service import dm_output_still_allowed
 
-            if not dm_output_still_allowed(db2, org_id, signals.get("dm_account")):
-                # Instagram was disconnected or switched during the model call: drop this
-                # DM-grounded draft; the next visit regenerates from calls only.
+            dm_quotes = [
+                q for t in (signals.get("dm_themes") or []) if isinstance(t, dict)
+                for q in (t.get("sample_quotes") or [])
+            ]
+            if not dm_output_still_allowed(db2, org_id, signals.get("dm_account"), dm_quotes):
+                # Instagram was disconnected or switched, or a quoted thread was forgotten,
+                # during the model call: drop this draft; the next visit regenerates.
                 logger.info("content studio: dropped DM-grounded bundle after disconnect org=%s", org_id)
                 return
         bid = uuid.UUID(str(bundle["batch_id"]))

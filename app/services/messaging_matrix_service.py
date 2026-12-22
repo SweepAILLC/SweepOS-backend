@@ -1062,6 +1062,7 @@ def recreate_angle(
     sources.sort(key=lambda s: s.item_score if s.item_score is not None else -1, reverse=True)
     examples = _source_texts(db, org_id, sources[:4])[:2]
     prospect_examples: List[str] = []
+    dm_quotes: List[str] = []
     if not examples:
         # An angle added from a gap has no posts yet: draft from what prospects ask instead.
         from app.services.dm_sales_signal_service import connected_account
@@ -1072,6 +1073,7 @@ def recreate_angle(
         )
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
+        dm_quotes = demand.dm_theme_quotes(db, org_id, angle.id) if connected_account(db, org_id) else []
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
     uses_dm = any("(dm)" in text.split("\n", 1)[0] for text in prospect_examples)
     dm_account = None
@@ -1111,8 +1113,8 @@ def recreate_angle(
     if uses_dm:
         from app.services.dm_sales_signal_service import dm_output_still_allowed
 
-        if not dm_output_still_allowed(db, org_id, dm_account):
-            raise ValueError("Instagram was disconnected while drafting. Try again to draft from calls only.")
+        if not dm_output_still_allowed(db, org_id, dm_account, dm_quotes):
+            raise ValueError("Instagram DMs changed while drafting (disconnected, or a message was withdrawn). Try again.")
     angle.last_draft = draft
     db.commit()
     return draft

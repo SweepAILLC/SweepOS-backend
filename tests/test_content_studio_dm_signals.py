@@ -242,3 +242,48 @@ def test_disconnect_during_bundle_generation_saves_nothing(db, monkeypatch):
     monkeypatch.setattr(api, "draft_content_studio_bundle_llm", draft_then_disconnect)
     api._regenerate_bundle_outside_session(org.id, user.id, "fp")
     assert css.get_latest_generation_row(db, org.id) is None
+
+
+def _regen_with_real_signals(db, org, monkeypatch, during_call):
+    from app.api import content_studio as api
+    from app.db import session as db_session
+    from app.models.user import User
+    from app.services.content_studio_fathom_context import collect_fathom_sales_signals
+
+    user = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(user)
+    db.flush()
+    signals = collect_fathom_sales_signals(db, org.id)
+    assert signals["dm_themes"][0]["sample_quotes"]
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(db_session, "SessionLocal", lambda: db)
+    monkeypatch.setattr(api, "collect_fathom_sales_signals", lambda d, o: signals)
+    monkeypatch.setattr(api, "llm_available", lambda: True)
+
+    def draft(d, o, urow, sig, fingerprint):
+        during_call()
+        return {"version": 12, "dm_grounded": True, "batch_id": str(uuid.uuid4()), "stages": []}
+
+    monkeypatch.setattr(api, "draft_content_studio_bundle_llm", draft)
+    api._regenerate_bundle_outside_session(org.id, user.id, "fp")
+
+
+@pg
+def test_a_thread_forgotten_during_bundle_generation_saves_nothing(db, fakes, monkeypatch):
+    from app.services import content_studio_service as css
+    from app.services import dm_sales_signal_service as S
+
+    org = _org(db)
+    convs = _mine_validated_dm_theme(db, org, fakes)
+    _regen_with_real_signals(db, org, monkeypatch, lambda: [S.forget_thread(db, c) for c in convs])
+    assert css.get_latest_generation_row(db, org.id) is None
+
+
+@pg
+def test_bundle_generation_with_its_quotes_intact_is_saved(db, fakes, monkeypatch):
+    from app.services import content_studio_service as css
+
+    org = _org(db)
+    _mine_validated_dm_theme(db, org, fakes)
+    _regen_with_real_signals(db, org, monkeypatch, lambda: None)
+    assert css.get_latest_generation_row(db, org.id) is not None

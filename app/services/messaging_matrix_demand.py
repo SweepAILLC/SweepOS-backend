@@ -340,6 +340,22 @@ def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, inclu
     return out[:3]
 
 
+def dm_theme_quotes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[str]:
+    """The DM quotes theme_examples puts in a Recreate prompt for this angle, as they appear
+    there, so the save can check none was withdrawn during the model call."""
+    themes = {t.id: t for t in demand_themes(db, org_id) if t.source == "dm"}
+    out: List[str] = []
+    for s in db.query(MessagingAngleSource).filter(
+        MessagingAngleSource.org_id == org_id,
+        MessagingAngleSource.source_type == SOURCE_THEME,
+        MessagingAngleSource.angle_id == angle_id,
+    ):
+        theme = themes.get(s.source_id)
+        if theme is not None:
+            out.extend(sanitize_llm_text(str(q), 280) for q in (theme.sample_quotes or [])[:3] if q)
+    return out
+
+
 class GapAlreadyAdded(LookupError):
     """The theme already has an angle: a concurrent "Add as angle" on it (or on a theme with
     the same label) won, or it was added before. The API answers 409."""
