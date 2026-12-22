@@ -1,10 +1,11 @@
 """No close: a sales call ended without a sale.
 
-The client card gets a "no_close" board tag and the lead moves to Engaged, so the
-follow-up starts at once. Two sources mark it:
+The lead moves to the No Close column, which has no follow-up clock, and the card keeps a
+"no_close" mark so the tag still shows if it is later moved back to an earlier lead
+column. Two sources mark it:
 
-- the Close Survey, when the closer answers "No close" (the survey already moves the
-  lead to Engaged; this adds the tag);
+- the Close Survey, when the closer answers "No close" (the survey moves the lead to
+  No Close itself; this adds the mark);
 - call analysis, when the AI reads a sales call as ended "not_closed".
 
 The mark lives in client.meta["no_close"] ({"at", "source", "call_id"}). The tag shows
@@ -14,7 +15,7 @@ Offboarding/Dead, it drops off on its own, and a close clears the mark.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
@@ -27,10 +28,16 @@ logger = logging.getLogger(__name__)
 NO_CLOSE_TAG = "no_close"
 META_KEY = "no_close"
 SALES_CALL_TYPES = frozenset({"sales_call", "sales_follow_up"})
-# Lead stages the tag shows in; Engaged included, since that is where no-close leads go.
+# Lead stages the tag shows in. No Close is left out: the column already says it.
 TAG_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
-# Stages a call analysis may move to Engaged. Active/Offboarding (closed) and Dead
-# (set by hand) are never moved by an AI read.
+# Stages a call analysis may mark. No Close is included so a newer call re-stamps the mark.
+# A sales call starting within this long of a no-close is the call that was reported on
+# (recordings can start a few minutes off the booked time), not a new booking.
+SAME_CALL_GRACE = timedelta(minutes=30)
+MARKABLE_LIFECYCLES = TAG_LIFECYCLES | {"no_close"}
+# Stages a call analysis may move to No Close. Engaged is left out (a stale read must not
+# pull a lead back after someone moved it on); Active/Offboarding (closed) and Dead (set by
+# hand) are never moved by an AI read.
 AI_MOVABLE_LIFECYCLES = frozenset({"cold_lead", "booked", "no_show"})
 
 
@@ -74,7 +81,7 @@ def clear_no_close(client: Client) -> bool:
 
 
 def mark_from_close_survey(client: Client, *, now: Optional[datetime] = None) -> None:
-    """Closer answered "No close". The survey moves the lead to Engaged itself."""
+    """Closer answered "No close". The survey moves the lead to No Close itself."""
     _stamp(client, source="close_survey", call_id=None, when=now or datetime.now(timezone.utc))
 
 
@@ -92,7 +99,7 @@ def mark_from_call_insight(
     now: Optional[datetime] = None,
 ) -> bool:
     """
-    A sales call the AI read as "not_closed": tag the card and move the lead to Engaged.
+    A sales call the AI read as "not_closed": mark the card and move the lead to No Close.
 
     Each call marks once (re-analysis does not move the card again), a call older than the
     one already marked is ignored, and the lead is not moved when they have paid, are no
@@ -114,7 +121,7 @@ def mark_from_call_insight(
         except (TypeError, ValueError):
             pass
     lifecycle = _lifecycle(client)
-    if lifecycle not in TAG_LIFECYCLES:
+    if lifecycle not in MARKABLE_LIFECYCLES:
         return False  # closed, offboarding or dead: a stale read must not reopen the deal
 
     from app.services.client_automation import (
@@ -125,8 +132,13 @@ def mark_from_call_insight(
 
     if client_has_recorded_payment(db, client.org_id, client.id):
         return False
-    _stamp(client, source="call_insight", call_id=call_id, when=_utc(meeting_at or now or datetime.now(timezone.utc)))
-    if lifecycle in AI_MOVABLE_LIFECYCLES and not _has_upcoming_sales_call(db, client.org_id, client.id):
-        enter_lead_stage(client, LifecycleState.ENGAGED)
-        logger.info("no_close client=%s moved %s -> engaged (call analysis)", client.id, lifecycle)
+    marked_at = _utc(meeting_at or now or datetime.now(timezone.utc))
+    _stamp(client, source="call_insight", call_id=call_id, when=marked_at)
+    # The analysed call itself can still be inside its slot (it ended early, the analysis
+    # was quick); only a call starting after it counts as the next booking.
+    if lifecycle in AI_MOVABLE_LIFECYCLES and not _has_upcoming_sales_call(
+        db, client.org_id, client.id, starts_after=marked_at + SAME_CALL_GRACE
+    ):
+        enter_lead_stage(client, LifecycleState.NO_CLOSE)
+        logger.info("no_close client=%s moved %s -> no_close (call analysis)", client.id, lifecycle)
     return True

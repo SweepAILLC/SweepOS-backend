@@ -26,16 +26,16 @@ STAGE_TO_STATE: Dict[str, LifecycleState] = {
     "engaged_lead": LifecycleState.ENGAGED,
     "booked": LifecycleState.BOOKED,
     "no_show": LifecycleState.NO_SHOW,
-    "no_close": LifecycleState.DEAD,
+    "no_close": LifecycleState.NO_CLOSE,
     "closed": LifecycleState.ACTIVE,
 }
-# Pipeline column -> stage tag (Offboarding clients were closed).
+# Pipeline column -> stage tag (Offboarding clients were closed; Dead has no stage tag).
 STATE_TO_STAGE: Dict[str, str] = {
     LifecycleState.COLD_LEAD.value: "cold_lead",
     LifecycleState.ENGAGED.value: "engaged_lead",
     LifecycleState.BOOKED.value: "booked",
     LifecycleState.NO_SHOW.value: "no_show",
-    LifecycleState.DEAD.value: "no_close",
+    LifecycleState.NO_CLOSE.value: "no_close",
     LifecycleState.ACTIVE.value: "closed",
     LifecycleState.OFFBOARDING.value: "closed",
 }
@@ -179,6 +179,7 @@ _LEAD_STATES = {
     LifecycleState.ENGAGED.value,
     LifecycleState.BOOKED.value,
     LifecycleState.NO_SHOW.value,
+    LifecycleState.NO_CLOSE.value,
     LifecycleState.DEAD.value,
 }
 

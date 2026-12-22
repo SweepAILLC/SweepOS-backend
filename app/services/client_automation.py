@@ -1,12 +1,15 @@
 """
 Client lifecycle automation service.
 
-Handles pipeline stage transitions (funnel → engaged → booked → no_show/engaged → cold),
+Handles pipeline stage transitions (funnel → engaged → booked → no_show/no_close),
 payment → active, and program progress → offboarding → dead.
 
-Lead stages run on a 7-day clock: engaged decays to cold_lead, and no_show
-returns to engaged, one week after the card entered the stage (or after the
-last real activity, whichever is later).
+Booked has no 7-day clock: its bar runs until the booked call, and the card stays in
+Booked until the outcome is known (marked no-show → no_show; "no close" from the Close
+Survey or call analysis → no_close; a payment → active). No Close has no clock at all.
+Engaged and No Show run on a 7-day clock: engaged decays to cold_lead, and no_show
+returns to engaged, one week after the card entered the stage (or after the last real
+activity, whichever is later).
 """
 from __future__ import annotations
 
@@ -336,27 +339,41 @@ def _has_upcoming_sales_call(
     client_id: uuid.UUID,
     *,
     now: Optional[datetime] = None,
+    starts_after: Optional[datetime] = None,
 ) -> bool:
-    """Upcoming check-in marked (or event-typed) as a sales call."""
+    """Upcoming check-in marked (or event-typed) as a sales call.
+
+    starts_after: only count calls that start after this moment (a new booking, not the
+    call that is still inside its slot).
+    """
     from app.models.client_checkin import ClientCheckIn
     from app.services.calendar_booking_time import effective_end_sql_expression, ensure_utc
 
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     effective_end = effective_end_sql_expression()
-    row = (
-        db.query(ClientCheckIn.id)
-        .filter(
-            ClientCheckIn.org_id == org_id,
-            ClientCheckIn.client_id == client_id,
-            ClientCheckIn.is_sales_call.is_(True),
-            ClientCheckIn.cancelled.is_(False),
-            ClientCheckIn.no_show.is_(False),
-            effective_end >= now_utc,
-        )
-        .limit(1)
-        .first()
+    q = db.query(ClientCheckIn.id).filter(
+        ClientCheckIn.org_id == org_id,
+        ClientCheckIn.client_id == client_id,
+        ClientCheckIn.is_sales_call.is_(True),
+        ClientCheckIn.cancelled.is_(False),
+        ClientCheckIn.no_show.is_(False),
+        effective_end >= now_utc,
     )
-    return row is not None
+    if starts_after is not None:
+        q = q.filter(ClientCheckIn.start_time > ensure_utc(starts_after))
+    return q.limit(1).first() is not None
+
+
+def _no_close_marked_at(client: Client) -> Optional[datetime]:
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    mark = meta.get("no_close")
+    if not isinstance(mark, dict) or not isinstance(mark.get("at"), str):
+        return None
+    try:
+        dt = datetime.fromisoformat(mark["at"].replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _has_unclosed_past_sales_call(
@@ -395,6 +412,62 @@ def _has_unclosed_past_sales_call(
         if call_end <= now_naive:
             return True
     return False
+
+
+def booked_calls_for_clients(
+    db: Session,
+    org_id: uuid.UUID,
+    client_ids: list[uuid.UUID],
+    *,
+    now: Optional[datetime] = None,
+) -> dict[uuid.UUID, dict[str, datetime]]:
+    """
+    The sales call each Booked card is waiting on, for the board's Booked bar: the next
+    upcoming sales call, else the latest past one with no outcome yet (not closed, not a
+    no-show). {client_id: {"call_at": start, "booked_at": when the booking was made}}.
+    booked_at is never after call_at (a check-in logged after the call). One query.
+    """
+    from app.models.client_checkin import ClientCheckIn
+
+    if not client_ids:
+        return {}
+    now_naive = _as_naive_utc(now or datetime.utcnow())
+    rows = (
+        db.query(
+            ClientCheckIn.client_id,
+            ClientCheckIn.start_time,
+            ClientCheckIn.end_time,
+            ClientCheckIn.created_at,
+        )
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id.in_(client_ids),
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.cancelled.is_(False),
+            ClientCheckIn.no_show.is_(False),
+            or_(ClientCheckIn.sale_closed.is_(False), ClientCheckIn.sale_closed.is_(None)),
+        )
+        .all()
+    )
+    upcoming: dict[uuid.UUID, tuple] = {}
+    past: dict[uuid.UUID, tuple] = {}
+    for client_id, start_time, end_time, created_at in rows:
+        start = _as_naive_utc(start_time)
+        if start is None:
+            continue
+        end = _as_naive_utc(end_time) or start
+        booked = _as_naive_utc(created_at) or start
+        entry = (start, min(booked, start))
+        if end >= now_naive:
+            if client_id not in upcoming or start < upcoming[client_id][0]:
+                upcoming[client_id] = entry
+        elif client_id not in past or start > past[client_id][0]:
+            past[client_id] = entry
+    out: dict[uuid.UUID, dict[str, datetime]] = {}
+    for client_id in set(upcoming) | set(past):
+        start, booked = upcoming.get(client_id) or past[client_id]
+        out[client_id] = {"call_at": start, "booked_at": booked}
+    return out
 
 
 def find_active_sale_closed_mismatches(
@@ -476,7 +549,14 @@ def update_to_booked_on_upcoming_sales_call(db: Session, client: Client) -> bool
         return False
     if client_has_recorded_payment(db, client.org_id, client.id):
         return False
-    if not _has_upcoming_sales_call(db, client.org_id, client.id):
+    # A No Close lead rebooks only on a call that starts after the no-close: the call the
+    # closer just reported on can still be inside its slot when the survey comes in.
+    starts_after = None
+    if state == LifecycleState.NO_CLOSE.value:
+        from app.services.no_close import SAME_CALL_GRACE
+
+        starts_after = (_no_close_marked_at(client) or datetime.now(timezone.utc)) + SAME_CALL_GRACE
+    if not _has_upcoming_sales_call(db, client.org_id, client.id, starts_after=starts_after):
         return False
     print(
         f"[CLIENT_AUTOMATION] Client {client.id} ({client.email}): "
@@ -550,28 +630,11 @@ def update_booked_to_no_show(db: Session, client: Client) -> bool:
     return True
 
 
-def update_booked_to_engaged(db: Session, client: Client) -> bool:
-    """
-    Booked leads who had a sales call that did not close and have not paid → engaged.
-    """
-    if _lifecycle_str(client.lifecycle_state) != LifecycleState.BOOKED.value:
-        return False
-    if client_has_recorded_payment(db, client.org_id, client.id):
-        return False
-    if _has_upcoming_sales_call(db, client.org_id, client.id):
-        return False
-    if not _has_unclosed_past_sales_call(db, client.org_id, client.id):
-        return False
-    print(f"[CLIENT_AUTOMATION] Client {client.id}: booked + unclosed past sales call → ENGAGED")
-    enter_lead_stage(client, LifecycleState.ENGAGED)
-    db.flush()
-    return True
-
-
 def revert_booked_without_sales_call(db: Session, client: Client) -> bool:
     """
-    Booked column requires an upcoming or past unclosed sales call.
-    Corrects profiles that were moved on generic calendar check-ins.
+    Booked column requires an upcoming or past unclosed sales call (a past call keeps the
+    card in Booked until its outcome is known). Corrects profiles that were moved on
+    generic calendar check-ins.
     """
     if _lifecycle_str(client.lifecycle_state) != LifecycleState.BOOKED.value:
         return False
@@ -619,8 +682,9 @@ def update_expired_follow_ups(db: Session, client: Client) -> bool:
     The 7-day window ran out on an unpaid lead with no upcoming sales call:
     - engaged → cold_lead
     - no_show → engaged, with a fresh 7-day window
-    Booked cards aren't decayed here: they leave Booked through the call
-    rules (closed → active, no-show → no_show, no close → engaged).
+    Booked and No Close cards aren't decayed: Booked leaves through the call outcome
+    (closed → active, no-show → no_show, no close → no_close), and No Close stays until
+    the lead books again, pays, or is moved by hand.
     """
     state = _lifecycle_str(client.lifecycle_state)
     target = LEAD_STAGE_DECAY.get(state)
@@ -805,11 +869,13 @@ def apply_automatic_lifecycle_for_client(
     2. Upcoming sales call → booked (pre-payment)
     3. Program progress → offboarding @ 75%, dead @ 100%
     4. Latest past sales call marked no-show → no_show
-    5. Past unclosed sales call without payment → engaged
-    6. Booked without sales call basis → engaged (backfill)
-    7. 7-day window ended → engaged to cold_lead, no_show to engaged
+    5. Booked without sales call basis → engaged (backfill)
+    6. 7-day window ended → engaged to cold_lead, no_show to engaged
 
-    The manual-lock (`is_manual_lifecycle_protected`) only gates 3-7 — automation
+    A booked card whose call is over but has no outcome yet stays in Booked: no close
+    comes from the Close Survey or call analysis (no_close.py), not from the clock.
+
+    The manual-lock (`is_manual_lifecycle_protected`) only gates 3-6 — automation
     second-guessing or downgrading a stage an operator just set by hand. It never
     blocks 1 or 2: a real payment or a brand-new booking is a new external signal,
     not automation re-litigating stale state, so neither should sit blocked for
@@ -846,8 +912,6 @@ def apply_automatic_lifecycle_for_client(
 
     if update_booked_to_no_show(db, client):
         changed = True
-    elif update_booked_to_engaged(db, client):
-        changed = True
     elif revert_booked_without_sales_call(db, client):
         changed = True
     elif update_expired_follow_ups(db, client):
@@ -856,7 +920,7 @@ def apply_automatic_lifecycle_for_client(
 
 
 def process_pipeline_lifecycle_for_client(db: Session, client: Client) -> bool:
-    """Run the lead-stage rules (booking, no-show, no close, 7-day decay) for one client."""
+    """Run the lead-stage rules (booking, no-show, 7-day decay) for one client."""
     return apply_automatic_lifecycle_for_client(db, client)
 
 

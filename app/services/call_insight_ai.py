@@ -13,7 +13,7 @@ ALLOWED_TAGS = frozenset(
 )
 CLIP_KINDS = frozenset({"testimonial", "win", "objection", "question", "other"})
 
-LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
+LEAD_PIPELINE_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show", "no_close"})
 
 
 def _is_lead_pipeline(lifecycle: str) -> bool:

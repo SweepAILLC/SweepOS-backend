@@ -150,6 +150,7 @@ def action_supports_email_draft(client: Client, action: Dict[str, Any]) -> bool:
     cold = LifecycleState.COLD_LEAD.value
     engaged = LifecycleState.ENGAGED.value
     no_show = LifecycleState.NO_SHOW.value
+    no_close = LifecycleState.NO_CLOSE.value
     booked = LifecycleState.BOOKED.value
     active = LifecycleState.ACTIVE.value
     off = LifecycleState.OFFBOARDING.value
@@ -162,6 +163,8 @@ def action_supports_email_draft(client: Client, action: Dict[str, Any]) -> bool:
         (engaged, 2),
         (no_show, 1),
         (no_show, 2),
+        (no_close, 1),
+        (no_close, 2),
         (booked, 1),
         (booked, 2),
         (active, 3),
@@ -260,6 +263,12 @@ def _personalized_detail_for_action(client: Client, action: Dict[str, Any]) -> s
         if pri == 2:
             return f"Send {d} a tight pre-call recap and what to prepare.{nh}"
 
+    if ls == LifecycleState.NO_CLOSE.value:
+        if pri == 1:
+            return f"Follow up with {d} on what held them back on the sales call—answer that one objection directly.{nh}"
+        if pri == 2:
+            return f"Give {d} one concrete reason to decide now (a result, a case study, or a clear next step).{nh}"
+
     if ls == LifecycleState.NO_SHOW.value:
         if pri == 1:
             return f"{d} missed the sales call—send a short, no-guilt note with two new times.{nh}"
@@ -350,6 +359,14 @@ def default_actions_for_client(client: Client) -> tuple[Optional[str], List[Dict
             [
                 _new_action("Confirm goals, timeline, and budget fit before the call", category="conversion", priority=1),
                 _new_action("Send program/options summary and pre-call prep", category="conversion", priority=2),
+            ],
+        )
+    if ls == LifecycleState.NO_CLOSE.value:
+        return (
+            "Win back after a sales call that didn't close",
+            [
+                _new_action("Follow up on the objection that held them back", category="conversion", priority=1),
+                _new_action("Share one proof point that answers it, with a clear next step", category="conversion", priority=2),
             ],
         )
     if ls == LifecycleState.NO_SHOW.value:

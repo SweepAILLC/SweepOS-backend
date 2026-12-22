@@ -39,7 +39,7 @@ FEATURE = "call_insight"
 QUESTION_SET_VERSION = "ci-v1.0"
 KIT = JevFeature(FEATURE, QUESTION_SET_VERSION, "JEV_CALL_INSIGHT_MODE", "call_insight_jev")
 
-LEAD_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
+LEAD_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show", "no_close"})
 PAYING_LIFECYCLES = frozenset({"active", "offboarding"})
 
 CALL_TYPES = {

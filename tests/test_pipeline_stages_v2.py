@@ -15,8 +15,9 @@ from app.services.client_automation import (
     apply_funnel_lead_lifecycle,
     enter_lead_stage,
     resolve_lifecycle_state,
-    update_booked_to_engaged,
+    revert_booked_without_sales_call,
     update_booked_to_no_show,
+    update_expired_follow_ups,
 )
 
 A = "app.services.client_automation."
@@ -57,11 +58,14 @@ def test_resolve_and_bind_accept_retired_names():
     assert lifecyclestate_bind_value(LifecycleState.NO_SHOW) == "NO_SHOW"
 
 
-def test_board_has_exactly_seven_stages():
+def test_board_has_exactly_eight_stages():
     assert [s.value for s in LifecycleState] == [
-        "cold_lead", "engaged", "booked", "no_show", "active", "offboarding", "dead",
+        "cold_lead", "engaged", "booked", "no_show", "no_close", "active", "offboarding", "dead",
     ]
     assert LifecycleState.NO_SHOW in PRE_PAYMENT_LIFECYCLE_STATES
+    assert LifecycleState.NO_CLOSE in PRE_PAYMENT_LIFECYCLE_STATES
+    assert parse_lifecycle_state_from_db("NO_CLOSE") == LifecycleState.NO_CLOSE
+    assert lifecyclestate_bind_value(LifecycleState.NO_CLOSE) == "NO_CLOSE"
 
 
 def _booked_rules(fn, client, *, paid=False, upcoming=False, no_show=False, unclosed=False):
@@ -86,10 +90,23 @@ def test_booked_no_show_blocked_by_rebooked_call_or_payment():
     assert _booked_rules(update_booked_to_no_show, _client("engaged"), no_show=True) is False
 
 
-def test_booked_no_close_moves_to_engaged():
+def test_booked_call_over_without_outcome_stays_booked():
+    # The call is past and unclosed but nobody has said how it went: the card waits in Booked.
     c = _client("booked")
-    assert _booked_rules(update_booked_to_engaged, c, unclosed=True) is True
-    assert c.lifecycle_state == LifecycleState.ENGAGED
+    assert _booked_rules(revert_booked_without_sales_call, c, unclosed=True) is False
+    assert _booked_rules(update_booked_to_no_show, c, unclosed=True) is False
+    assert c.lifecycle_state == "booked"
+
+
+def test_no_close_has_no_clock():
+    c = _client("no_close", meta={"follow_up_due_at": "2000-01-01T00:00:00Z"})
+    with patch(A + "client_has_recorded_payment", return_value=False), patch(
+        A + "_has_upcoming_sales_call", return_value=False
+    ):
+        assert update_expired_follow_ups(MagicMock(), c) is False
+    assert c.lifecycle_state == "no_close"
+    enter_lead_stage(c, LifecycleState.NO_CLOSE)
+    assert c.meta == {"follow_up_due_at": "2000-01-01T00:00:00Z"}  # no fresh 7-day window
 
 
 def test_funnel_capture_reengages_cold_and_no_show():

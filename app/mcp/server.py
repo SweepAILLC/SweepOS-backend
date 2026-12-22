@@ -127,7 +127,7 @@ TOOLS = [
                 "query": {"type": "string", "description": "Search name, email, or phone"},
                 "lifecycle_state": {
                     "type": "string",
-                    "description": "cold_lead | engaged | booked | no_show | active | offboarding | dead",
+                    "description": "cold_lead | engaged | booked | no_show | no_close | active | offboarding | dead",
                 },
                 "source_channel": {"type": "string", "enum": ["organic", "paid"]},
                 "funnel_id": {"type": "string", "description": "Funnel UUID (from list_funnels)"},
@@ -444,7 +444,7 @@ TOOLS = [
                 "query": {"type": "string", "description": "Search name, email, or phone"},
                 "lifecycle_state": {
                     "type": "string",
-                    "description": "cold_lead | engaged | booked | no_show | active | offboarding | dead",
+                    "description": "cold_lead | engaged | booked | no_show | no_close | active | offboarding | dead",
                 },
                 "source_channel": {"type": "string", "enum": ["organic", "paid"]},
                 "funnel_id": {"type": "string", "description": "Funnel UUID (from list_funnels)"},

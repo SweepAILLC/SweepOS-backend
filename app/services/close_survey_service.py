@@ -609,8 +609,8 @@ def submit_close_survey(
     elif outcome == "no_show":
         enter_lead_stage(client, LifecycleState.NO_SHOW)
     else:
-        # No Close → engaged + "no close" tag on the card; call flags left empty above.
-        enter_lead_stage(client, LifecycleState.ENGAGED)
+        # No Close → the No Close column (no follow-up clock); call flags left empty above.
+        enter_lead_stage(client, LifecycleState.NO_CLOSE)
         no_close.mark_from_close_survey(client)
 
     # 3) Offer enrollment — capture prior contract so KPI revenue uses a delta
