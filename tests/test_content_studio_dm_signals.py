@@ -1,6 +1,8 @@
 """Content Studio gets DM questions, objections and stall points (PRD issues 12 and 13):
 signals, the "DM signal:" citation, evidence on concepts with a link to the DM thread, and
 the Instagram-connection gate. The model is never called here."""
+import uuid
+
 from app.api.content_studio import _parse_bundle_dict
 from app.services import content_studio_bundle as B
 from tests.test_dm_sales_signal_service import ANSWER, NOW, STALLED, _thread, fakes  # noqa: F401  (fixtures)
@@ -199,3 +201,44 @@ def test_dm_only_signals_do_not_make_a_call_playbook():
     signals = {"has_any": True, "has_call_signals": False, "dm_themes": [{"label": "x"}]}
     source, paragraphs = build_sales_playbook_for_studio(None, None, use_llm_synthesis=False, signals=signals)
     assert source == "default" and paragraphs
+
+
+@pg
+def test_owner_proxy_ideas_withhold_a_dm_grounded_bundle(db):
+    from app.services import content_studio_service as css
+    from app.services.instagram_mcp_bundle import get_marketing_ideas_for_mcp
+
+    org = _org(db)
+    css.upsert_generation(db, org.id, None, uuid.uuid4(),
+                          {"version": 12, "dm_grounded": True, "batch_id": str(uuid.uuid4()),
+                           "stages": [{"id": "TOF", "concepts": [{"why_for_icp": 'DM signal: "2k followers"'}]}]})
+    assert get_marketing_ideas_for_mcp(db, org.id, allow_dm_grounded=False)["bundle"] is None
+    assert get_marketing_ideas_for_mcp(db, org.id)["has_ideas"] is True
+
+
+@pg
+def test_disconnect_during_bundle_generation_saves_nothing(db, monkeypatch):
+    from app.api import content_studio as api
+    from app.db import session as db_session
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.models.user import User
+    from app.services import content_studio_service as css
+    from tests.test_instagram_dm_ingest import IG
+
+    org = _org(db)
+    user = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(user)
+    db.flush()
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(db_session, "SessionLocal", lambda: db)
+    monkeypatch.setattr(api, "collect_fathom_sales_signals", lambda d, o: {"has_any": True, "dm_account": IG})
+    monkeypatch.setattr(api, "llm_available", lambda: True)
+
+    def draft_then_disconnect(d, o, urow, signals, fingerprint):
+        db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+        db.flush()
+        return {"version": 12, "dm_grounded": True, "batch_id": str(uuid.uuid4()), "stages": []}
+
+    monkeypatch.setattr(api, "draft_content_studio_bundle_llm", draft_then_disconnect)
+    api._regenerate_bundle_outside_session(org.id, user.id, "fp")
+    assert css.get_latest_generation_row(db, org.id) is None

@@ -346,7 +346,9 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
     if theme is None:
         raise LookupError("Theme not found")
     row = _theme_rows(db, org_id).get(theme.id)
-    if row is not None and row.angle_id is not None:
+    if row is None:
+        raise LookupError("Theme is not a current gap")  # not tagged yet: wait for a refresh
+    if row.angle_id is not None:
         raise LookupError("Theme already has an angle")
     label = (theme.label or theme.theme_key or "").strip().rstrip(".")[:120]
     if len(label) < 4:

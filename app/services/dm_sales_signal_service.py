@@ -736,6 +736,10 @@ def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
         if isinstance(angle.last_draft, dict) and angle.last_draft.get("uses_dm"):
             angle.last_draft = None
             out["drafts"] += 1
+    if out["bundles"]:
+        from app.services.marketing_intel_bundle import forget_org_cache
+
+        forget_org_cache(org_id)  # the MCP intel cache holds the bundle for up to a minute
     return out
 
 

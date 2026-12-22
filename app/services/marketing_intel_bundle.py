@@ -240,6 +240,13 @@ def get_org_intelligence_for_mcp(
     return out
 
 
+def forget_org_cache(org_id: uuid.UUID) -> None:
+    prefix = f"{org_id}:"
+    with _marketing_cache_lock:
+        for key in [k for k in _marketing_cache if k.startswith(prefix)]:
+            _marketing_cache.pop(key, None)
+
+
 def get_org_sales_signals_for_mcp(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
     """
     Sales signals used by Marketing Intel / Content Studio:
