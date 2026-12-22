@@ -553,7 +553,9 @@ def update_to_booked_on_upcoming_sales_call(db: Session, client: Client) -> bool
     # closer just reported on can still be inside its slot when the survey comes in.
     starts_after = None
     if state == LifecycleState.NO_CLOSE.value:
-        starts_after = _no_close_marked_at(client) or datetime.now(timezone.utc)
+        from app.services.no_close import SAME_CALL_GRACE
+
+        starts_after = (_no_close_marked_at(client) or datetime.now(timezone.utc)) + SAME_CALL_GRACE
     if not _has_upcoming_sales_call(db, client.org_id, client.id, starts_after=starts_after):
         return False
     print(

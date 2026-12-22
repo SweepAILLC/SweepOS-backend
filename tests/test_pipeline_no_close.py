@@ -229,3 +229,31 @@ def test_no_close_during_the_call_slot_stays_no_close_until_a_new_booking(db):
     apply_automatic_lifecycle_for_client(db, cl, force=True)
     db.refresh(cl)
     assert cl.lifecycle_state == LifecycleState.BOOKED
+
+
+def test_ai_no_close_during_the_call_slot_moves_to_no_close(db):
+    """Call analysis lands while the analysed call's slot is still open (it ended early):
+    the card goes to No Close, stays there, and a later booking still rebooks it."""
+    from app.models.client import LifecycleState
+    from app.services import no_close
+    from app.services.client_automation import apply_automatic_lifecycle_for_client
+
+    org = _org(db)
+    cl = _client(db, org, "booked")
+    now = datetime.now(timezone.utc)
+    call = _call(db, org, cl, now - timedelta(minutes=35))  # 45-minute slot, still open
+    insight = {"deal_context": {"call_type": "sales_call", "outcome": "not_closed"}}
+    # The recording started a couple of minutes before the booked time.
+    assert no_close.mark_from_call_insight(
+        db, cl, insight, call_id=str(call.id), meeting_at=now - timedelta(minutes=37)
+    )
+    assert cl.lifecycle_state == LifecycleState.NO_CLOSE
+
+    apply_automatic_lifecycle_for_client(db, cl, force=True)
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.NO_CLOSE
+
+    _call(db, org, cl, now + timedelta(days=3), created=now)
+    apply_automatic_lifecycle_for_client(db, cl, force=True)
+    db.refresh(cl)
+    assert cl.lifecycle_state == LifecycleState.BOOKED

@@ -15,7 +15,7 @@ Offboarding/Dead, it drops off on its own, and a close clears the mark.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
@@ -31,6 +31,9 @@ SALES_CALL_TYPES = frozenset({"sales_call", "sales_follow_up"})
 # Lead stages the tag shows in. No Close is left out: the column already says it.
 TAG_LIFECYCLES = frozenset({"cold_lead", "engaged", "booked", "no_show"})
 # Stages a call analysis may mark. No Close is included so a newer call re-stamps the mark.
+# A sales call starting within this long of a no-close is the call that was reported on
+# (recordings can start a few minutes off the booked time), not a new booking.
+SAME_CALL_GRACE = timedelta(minutes=30)
 MARKABLE_LIFECYCLES = TAG_LIFECYCLES | {"no_close"}
 # Stages a call analysis may move to No Close. Engaged is left out (a stale read must not
 # pull a lead back after someone moved it on); Active/Offboarding (closed) and Dead (set by
@@ -129,8 +132,13 @@ def mark_from_call_insight(
 
     if client_has_recorded_payment(db, client.org_id, client.id):
         return False
-    _stamp(client, source="call_insight", call_id=call_id, when=_utc(meeting_at or now or datetime.now(timezone.utc)))
-    if lifecycle in AI_MOVABLE_LIFECYCLES and not _has_upcoming_sales_call(db, client.org_id, client.id):
+    marked_at = _utc(meeting_at or now or datetime.now(timezone.utc))
+    _stamp(client, source="call_insight", call_id=call_id, when=marked_at)
+    # The analysed call itself can still be inside its slot (it ended early, the analysis
+    # was quick); only a call starting after it counts as the next booking.
+    if lifecycle in AI_MOVABLE_LIFECYCLES and not _has_upcoming_sales_call(
+        db, client.org_id, client.id, starts_after=marked_at + SAME_CALL_GRACE
+    ):
         enter_lead_stage(client, LifecycleState.NO_CLOSE)
         logger.info("no_close client=%s moved %s -> no_close (call analysis)", client.id, lifecycle)
     return True
