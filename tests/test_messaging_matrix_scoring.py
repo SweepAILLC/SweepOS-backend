@@ -72,14 +72,15 @@ def test_angle_scores_skip_pillars_without_evidence():
     assert liked_no_growth["overall_score"] < only["overall_score"]
 
 
-def test_growth_value_ranks_survey_picks_first():
-    named = s.growth_value({"survey_picks": 1, "follower_gain": 5, "typical_follower_gain": 5})
-    spike = s.growth_value({"survey_picks": 0, "follower_gain": 30, "typical_follower_gain": 10})
-    quiet = s.growth_value({"survey_picks": 0, "follower_gain": 5, "typical_follower_gain": 10})
-    assert named > spike > quiet == 0.0
-    # Follower lift is capped so one viral spike can't outweigh clients naming posts.
-    viral = s.growth_value({"survey_picks": 0, "follower_gain": 10000, "typical_follower_gain": 10})
-    assert viral == s.MAX_FOLLOWER_LIFT < s.growth_value({"survey_picks": 2})
+def test_growth_value_follower_lift_and_buyers():
+    spike = s.growth_value({"follower_gain": 30, "typical_follower_gain": 10})
+    quiet = s.growth_value({"follower_gain": 5, "typical_follower_gain": 10})
+    assert spike > quiet == 0.0
+    # Follower lift is capped so one viral spike can't dominate.
+    viral = s.growth_value({"follower_gain": 10000, "typical_follower_gain": 10})
+    assert viral == s.MAX_FOLLOWER_LIFT
+    # Old evidence that still carries survey_picks no longer scores it.
+    assert s.growth_value({"survey_picks": 3}) == 0.0
     # Organic buyers after a post are shared with the other posts in that window.
     alone = s.growth_value({"organic_clients_after": 2, "other_posts_in_window": 0})
     crowded = s.growth_value({"organic_clients_after": 2, "other_posts_in_window": 3})
@@ -88,8 +89,8 @@ def test_growth_value_ranks_survey_picks_first():
 
 
 def test_growth_value_uses_jev_when_given():
-    ev = {"survey_picks": 1, "follower_gain": 10000, "typical_follower_gain": 10}
-    assert s.growth_value(ev, jev_probability=0.8) == s.SURVEY_PICK_POINTS + s.JEV_POINTS * 0.8
+    ev = {"follower_gain": 10000, "typical_follower_gain": 10}
+    assert s.growth_value(ev, jev_probability=0.8) == s.JEV_POINTS * 0.8
 
 
 def test_paid_scores_use_cash_per_dollar_when_attributed():

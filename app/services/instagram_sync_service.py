@@ -962,15 +962,6 @@ def _sync_instagram_for_org(
     except Exception:
         logger.exception("instagram reel auto-transcribe failed org=%s", org_id)
 
-    try:
-        from app.services.instagram_transcript_service import (
-            auto_transcribe_priority_reference_posts,
-        )
-
-        transcribed += auto_transcribe_priority_reference_posts(db, org_id)
-    except Exception:
-        logger.exception("instagram reel auto-transcribe (priority reference) failed org=%s", org_id)
-
     if transcribed:
         from app.services.instagram_transcript_service import new_transcripts_since, queue_matrix_refresh
 

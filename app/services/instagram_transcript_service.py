@@ -3,9 +3,7 @@
 Callers: auto_transcribe_new_posts (after sync, every video posted in the last
 NEW_POST_DAYS, then queues a Messaging Matrix refresh so they get an angle),
 auto_transcribe_top_performers (after sync, for posts in
-build_instagram_performance's rank_score top_posts), auto_transcribe_priority_reference_posts
-(after sync, for posts clients picked most in the onboarding survey — see
-content_conversion_service.get_top_selected_content), and transcribe_media (on-demand,
+build_instagram_performance's rank_score top_posts), and transcribe_media (on-demand,
 one post, from the UI "Transcribe" button). All write onto instagram_media so
 content_studio_bundle's angle/ideation block can pull transcript text alongside hook_text.
 """
@@ -261,40 +259,3 @@ def auto_transcribe_top_performers(db: Session, org_id: uuid.UUID, *, days: int 
     return count
 
 
-def auto_transcribe_priority_reference_posts(db: Session, org_id: uuid.UUID, *, limit: int = 5) -> int:
-    """Transcribe reels currently ranked by onboarding-survey content-gallery selections.
-
-    Same shape as auto_transcribe_top_performers, but sourced from client picks
-    (content_conversion_service.get_top_selected_content) rather than engagement rank —
-    these are the posts content_studio_bundle's PRIORITY_REFERENCE_POSTS block cites as
-    proven-to-convert formats, so they need transcripts even if they aren't also top
-    engagement performers. Skips anything already transcribed ok or already marked
-    unavailable/failed. Returns count of posts newly transcribed (any status).
-    """
-    from app.services.content_conversion_service import get_top_selected_content
-
-    top = get_top_selected_content(db, org_id, limit=limit)
-    media_ids = [uuid.UUID(entry["instagram_media_id"]) for entry in top]
-    if not media_ids:
-        return 0
-
-    rows = (
-        db.query(InstagramMedia)
-        .filter(
-            InstagramMedia.org_id == org_id,
-            InstagramMedia.id.in_(media_ids),
-            InstagramMedia.transcript_status == "unavailable",
-            InstagramMedia.transcript.is_(None),
-        )
-        .all()
-    )
-    count = 0
-    for row in rows:
-        if _out_of_time():
-            break  # the rest wait for the next sync, untouched
-        try:
-            transcribe_media(db, org_id, row.id)
-            count += 1
-        except Exception:
-            logger.exception("auto transcribe (priority reference) failed media=%s", row.id)
-    return count

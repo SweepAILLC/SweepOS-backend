@@ -175,16 +175,6 @@ GROWTH_TOOLS: List[dict] = [
     ),
     # ---- Content Engine (requires the Marketing Intel tab) -------------------------------
     _tool(
-        "get_content_engine_survey",
-        "Content Engine onboarding-survey dashboard: total submissions, the content new clients "
-        "say got them to buy (top selected posts with permalinks), and each respondent's "
-        "answers (problem to solve, why the offer fit, investment reason, decision blocker, "
-        "commitment score, conversion trigger, referral source). Referral contact details are "
-        "left out.",
-        {"limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200,
-                   "description": "Max respondent rows"}},
-    ),
-    _tool(
         "list_content_transcript_analyses",
         "Recent Content Engine transcript analyses (pasted or uploaded transcripts analyzed for "
         "content): purpose, summary and date.",
@@ -783,7 +773,6 @@ def _sales_call_audit(db: Session, org_id: uuid.UUID, user: Any, args: dict) -> 
 # ---------------------------------------------------------------------------------------
 # dispatcher
 # ---------------------------------------------------------------------------------------
-_SURVEY_DROP = {"referral_contact"}
 _ADS_TOOLS = {
     "get_meta_ads_campaign_breakdown", "get_funnel_creative_grid",
     "get_meta_ads_funnel_mappings", "get_meta_ads_status",
@@ -862,21 +851,6 @@ def run_growth_tool(
                 return _text_result(_call_api(db, ads.list_funnel_meta_mappings, current_user=user))
             return _text_result(_call_api(db, ads.meta_ads_status, current_user=user))
 
-        if name == "get_content_engine_survey":
-            denial = _gate_content_studio(db, org_id, user_id)
-            if denial:
-                return denial
-            from app.api import onboarding_survey as survey
-
-            payload = _call_api(db, survey.get_onboarding_survey_dashboard, current_user=user)
-            if isinstance(payload, dict) and isinstance(payload.get("responses"), list):
-                limit = _int(args, "limit", 50, 1, 200)
-                payload["responses"] = [
-                    {k: v for k, v in r.items() if k not in _SURVEY_DROP}
-                    for r in payload["responses"][:limit]
-                    if isinstance(r, dict)
-                ]
-            return _text_result(payload)
         if name == "list_content_transcript_analyses":
             from app.api import content_studio as cs
 

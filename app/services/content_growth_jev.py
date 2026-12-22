@@ -1,10 +1,9 @@
 """
 Jev (TypeSafe) read of whether an Instagram post contributed to business growth.
 
-The rules in content_growth.rule_read only see two signals: clients naming the post in the
-onboarding survey, and a follower spike after it. Jev reads the post itself (transcript and
+The rules in content_growth.rule_read only see one signal: a follower spike after the post. Jev reads the post itself (transcript and
 caption) next to every number we have about what followed it: its views and reach against
-the account's typical post, follower gain against the typical gain, survey picks, and organic
+the account's typical post, follower gain against the typical gain, and organic
 clients who bought in the 14 days after (with how many other posts shared that span). It
 answers two typed questions:
 
@@ -53,7 +52,7 @@ RECHECK_DAYS = 7  # a post whose state didn't change is looked at again after th
 
 ROLES = {
     "audience": "It grew the audience: clearly more followers or reach than the account's usual post",
-    "sales": "It moved people toward buying: clients named it, or organic sales followed it",
+    "sales": "It moved people toward buying: organic sales followed it",
     "none": "No sign it grew followers, leads or sales",
 }
 
@@ -103,7 +102,6 @@ def build_state(post: Any, ev: Dict[str, Any]) -> str:
         f"- Saves {_num(post.saved)}, shares {_num(post.shares)}, comments {_num(post.comments)}, likes {_num(post.likes)}",
         "",
         "WHAT FOLLOWED:",
-        f"- Clients who named this post in their post-purchase onboarding survey: {ev.get('survey_picks', 0)}",
         f"- Followers gained in the 3 days after posting: {_num(ev.get('follower_gain'))} "
         f"(account's typical 3-day gain: {_num(ev.get('typical_follower_gain'))})",
         f"- Organic clients whose first purchase came within 14 days after: {ev.get('organic_clients_after', 0)} "

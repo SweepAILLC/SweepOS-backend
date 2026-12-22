@@ -5,8 +5,6 @@ Every Instagram post in a date range, ranked with the same score as the performa
 whether the post contributed to business growth.
 
 Growth evidence for a post, all association, never proof:
-- survey_picks: clients who picked the post in the post-sale onboarding survey's content
-  step (onboarding_survey_responses.content_selected_ids). The strongest signal we have.
 - follower_gain: followers gained from the day before posting to FOLLOW_WINDOW_DAYS after
   (daily instagram_account_snapshots), next to the account's typical gain over the same
   number of days.
@@ -47,26 +45,6 @@ _EXCLUDED_PRODUCT_TYPES = ("STORY",)
 
 
 # ----- evidence ------------------------------------------------------------------------------
-
-
-def _survey_picks(db: Session, org_id: uuid.UUID, ids: Sequence[uuid.UUID]) -> Dict[uuid.UUID, int]:
-    if not ids:
-        return {}
-    rows = db.execute(
-        text(
-            """
-            SELECT picked::text AS media_id, COUNT(*) AS n
-            FROM onboarding_survey_responses,
-                 unnest(content_selected_ids) AS picked
-            WHERE org_id = :org_id
-              AND content_selected_ids IS NOT NULL
-              AND picked::text = ANY(:ids)
-            GROUP BY picked
-            """
-        ),
-        {"org_id": str(org_id), "ids": [str(i) for i in ids]},
-    ).fetchall()
-    return {uuid.UUID(r.media_id): int(r.n) for r in rows}
 
 
 def _followers_by_day(db: Session, org_id: uuid.UUID, start: date, end: date) -> Dict[date, int]:
@@ -155,7 +133,6 @@ def growth_evidence(
         return {}
     first = min(p.posted_at for p in dated)
     last = max(p.posted_at for p in dated)
-    picks = _survey_picks(db, org_id, [p.id for p in dated])
     followers = _followers_by_day(
         db, org_id, first.date() - timedelta(days=60), last.date() + timedelta(days=FOLLOW_WINDOW_DAYS)
     )
@@ -180,7 +157,6 @@ def growth_evidence(
             views = [q.views for q in prior if q.views is not None]
             reach = [q.reach for q in prior if q.reach is not None]
         out[p.id] = {
-            "survey_picks": picks.get(p.id, 0),
             "follower_gain": follower_gain(followers, day),
             "typical_follower_gain": round(usual_gain, 1) if usual_gain is not None else None,
             "organic_clients_after": _within(conv_days, day, span_end.date()),
@@ -194,11 +170,8 @@ def growth_evidence(
 
 
 def rule_read(ev: Dict[str, Any]) -> Dict[str, Any]:
-    """Rules-only growth read: named by clients in the survey, or a clear follower spike."""
+    """Rules-only growth read: a clear follower spike."""
     reasons: List[str] = []
-    picks = int(ev.get("survey_picks") or 0)
-    if picks:
-        reasons.append(f"Named by {picks} client{'s' if picks != 1 else ''} in the onboarding survey")
     gain, usual = ev.get("follower_gain"), ev.get("typical_follower_gain")
     if gain is not None and gain >= SPIKE_MIN_FOLLOWERS and (usual is None or usual <= 0 or gain >= SPIKE_RATIO * usual):
         reasons.append(f"+{gain} followers in the {FOLLOW_WINDOW_DAYS} days after posting")
