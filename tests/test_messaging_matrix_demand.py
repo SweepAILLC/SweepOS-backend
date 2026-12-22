@@ -265,3 +265,21 @@ def test_dm_output_is_saved_only_for_the_account_it_came_from(db):
     db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
     db.flush()
     assert not dm_output_still_allowed(db, org.id, IG)
+
+
+@pg
+def test_add_gap_as_angle_name_clash_is_a_conflict_not_a_crash(db, tagger, monkeypatch):
+    from app.services import messaging_matrix_service as svc
+
+    org = _org(db)
+    gap = _theme(db, org, "Can I do this without a team", kind="question")
+    D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+
+    def concurrent_add(label, angles):  # another request creates the same angle name first
+        db.add(MessagingAngle(org_id=org.id, name=label, status="active", organic_samples=0, paid_samples=0))
+        db.flush()
+        return None
+
+    monkeypatch.setattr(svc, "find_near_duplicate", concurrent_add)
+    with pytest.raises(D.GapAlreadyAdded):
+        D.add_gap_as_angle(db, org.id, gap.id)

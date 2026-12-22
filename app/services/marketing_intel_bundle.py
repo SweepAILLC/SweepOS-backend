@@ -463,6 +463,9 @@ def get_marketing_intel_bootstrap_for_mcp(
             sop = content_ideation_sop_block()[:12_000] + "\n\n…[sop truncated]"
         out["content_ideation_guidance"] = sop[:24_000]
 
+    if isinstance(content_bundle, dict) and content_bundle.get("dm_grounded"):
+        # Not cached: a disconnect handled by another worker must stop it at once.
+        return out
     with _marketing_cache_lock:
         _marketing_cache[cache_key] = (time.monotonic(), out)
         if len(_marketing_cache) > 64:

@@ -159,10 +159,11 @@ def _dm_stall_points_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, A
     except Exception as e:
         from sqlalchemy.exc import ProgrammingError
 
-        if isinstance(e, ProgrammingError) or "does not exist" in str(e).lower():
-            db.rollback()
-            return []
-        raise
+        if not (isinstance(e, ProgrammingError) or "does not exist" in str(e).lower()):
+            # A DM read failure must not take call-only Content Studio and MCP down with it.
+            logger.exception("content_studio: DM stall point read failed org=%s", org_id)
+        db.rollback()
+        return []
     out: List[Dict[str, Any]] = []
     for p in points:
         if not p.get("enough_data") or not p.get("stalled_count"):
@@ -381,13 +382,16 @@ def collect_fathom_sales_signals(db: Session, org_id: uuid.UUID) -> Dict[str, An
     dm_stall_points: List[Dict[str, Any]] = []
     dm_account: Optional[str] = None
     if _dm_data_allowed(db, org_id):
-        dm_themes = _dm_themes_payload(db, org_id)
-        dm_stall_points = _dm_stall_points_payload(db, org_id)
-        if dm_themes or dm_stall_points:
-            from app.services.dm_sales_signal_service import connected_account
+        from app.services.dm_sales_signal_service import connected_account
 
-            # Output built from these is saved only if this account is still connected then.
-            dm_account = connected_account(db, org_id)
+        # Output built from DM data is saved only if this account is still connected then;
+        # a token with no account id gets no DM data (its output could never be kept).
+        dm_account = connected_account(db, org_id) or None
+        if dm_account:
+            dm_themes = _dm_themes_payload(db, org_id)
+            dm_stall_points = _dm_stall_points_payload(db, org_id)
+        if not (dm_themes or dm_stall_points):
+            dm_account = None
     has_call_signals = bool(
         themes or insights or summaries or active_insights
         or won_deal_objection_handling or client_faq_themes

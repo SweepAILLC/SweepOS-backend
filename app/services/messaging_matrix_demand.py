@@ -326,8 +326,9 @@ def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[
     return out[:3]
 
 
-class GapAlreadyAdded(Exception):
-    """A concurrent "Add as angle" on the same theme won the race."""
+class GapAlreadyAdded(LookupError):
+    """The theme already has an angle: a concurrent "Add as angle" on it (or on a theme with
+    the same label) won, or it was added before. The API answers 409."""
 
 
 def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> MessagingAngle:
@@ -349,7 +350,7 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
     if row is None:
         raise LookupError("Theme is not a current gap")  # not tagged yet: wait for a refresh
     if row.angle_id is not None:
-        raise LookupError("Theme already has an angle")
+        raise GapAlreadyAdded("This theme already has an angle")
     label = (theme.label or theme.theme_key or "").strip().rstrip(".")[:120]
     if len(label) < 4:
         raise LookupError("Theme has no usable label")
@@ -357,30 +358,31 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
     angle = next((a for a in angles if a.name.strip().lower() == label.lower()), None) or find_near_duplicate(
         label, angles
     )
-    if angle is None:
-        noun = "question" if theme.kind == "question" else "objection"
-        angle = MessagingAngle(
-            org_id=org_id,
-            name=label,
-            description=f"Answers a {noun} prospects raise in {'DMs' if theme.source == 'dm' else 'sales calls'}.",
-            status="active",
-            organic_samples=0,
-            paid_samples=0,
-        )
-        db.add(angle)
-        db.flush()
-    elif angle.status != "active":
-        angle.status = "active"
-    if row is None:
-        row = MessagingAngleSource(org_id=org_id, source_type=SOURCE_THEME, source_id=theme.id)
-        db.add(row)
-    row.angle_id = angle.id
-    row.tag_confidence = 1.0  # a person made this match
-    row.transcript_hash = _tag_hash(theme, True, "")
-    row.prompt_version = THEME_TAG_PROMPT_VERSION
     try:
+        # A concurrent add of this theme (or of one with the same label) creates the same angle
+        # name; the unique index then fails here, inside the savepoint, and the API says 409.
+        with db.begin_nested():
+            if angle is None:
+                noun = "question" if theme.kind == "question" else "objection"
+                angle = MessagingAngle(
+                    org_id=org_id,
+                    name=label,
+                    description=f"Answers a {noun} prospects raise in {'DMs' if theme.source == 'dm' else 'sales calls'}.",
+                    status="active",
+                    organic_samples=0,
+                    paid_samples=0,
+                )
+                db.add(angle)
+                db.flush()
+            elif angle.status != "active":
+                angle.status = "active"
+            row.angle_id = angle.id
+            row.tag_confidence = 1.0  # a person made this match
+            row.transcript_hash = _tag_hash(theme, True, "")
+            row.prompt_version = THEME_TAG_PROMPT_VERSION
+            db.flush()
         db.commit()
-    except IntegrityError as exc:  # two clicks at once: the other one already tagged it
+    except IntegrityError as exc:
         db.rollback()
         raise GapAlreadyAdded("This theme was just added as an angle") from exc
     return angle
