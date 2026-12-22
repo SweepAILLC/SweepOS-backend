@@ -426,6 +426,11 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
             # The org has since used another account (connected now or not): remove only what
             # came in on this one (or before accounts were recorded), never the other inbox.
             _delete_old_account_threads(db, org_id, str(ig_user_id))
+            # Output written from DMs goes too: if it came from this account it must, and any
+            # from the other account was already dropped when that one was switched away from.
+            from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+            forget_dm_derived_output(db, org_id)
             continue
         # Lock the threads first, the order a mining store takes locks in (thread, then its
         # signals and themes), so the two wait for each other instead of deadlocking.

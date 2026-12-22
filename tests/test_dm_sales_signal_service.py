@@ -994,3 +994,19 @@ def test_reauthorising_the_same_account_keeps_its_dm_output(db, fakes):
     claim_unrecorded_threads(db, org.id, IG)
     db.flush()
     assert _bundles(db, org) == 1
+
+
+@pg
+def test_meta_deletion_of_the_connected_account_drops_its_output_beside_older_threads(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data
+
+    org = _org(db)
+    older = _thread(db, org, STALLED, username="older.lead", account="17841400000000077")
+    _mined_with_theme(db, org, fakes)
+    angle = _dm_outputs(db, org, dm=True)
+    delete_account_data(db, IG)
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+    from app.models.instagram_conversation import InstagramConversation
+
+    assert {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)} == {older.id}
