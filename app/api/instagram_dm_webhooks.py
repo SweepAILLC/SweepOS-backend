@@ -348,6 +348,22 @@ def record_disconnect(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
     )
 
 
+def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> int:
+    """On connect: threads stored before the account was recorded on them (migration 153 left
+    them NULL because the org was disconnected then) belong to this account only when this org
+    disconnected this same account earlier. A different account never takes them, so their
+    DMs are not analysed again. Runs in the caller's transaction; returns rows claimed."""
+    from app.models.instagram_conversation import InstagramConversation
+
+    if org_id not in _disconnected_org_ids(db, ig_user_id):
+        return 0
+    return (
+        db.query(InstagramConversation)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None))
+        .update({"ig_account_id": ig_user_id}, synchronize_session=False)
+    )
+
+
 def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:
     from sqlalchemy import text
 

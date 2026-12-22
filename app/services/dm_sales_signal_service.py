@@ -116,6 +116,9 @@ def candidate_threads(
         .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == InstagramConversation.org_id))
         .filter(
             InstagramConversation.org_id == org_id,
+            # Only the account connected now: an org that reconnects with a different account
+            # never has the old account's threads analysed again.
+            InstagramConversation.ig_account_id == _current_account_subquery(org_id),
             InstagramConversation.is_lead.is_(True),
             InstagramConversation.last_inbound_at.isnot(None),
             InstagramConversation.last_message_at >= now - _lookback(),
@@ -137,19 +140,38 @@ def candidate_threads(
     return [r[0] for r in rows]
 
 
+def _current_account_subquery(org_id: uuid.UUID):
+    """The Instagram account the org has connected now (NULL when disconnected, which matches
+    no thread)."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    return (
+        select(OAuthToken.account_id)
+        .where(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 def orgs_with_threads(db: Session, *, now: Optional[datetime] = None) -> List[uuid.UUID]:
-    """Orgs with recent threads and a live DM connection. A disconnected org's stored threads
-    are not mined any more."""
+    """Orgs with recent threads of the Instagram account they have connected now. A
+    disconnected org's stored threads, and an earlier account's, are not mined any more."""
     from app.models.oauth_token import OAuthProvider, OAuthToken
 
     now = now or datetime.now(timezone.utc)
-    connected = select(OAuthToken.org_id).where(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
     rows = (
         db.query(InstagramConversation.org_id)
+        .join(
+            OAuthToken,
+            and_(
+                OAuthToken.org_id == InstagramConversation.org_id,
+                OAuthToken.provider == OAuthProvider.INSTAGRAM_DM,
+                OAuthToken.account_id == InstagramConversation.ig_account_id,
+            ),
+        )
         .filter(
             InstagramConversation.last_message_at >= now - _lookback(),
             InstagramConversation.last_inbound_at.isnot(None),
-            InstagramConversation.org_id.in_(connected),
         )
         .distinct()
         .all()
@@ -325,8 +347,11 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
-    if not still_connected(db, conv.org_id):
+    account = connected_account(db, conv.org_id)
+    if account is None:
         raise MiningSkipped("disconnected")  # disconnected after mine_org's check
+    if conv.ig_account_id != account:
+        raise MiningSkipped("other account")  # reconnected with a different account since
 
     # Same lock key as the copilot: the two never analyse one thread at the same moment.
     if not copilot._try_lock(conv.id):
@@ -504,6 +529,20 @@ def still_connected(db: Session, org_id: uuid.UUID) -> bool:
         .first()
         is not None
     )
+
+
+def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:
+    """The Instagram account id the org has connected now, or None when disconnected."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    row = (
+        db.query(OAuthToken.account_id)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .first()
+    )
+    if row is None:
+        return None
+    return str(row[0]) if row[0] else ""
 
 
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:

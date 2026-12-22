@@ -1483,6 +1483,8 @@ def _run_tool(
     if name == "list_org_sales_themes":
         source = _dm_source_guard(str(args.get("source") or "calls"), auth_ctx)
         if source != "calls" and not _dm_data_allowed(db, org_id):
+            # Owner decision 2026-12-21: calls and DMs share one themes report, so a
+            # disconnected org asking for DM themes gets its call themes instead of nothing.
             source = "calls"
         return _text_result(
             list_org_sales_themes_for_mcp(

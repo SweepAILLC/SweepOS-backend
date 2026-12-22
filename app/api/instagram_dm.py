@@ -325,6 +325,9 @@ def instagram_dm_callback(
             scope=scope,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, ig_business_id)
     db.commit()
 
     return RedirectResponse(url=_frontend_integrations_url(connected=True), status_code=303)
@@ -432,6 +435,9 @@ def instagram_login_callback(
             expires_at=expires_at,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, str(ig_user_id))
     db.commit()
 
     return RedirectResponse(url=_frontend_integrations_url(connected=True), status_code=303)
@@ -568,6 +574,9 @@ def bootstrap_instagram_dm_from_env(
             expires_at=expires_at,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, str(ig_user_id))
     db.commit()
 
     return BootstrapResponse(connected=True, ig_business_id=str(ig_user_id), ig_username=username)

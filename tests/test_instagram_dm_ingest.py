@@ -372,3 +372,41 @@ def test_a_stored_message_with_content_is_never_overwritten(db):
     db.commit()
     ev = _events(db, org)[0]
     assert ev.message_type == "text" and ev.attachments_encrypted is None
+
+
+@pg
+def test_thread_records_the_account_it_came_in_on(db):
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db)
+    ingest_messaging_event(db, org.id, IG, _msg("acct-1"))
+    (convo,) = _convos(db, org)
+    assert convo.ig_account_id == IG
+
+    # A thread stored before the column existed takes the account on its next message.
+    convo.ig_account_id = None
+    db.flush()
+    ingest_messaging_event(db, org.id, IG, _msg("acct-2", ts=1765400001000))
+    db.refresh(convo)
+    assert convo.ig_account_id == IG
+
+
+@pg
+def test_reconnect_claims_unrecorded_threads_only_for_the_same_account(db):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads, record_disconnect
+    from app.services.instagram_dm_ingest import ingest_messaging_event
+
+    org = _org(db, ig_account=None)
+    ingest_messaging_event(db, org.id, IG, _msg("legacy-1"))
+    (convo,) = _convos(db, org)
+    convo.ig_account_id = None  # as migration 153 leaves a disconnected org's threads
+    db.flush()
+    record_disconnect(db, org.id, IG)
+    db.flush()
+
+    assert claim_unrecorded_threads(db, org.id, "17841400000000099") == 0  # a different account
+    db.refresh(convo)
+    assert convo.ig_account_id is None
+    assert claim_unrecorded_threads(db, org.id, IG) == 1  # the same account again
+    db.refresh(convo)
+    assert convo.ig_account_id == IG

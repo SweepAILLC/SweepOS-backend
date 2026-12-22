@@ -59,16 +59,24 @@ def fakes(monkeypatch):
     return F
 
 
-def _thread(db, org, events, *, is_lead=True, client_id=None, username="sam.fit"):
-    """events: (direction, hours_ago, text)."""
+def _thread(db, org, events, *, is_lead=True, client_id=None, username="sam.fit", account=None):
+    """events: (direction, hours_ago, text). The thread came in on `account`, by default the
+    Instagram account the org has connected."""
     from app.core.encryption import encrypt_token
     from app.models.instagram_conversation import InstagramConversation
     from app.models.instagram_dm_event import InstagramDmEvent
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    if account is None:
+        token = db.query(OAuthToken).filter(
+            OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+        ).first()
+        account = token.account_id if token else None
 
     times = [NOW - timedelta(hours=h) for _, h, _ in events]
     inbound = [t for (d, _, _), t in zip(events, times) if d == "inbound"]
     conv = InstagramConversation(org_id=org.id, ig_thread_id=f"ms-{uuid.uuid4().hex[:8]}", is_lead=is_lead,
-                                 client_id=client_id, participant_username=username,
+                                 client_id=client_id, participant_username=username, ig_account_id=account,
                                  last_message_at=max(times), last_inbound_at=max(inbound) if inbound else None)
     db.add(conv)
     db.flush()
@@ -360,18 +368,11 @@ def test_disconnect_between_the_check_and_the_model_call_sends_nothing(db, fakes
     _thread(db, org, STALLED)
     _thread(db, org, STALLED)
     fakes.answer = ANSWER
-    seen = []
-    real = S.still_connected
-
-    def connected_once(db_, org_id):
-        seen.append(org_id)
-        return len(seen) == 1  # mine_org's check passes; mine_thread's re-check finds it gone
-
-    monkeypatch.setattr(S, "still_connected", connected_once)
+    # mine_org's check passes; mine_thread's re-check after its commit finds the token gone.
+    monkeypatch.setattr(S, "connected_account", lambda db_, org_id: None)
     out = S.mine_org(db, org.id, limit=10, now=NOW)
     assert out == {"mined": 0, "skipped": 1, "failed": 0}
     assert fakes.calls == []  # nothing went to the model
-    monkeypatch.setattr(S, "still_connected", real)
 
 
 @pg
@@ -763,3 +764,55 @@ def test_re_mine_over_unreadable_signals_keeps_only_the_new_quote(db, fakes):
         newest=row.last_event_id, stage=None, tokens=(1, 1), now=NOW)
     db.refresh(theme)
     assert theme.sample_quotes == ["only have 2k followers"]
+
+
+@pg
+def test_new_instagram_account_mines_only_its_own_threads(db, fakes):
+    """The owner's rule: reconnecting with a different Instagram account never analyses the
+    old account's threads again, only threads that come in on the new account."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old = _thread(db, org, STALLED)  # came in on the first account
+    token = db.query(OAuthToken).filter(
+        OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).one()
+    token.account_id = "17841400000000099"  # reconnected with another account
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=NOW) == []
+    assert org.id not in S.orgs_with_threads(db, now=NOW)
+
+    new = _thread(db, org, STALLED)  # arrives on the new account
+    assert S.candidate_threads(db, org.id, now=NOW) == [new.id]
+    assert org.id in S.orgs_with_threads(db, now=NOW)
+    assert old.id not in S.candidate_threads(db, org.id, now=NOW)
+
+
+@pg
+def test_account_switch_during_a_pass_sends_nothing_for_the_old_thread(db, fakes):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    db.query(OAuthToken).filter(
+        OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).update({"account_id": "17841400000000099"}, synchronize_session=False)
+    db.flush()
+    with pytest.raises(S.MiningSkipped, match="other account"):
+        S.mine_thread(db, conv, now=NOW)
+    assert fakes.calls == []
+
+
+@pg
+def test_threads_without_a_recorded_account_are_not_mined(db, fakes):
+    org = _org(db)
+    from app.models.instagram_conversation import InstagramConversation
+
+    _thread(db, org, STALLED)
+
+    db.query(InstagramConversation).filter(InstagramConversation.org_id == org.id).update(
+        {"ig_account_id": None}, synchronize_session=False
+    )
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=NOW) == []
