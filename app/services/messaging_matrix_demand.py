@@ -50,9 +50,10 @@ def _channel(theme: OrgSalesContentTheme) -> str:
 
 
 def _dm_allowed(db: Session, org_id: uuid.UUID) -> bool:
-    from app.services.dm_sales_signal_service import still_connected
+    """DM themes only while an Instagram account with a known id is connected."""
+    from app.services.dm_sales_signal_service import connected_account
 
-    return still_connected(db, org_id)
+    return bool(connected_account(db, org_id))
 
 
 def demand_themes(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> List[OrgSalesContentTheme]:
@@ -178,6 +179,8 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
     }
     for source_id, row in list(rows.items()):
         if source_id not in live_ids:
+            if row.angle_id is not None and (row.tag_confidence or 0) >= 1.0:
+                continue  # a person adopted this angle from the gap: the link keeps it listed
             db.delete(row)  # the theme was taken back or merged away
             rows.pop(source_id)
     db.flush()

@@ -474,6 +474,11 @@ def store(
         # A message was unsent, edited or added during the model call: what we read is stale.
         db.rollback()
         raise MiningSkipped("changed")
+    if not dm_output_still_allowed(db, conv.org_id, conv.ig_account_id):
+        # Disconnected or switched account during the model call. The token stays locked FOR
+        # SHARE until this commits, so a switch's purge runs after and removes what we write.
+        db.rollback()
+        raise MiningSkipped("other account")
     row = get_row(db, conv)
     if row is None:
         row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id)

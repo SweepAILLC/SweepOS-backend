@@ -914,3 +914,26 @@ def test_in_place_account_switch_records_the_old_accounts_disconnect(db, fakes):
     assert org.id not in _disconnected_org_ids(db, IG)
     _record_account_switch(db, org.id, IG, "17841400000000077")
     assert org.id in _disconnected_org_ids(db, IG)
+
+
+@pg
+def test_account_switch_during_the_model_call_writes_nothing(db, fakes, monkeypatch):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    real = fakes.answer = ANSWER
+
+    def switch_then_answer(*a, **k):
+        db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+            {"account_id": "17841400000000077"}, synchronize_session=False
+        )
+        db.flush()
+        return real
+
+    from app.services import llm_client
+
+    llm_client.chat_json = switch_then_answer  # restored by the fixture's monkeypatch
+    with pytest.raises(S.MiningSkipped):
+        S.mine_thread(db, conv, now=NOW)
+    assert _dm_counts(db, org)[:2] == (0, 0)

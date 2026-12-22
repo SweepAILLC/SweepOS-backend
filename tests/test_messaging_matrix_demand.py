@@ -314,3 +314,18 @@ def test_refresh_never_overwrites_a_person_made_match(db, tagger):
     D.tag_themes(db, org.id, [price, angle], can_llm=True)
     db.refresh(row)
     assert row.angle_id == angle.id
+
+
+@pg
+def test_adopted_angle_stays_listed_after_its_theme_is_purged(db, tagger):
+    from app.services.dm_sales_signal_service import purge_org
+
+    org = _org(db)
+    price = _angle(db, org, "Price is a value problem")
+    gap = _theme(db, org, "Do I need to be on camera", kind="question", source="dm")
+    D.tag_themes(db, org.id, [price], can_llm=True)
+    angle = D.add_gap_as_angle(db, org.id, gap.id)
+    purge_org(db, org.id)  # account switch or Meta deletion
+    db.flush()
+    D.tag_themes(db, org.id, [price, angle], can_llm=True)  # the next refresh
+    assert str(angle.id) in [a["id"] for a in mm.list_matrix(db, org.id)["angles"]]
