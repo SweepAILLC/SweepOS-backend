@@ -774,6 +774,18 @@ def purge_if_account_changed(db: Session, org_id: uuid.UUID, ig_account_id: str)
         .first()
     )
     if other is None:
+        # No old signals left, but output written from them may still be stored.
+        old_threads = (
+            db.query(InstagramConversation.id)
+            .filter(
+                InstagramConversation.org_id == org_id,
+                InstagramConversation.ig_account_id.isnot(None),
+                InstagramConversation.ig_account_id != str(ig_account_id),
+            )
+            .first()
+        )
+        if old_threads is not None:
+            forget_dm_derived_output(db, org_id)
         return False
     purge_org(db, org_id)
     return True

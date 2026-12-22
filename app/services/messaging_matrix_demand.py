@@ -223,6 +223,10 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
         if row is None:
             row = MessagingAngleSource(org_id=org_id, source_type=SOURCE_THEME, source_id=theme.id)
             db.add(row)
+        else:
+            db.refresh(row, with_for_update=True)  # a concurrent Add as angle may have tagged it
+            if row.angle_id is not None and (row.tag_confidence or 0) >= 1.0:
+                continue  # a person made this match: never overwritten
         row.angle_id = angle.id if angle else None
         row.quote = None
         row.item_score = None
@@ -306,7 +310,7 @@ def angle_themes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[Di
     return out
 
 
-def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[str]:
+def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, include_dm: bool = True) -> List[str]:
     """Prospect language behind an angle, for Recreate when the angle has no posts yet."""
     themes = {t.id: t for t in demand_themes(db, org_id)}
     out: List[str] = []
@@ -316,7 +320,7 @@ def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[
         MessagingAngleSource.angle_id == angle_id,
     ):
         theme = themes.get(s.source_id)
-        if theme is None:
+        if theme is None or (theme.source == "dm" and not include_dm):
             continue
         quotes = [sanitize_llm_text(str(q), 280) for q in (theme.sample_quotes or [])[:3] if q]
         out.append(
@@ -353,7 +357,7 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
         raise GapAlreadyAdded("This theme already has an angle")
     label = (theme.label or theme.theme_key or "").strip().rstrip(".")[:120]
     if len(label) < 4:
-        raise LookupError("Theme has no usable label")
+        raise ValueError("Theme has no usable label")
     angles = db.query(MessagingAngle).filter(MessagingAngle.org_id == org_id).all()
     angle = next((a for a in angles if a.name.strip().lower() == label.lower()), None) or find_near_duplicate(
         label, angles
@@ -363,11 +367,11 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
         # name; the unique index then fails here, inside the savepoint, and the API says 409.
         with db.begin_nested():
             if angle is None:
-                noun = "question" if theme.kind == "question" else "objection"
+                noun = "a question" if theme.kind == "question" else "an objection"
                 angle = MessagingAngle(
                     org_id=org_id,
                     name=label,
-                    description=f"Answers a {noun} prospects raise in {'DMs' if theme.source == 'dm' else 'sales calls'}.",
+                    description=f"Answers {noun} prospects raise in {'DMs' if theme.source == 'dm' else 'sales calls'}.",
                     status="active",
                     organic_samples=0,
                     paid_samples=0,

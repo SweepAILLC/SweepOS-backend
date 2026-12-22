@@ -828,11 +828,25 @@ def list_matrix(
         logger.warning("messaging matrix demand failed org=%s", org_id, exc_info=True)
         demand_by_angle, gaps = {}, []
     if not channel:
-        # Angles with demand but no content yet (e.g. added from a gap) follow the scored ones.
+        # Angles with no content yet follow the scored ones: those with demand, and those a
+        # person adopted from a gap, which stay listed even when their theme no longer counts
+        # (it aged out, or it came from DMs and Instagram was disconnected).
+        adopted = {
+            r[0]
+            for r in db.query(MessagingAngleSource.angle_id).filter(
+                MessagingAngleSource.org_id == org_id,
+                MessagingAngleSource.source_type == demand.SOURCE_THEME,
+                MessagingAngleSource.angle_id.isnot(None),
+                MessagingAngleSource.tag_confidence >= 1.0,
+            )
+        }
         ranked = {a.id for a in rows}
         rows = rows + sorted(
-            (a for a in all_angles if a.id not in ranked and a.id in demand_by_angle),
-            key=lambda a: demand_by_angle[a.id]["total"],
+            (
+                a for a in all_angles
+                if a.id not in ranked and a.status == "active" and (a.id in demand_by_angle or a.id in adopted)
+            ),
+            key=lambda a: demand_by_angle.get(a.id, {}).get("total", 0),
             reverse=True,
         )
     empty = {"threads": 0, "calls": 0, "total": 0, "themes": 0}
@@ -1050,13 +1064,16 @@ def recreate_angle(
     prospect_examples: List[str] = []
     if not examples:
         # An angle added from a gap has no posts yet: draft from what prospects ask instead.
-        prospect_examples = demand.theme_examples(db, org_id, angle.id)
+        from app.services.dm_sales_signal_service import connected_account
+
+        # DM themes go into the prompt only when the draft could be kept (a known account).
+        prospect_examples = demand.theme_examples(
+            db, org_id, angle.id, include_dm=bool(connected_account(db, org_id))
+        )
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
-    uses_dm = bool(prospect_examples) and any(
-        t["channel"] == "dm" for t in demand.angle_themes(db, org_id, angle.id)
-    )
+    uses_dm = any("(dm)" in text.split("\n", 1)[0] for text in prospect_examples)
     dm_account = None
     if uses_dm:
         from app.services.dm_sales_signal_service import connected_account

@@ -902,3 +902,15 @@ def test_reconnecting_the_same_account_keeps_its_signals(db, fakes):
     claim_unrecorded_threads(db, org.id, IG)
     db.flush()
     assert _dm_counts(db, org) == (1, 1, 1)
+
+
+@pg
+def test_in_place_account_switch_records_the_old_accounts_disconnect(db, fakes):
+    from app.api.instagram_dm import _record_account_switch
+    from app.api.instagram_dm_webhooks import _disconnected_org_ids
+
+    org = _org(db)
+    _record_account_switch(db, org.id, IG, IG)
+    assert org.id not in _disconnected_org_ids(db, IG)
+    _record_account_switch(db, org.id, IG, "17841400000000077")
+    assert org.id in _disconnected_org_ids(db, IG)

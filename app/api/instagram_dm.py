@@ -122,6 +122,16 @@ def _parse_scope(scope: Optional[str]) -> dict:
     return out
 
 
+def _record_account_switch(db: Session, org_id: uuid.UUID, old: Optional[str], new: str) -> None:
+    """Reconnecting with a different account replaces the token in place: record the old
+    account's disconnect too, so a later Meta data-deletion request for it still finds this
+    org (and DM-derived output goes with the old connection)."""
+    if old and str(old) != str(new):
+        from app.api.instagram_dm_webhooks import record_disconnect
+
+        record_disconnect(db, org_id, str(old))
+
+
 def _get_dm_token(db: Session, org_id: uuid.UUID) -> Optional[OAuthToken]:
     return (
         db.query(OAuthToken)
@@ -313,6 +323,7 @@ def instagram_dm_callback(
     )
     scope = _scope_string(page_id=page_id, username=ig_username, subscribed=subscribed)
     if existing:
+        _record_account_switch(db, org_id, existing.account_id, ig_business_id)
         existing.account_id = ig_business_id
         existing.access_token = encrypt_token(page_token)
         existing.scope = scope
@@ -421,6 +432,7 @@ def instagram_login_callback(
         username=username, subscribed=subscribed, insights=_granted_insights(short_lived)
     )
     if existing:
+        _record_account_switch(db, org_id, existing.account_id, str(ig_user_id))
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
         existing.scope = scope
@@ -560,6 +572,7 @@ def bootstrap_instagram_dm_from_env(
     existing = _get_dm_token(db, org_id)
     scope = f"username:{username or ''}|login_type:instagram_login"
     if existing:
+        _record_account_switch(db, org_id, existing.account_id, str(ig_user_id))
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
         existing.scope = scope

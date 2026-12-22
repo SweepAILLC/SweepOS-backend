@@ -283,3 +283,34 @@ def test_add_gap_as_angle_name_clash_is_a_conflict_not_a_crash(db, tagger, monke
     monkeypatch.setattr(svc, "find_near_duplicate", concurrent_add)
     with pytest.raises(D.GapAlreadyAdded):
         D.add_gap_as_angle(db, org.id, gap.id)
+
+
+@pg
+def test_adopted_dm_gap_angle_stays_listed_after_disconnect(db, tagger):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    gap = _theme(db, org, "Do I need to be on camera", kind="question", source="dm")
+    D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+    angle = D.add_gap_as_angle(db, org.id, gap.id)
+    assert angle.description.startswith("Answers a question")
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    out = mm.list_matrix(db, org.id)
+    row = next(a for a in out["angles"] if a["id"] == str(angle.id))
+    assert row["demand"]["total"] == 0 and out["gaps"] == []
+
+
+@pg
+def test_refresh_never_overwrites_a_person_made_match(db, tagger):
+    org = _org(db)
+    price = _angle(db, org, "Price is a value problem")
+    gap = _theme(db, org, "Can I do this without a team", kind="question")
+    D.tag_themes(db, org.id, [price], can_llm=True)
+    angle = D.add_gap_as_angle(db, org.id, gap.id)
+    row = db.query(MessagingAngleSource).filter_by(org_id=org.id, source_id=gap.id).one()
+    row.prompt_version = "old"  # due again, as if refresh had loaded it before the add
+    db.flush()
+    D.tag_themes(db, org.id, [price, angle], can_llm=True)
+    db.refresh(row)
+    assert row.angle_id == angle.id

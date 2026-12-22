@@ -1027,7 +1027,11 @@ def draft_content_studio_bundle_llm(
         or {}
     )
     profile_block = json.dumps(profile, ensure_ascii=False)
-    data_block = json.dumps(signals, ensure_ascii=False, default=str)
+    data_block = json.dumps(
+        {k: v for k, v in signals.items() if k not in ("dm_account", "has_call_signals")},
+        ensure_ascii=False,
+        default=str,
+    )
     if len(data_block) > 48000:
         data_block = data_block[:48000] + "\n…[truncated]"
 
