@@ -10,9 +10,8 @@ cannot put an angle at the top.
 
 An angle is scored on three pillars, then blended equally (PILLAR_WEIGHTS) over the pillars
 it has evidence for:
-- growth: did its organic posts grow the business (clients naming the post in the
-  onboarding survey, follower jump after posting, organic buyers soon after; Jev's read
-  when it is on). See growth_value.
+- growth: did its organic posts grow the business (follower jump after posting, organic
+  buyers soon after; Jev's read when it is on). See growth_value.
 - organic: engagement of its posts vs the org's other posts (instagram_performance rank).
 - paid: what its ads earned. Cash per dollar spent when enough ads have attributed cash,
   else cost per booked call, else cost per result. See paid_item_scores.

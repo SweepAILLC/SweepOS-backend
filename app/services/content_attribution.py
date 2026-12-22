@@ -447,20 +447,7 @@ def build_content_attribution(
             "min_weeks": MIN_LAG_PAIRS,
             "min_clients": MIN_CLIENTS,
         },
-        # The onboarding survey is retired. The frontend live before that change reads
-        # survey.responses without a guard, so an empty block stays for one release in
-        # case this backend deploys first; remove it with the survey schema drop.
-        "survey": dict(_RETIRED_SURVEY_STUB),
     }
-
-
-_RETIRED_SURVEY_STUB = {
-    "responses": 0,
-    "median_days_following_before_buying": None,
-    "named_content": 0,
-    "named_content_pct": None,
-    "quotes": [],
-}
 
 
 def mark_kpi_content_posted(db: Session, org_id: uuid.UUID, *, days: int = 35) -> int:

@@ -45,7 +45,7 @@ SCALING_TOOLS = [
     _tool(
         "list_organic_posts_ranked",
         "Ranked Instagram post gallery: every post in the range with its rank, tier "
-        "(top / under) and a growth read (drove_growth plus evidence: survey picks, follower "
+        "(top / under) and a growth read (drove_growth plus evidence: follower "
         "gain vs typical, organic clients after). tier=growth lists posts that grew the "
         "business. counts gives the size of each tier. Cite posts by permalink. For raw metric "
         "sorting or full transcripts use list_instagram_posts.",
