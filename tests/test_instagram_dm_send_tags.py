@@ -169,6 +169,10 @@ def test_stage_tag_creates_a_pipeline_card_and_follows_the_board(db):
         db.refresh(client)
         assert client.lifecycle_state == state
     assert db.query(Client).filter(Client.org_id == org.id).count() == 1
+    # A card moved to Dead on the board has no stage tag (No Close is its own column now).
+    client.lifecycle_state = LifecycleState.DEAD
+    db.commit()
+    assert c.get(f"/inbox/threads/{t['id']}").json()["thread"]["stage"] is None
     assert c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "vip"}).status_code == 422
 
 
