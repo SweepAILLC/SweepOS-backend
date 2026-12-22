@@ -1013,28 +1013,28 @@ def test_meta_deletion_of_the_connected_account_drops_its_output_beside_older_th
 
 
 @pg
-def test_forgetting_a_thread_drops_stored_output_that_quotes_it_only(db, fakes):
-    from app.models.content_studio_generation import ContentStudioGeneration
+def test_forgetting_a_mined_thread_drops_dm_written_output(db, fakes):
     from app.models.messaging_angle import MessagingAngle
-    from app.services.dm_sales_theme_writer import written_quotes
 
     org = _org(db)
     conv = _mined_with_theme(db, org, fakes)
-    quote = next(q for q in written_quotes(S.read_signals(S.get_row(db, conv))).values() if q)
-    quoting = ContentStudioGeneration(org_id=org.id, batch_id=uuid.uuid4(), ideas_json={
-        "version": 12, "dm_grounded": True,
-        "stages": [{"concepts": [{"evidence": [{"quote": quote, "conversation_id": str(conv.id)}]}]}]})
-    db.add(quoting)
-    draft_angle = MessagingAngle(org_id=org.id, name="quotes it", status="active", organic_samples=0,
-                                 paid_samples=0, last_draft={"uses_dm": True, "evidence": [{"quote": quote}]})
-    other_angle = MessagingAngle(org_id=org.id, name="other", status="active", organic_samples=0,
-                                 paid_samples=0, last_draft={"uses_dm": True, "hooks": ["never used this thread"]})
-    db.add(other_angle)
-    db.add(draft_angle)
+    angle = _dm_outputs(db, org, dm=True)  # e.g. evidence holds a short phrase of the lead's words
+    calls_only = MessagingAngle(org_id=org.id, name="calls only", status="active", organic_samples=0,
+                                paid_samples=0, last_draft={"uses_dm": False, "hooks": ["h"]})
+    db.add(calls_only)
     db.flush()
-    assert S.forget_thread(db, conv)  # e.g. the coach marked it not a lead, or a message was unsent
-    db.refresh(draft_angle)
-    db.refresh(other_angle)
-    assert db.query(ContentStudioGeneration).filter_by(id=quoting.id).count() == 0
-    assert draft_angle.last_draft is None
-    assert other_angle.last_draft is not None
+    assert S.forget_thread(db, conv)  # the coach marked it not a lead, or a message was unsent
+    db.refresh(angle)
+    db.refresh(calls_only)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+    assert calls_only.last_draft is not None
+
+
+@pg
+def test_forgetting_an_unmined_thread_keeps_dm_output(db, fakes):
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    angle = _dm_outputs(db, org, dm=True)
+    assert not S.forget_thread(db, conv)
+    db.refresh(angle)
+    assert _bundles(db, org) == 1 and angle.last_draft is not None
