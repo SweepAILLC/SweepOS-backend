@@ -732,7 +732,14 @@ def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
     and Matrix Recreate drafts written from DM themes. Caller commits."""
     from app.models.content_studio_generation import ContentStudioGeneration
     from app.models.messaging_angle import MessagingAngle
+    from app.models.oauth_token import OAuthProvider, OAuthToken
 
+    # Lock the Instagram token first. A save of DM-written output holds it FOR SHARE from its
+    # connection re-check until it commits (dm_output_still_allowed), so this waits for that
+    # save and then sees, and drops, what it wrote. Without a token there is nothing to wait for.
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
     out = {"bundles": 0, "drafts": 0}
     for row in db.query(ContentStudioGeneration).filter(ContentStudioGeneration.org_id == org_id).all():
         if isinstance(row.ideas_json, dict) and row.ideas_json.get("dm_grounded"):

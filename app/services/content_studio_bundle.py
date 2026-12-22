@@ -949,10 +949,10 @@ def _dm_quote_threads(db: Session, org_id: uuid.UUID, signals: Dict[str, Any]) -
     try:
         from app.services.dm_sales_signal_service import quote_threads
 
-        return quote_threads(db, org_id, keys)
+        with db.begin_nested():  # a failure rolls back this savepoint only
+            return quote_threads(db, org_id, keys)
     except Exception:
         logger.exception("content studio: DM quote thread lookup failed org=%s", org_id)
-        db.rollback()
         return {}
 
 
