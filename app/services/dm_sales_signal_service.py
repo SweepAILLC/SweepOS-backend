@@ -698,3 +698,35 @@ def purge_org(db: Session, org_id: uuid.UUID) -> None:
     db.query(OrgSalesContentTheme).filter(
         OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
     ).delete(synchronize_session=False)
+
+
+QUOTE_THREADS_MAX_ROWS = 500
+
+
+def quote_threads(db: Session, org_id: uuid.UUID, theme_keys: List[str]) -> Dict[Tuple[str, str], str]:
+    """(theme key, sample quote) -> the lead thread that put that quote in the theme, for the
+    given DM themes. Content Studio links a DM evidence chip to its thread with it. Reads the
+    org's own stored signals; empty when Instagram is disconnected."""
+    from sqlalchemy.dialects.postgresql import array as pg_array
+
+    from app.services.dm_sales_theme_writer import written_quotes
+
+    wanted = {str(k) for k in theme_keys if k}
+    if not wanted or not still_connected(db, org_id):
+        return {}
+    rows = (
+        db.query(InstagramConversationSignal)
+        .filter(
+            InstagramConversationSignal.org_id == org_id,
+            InstagramConversationSignal.theme_keys.has_any(pg_array(sorted(wanted))),
+        )
+        .order_by(InstagramConversationSignal.mined_at.desc())
+        .limit(QUOTE_THREADS_MAX_ROWS)
+        .all()
+    )
+    out: Dict[Tuple[str, str], str] = {}
+    for row in rows:
+        for key, quote in written_quotes(read_signals(row)).items():
+            if key in wanted and quote:
+                out.setdefault((key, quote), str(row.conversation_id))
+    return out

@@ -22,6 +22,7 @@ from app.schemas.content_studio import (
     ContentStudioBundleOut,
     KnowledgeOut,
     KnowledgePutBody,
+    ConceptEvidenceOut,
     PriorityReferenceOut,
     ReanalyzeResponse,
     SalesPlaybookOut,
@@ -115,6 +116,23 @@ def _parse_bundle_dict(raw: Dict[str, Any]) -> ContentStudioBundleOut:
                     )
                 except (TypeError, ValueError):
                     priority_ref = None
+            evidence = []
+            for ev in (concept.get("evidence") or [])[:4]:
+                if not isinstance(ev, dict) or ev.get("source") not in ("call", "dm") or not ev.get("label"):
+                    continue
+                try:
+                    evidence.append(
+                        ConceptEvidenceOut(
+                            source=ev["source"],
+                            kind=str(ev.get("kind") or "theme")[:40],
+                            label=str(ev["label"])[:160],
+                            quote=str(ev["quote"])[:280] if ev.get("quote") else None,
+                            count=int(ev.get("count") or 0),
+                            conversation_id=str(ev["conversation_id"]) if ev.get("conversation_id") else None,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    continue
             concepts_out.append(
                 StageConceptOut(
                     id=cid,
@@ -125,6 +143,7 @@ def _parse_bundle_dict(raw: Dict[str, Any]) -> ContentStudioBundleOut:
                     why_for_icp=str(concept.get("why_for_icp") or ""),
                     funnel_path_to_sale=str(concept.get("funnel_path_to_sale") or ""),
                     priority_reference=priority_ref,
+                    evidence=evidence,
                 )
             )
         stages_out.append(

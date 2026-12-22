@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, joinedload, object_session
 from app.models.client import Client, LifecycleState
 from app.models.client_call_insight import ClientCallInsight
 from app.models.fathom_call_record import FathomCallRecord
+from app.core.prompt_security import sanitize_llm_text
 from app.models.org_sales_content_theme import OrgSalesContentTheme
 from app.services.llm_client import chat_json, llm_available
 from app.services.org_sales_theme_service import (
@@ -114,6 +115,95 @@ def _won_deal_objection_handling_payload(db: Session, org_id: uuid.UUID) -> List
         logger.debug("content_studio won_deal_objection_handling table: %s", e)
         return []
     return list_validated_win_themes_payload(db, org_id)[:15]
+
+
+DM_THEMES_MAX = 15
+DM_STALL_POINTS_MAX = 5
+SALES_CALL_QUESTIONS_MAX = 10
+
+
+def _dm_themes_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
+    """Validated questions and objections mined from the org's own Instagram DM threads, with
+    two redacted sample quotes each. `threads` is how many lead threads raised it (a DM theme
+    counts each thread once). Callers check the Instagram connection first."""
+    try:
+        ensure_org_sales_content_themes_table(db)
+    except Exception as e:
+        logger.debug("content_studio dm_themes table: %s", e)
+        return []
+    out: List[Dict[str, Any]] = []
+    for t in list_validated_themes_payload(db, org_id, detail=True, sources=("dm",)):
+        kind = t.get("kind")
+        if kind not in ("question", "objection"):
+            continue
+        out.append(
+            {
+                "theme_key": t.get("theme_key"),
+                "label": sanitize_llm_text(t.get("label") or "", 160),
+                "kind": kind,
+                "threads": int(t.get("distinct_client_count") or 0),
+                # Prospect-written (already redacted at write): stripped of control characters
+                # and capped before it reaches any prompt.
+                "sample_quotes": [sanitize_llm_text(str(q), 280) for q in (t.get("sample_quotes") or [])[:2] if q],
+            }
+        )
+    return out[:DM_THEMES_MAX]
+
+
+def _dm_stall_points_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
+    """The org's own DM stall points with enough threads behind them to be a pattern."""
+    from app.services.dm_stall_points import list_points_payload
+
+    try:
+        points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2)
+    except Exception as e:
+        from sqlalchemy.exc import ProgrammingError
+
+        if isinstance(e, ProgrammingError) or "does not exist" in str(e).lower():
+            db.rollback()
+            return []
+        raise
+    out: List[Dict[str, Any]] = []
+    for p in points:
+        if not p.get("enough_data") or not p.get("stalled_count"):
+            continue
+        out.append(
+            {
+                "key": p.get("key"),
+                "label": p.get("label") or "",
+                "description": p.get("description") or "",
+                "reached_count": p.get("reached_count") or 0,
+                "stalled_count": p.get("stalled_count") or 0,
+                "revived_count": p.get("revived_count") or 0,
+            }
+        )
+    return out[:DM_STALL_POINTS_MAX]
+
+
+def _sales_call_questions_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
+    """Validated questions prospects asked on sales calls (source="sales_call"), which reached
+    no screen or prompt before. Distinct from client_faq_themes (check-in calls)."""
+    try:
+        ensure_org_sales_content_themes_table(db)
+    except Exception as e:
+        logger.debug("content_studio sales_call_questions table: %s", e)
+        return []
+    return list_validated_themes_payload(db, org_id, kind="question", sources=("sales_call",))[
+        :SALES_CALL_QUESTIONS_MAX
+    ]
+
+
+def _dm_data_allowed(db: Session, org_id: uuid.UUID) -> bool:
+    """DM-derived themes feed prompts only while the org is connected to Instagram: the privacy
+    policy promises that disconnecting stops every use of DM content by an AI."""
+    from app.services.dm_sales_signal_service import still_connected
+
+    try:
+        return still_connected(db, org_id)
+    except Exception:
+        logger.exception("content_studio: Instagram connection check failed org=%s", org_id)
+        db.rollback()
+        return False
 
 
 def _insight_source(r: "ClientCallInsight") -> Dict[str, Any]:
@@ -286,9 +376,16 @@ def collect_fathom_sales_signals(db: Session, org_id: uuid.UUID) -> Dict[str, An
     summaries = _fathom_summaries(db, org_id)
     won_deal_objection_handling = _won_deal_objection_handling_payload(db, org_id)
     client_faq_themes = _client_faq_themes_payload(db, org_id)
+    sales_call_questions = _sales_call_questions_payload(db, org_id)
+    dm_themes: List[Dict[str, Any]] = []
+    dm_stall_points: List[Dict[str, Any]] = []
+    if _dm_data_allowed(db, org_id):
+        dm_themes = _dm_themes_payload(db, org_id)
+        dm_stall_points = _dm_stall_points_payload(db, org_id)
     has_any = bool(
         themes or insights or summaries or active_insights
         or won_deal_objection_handling or client_faq_themes
+        or sales_call_questions or dm_themes or dm_stall_points
     )
     return {
         "themes": themes,
@@ -297,6 +394,9 @@ def collect_fathom_sales_signals(db: Session, org_id: uuid.UUID) -> Dict[str, An
         "meeting_summaries": summaries,
         "won_deal_objection_handling": won_deal_objection_handling,
         "client_faq_themes": client_faq_themes,
+        "sales_call_questions": sales_call_questions,
+        "dm_themes": dm_themes,
+        "dm_stall_points": dm_stall_points,
         "has_any": has_any,
     }
 

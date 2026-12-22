@@ -41,6 +41,8 @@ class TestCollectFathomSalesSignals:
         monkeypatch.setattr(cf, "_active_client_insights", lambda db, org_id: [])
         monkeypatch.setattr(cf, "_fathom_summaries", lambda db, org_id: [])
         monkeypatch.setattr(cf, "_client_faq_themes_payload", lambda db, org_id: [])
+        monkeypatch.setattr(cf, "_sales_call_questions_payload", lambda db, org_id: [])
+        monkeypatch.setattr(cf, "_dm_data_allowed", lambda db, org_id: False)
         monkeypatch.setattr(
             cf, "_won_deal_objection_handling_payload", lambda db, org_id: [_win_theme()]
         )
@@ -56,6 +58,8 @@ class TestCollectFathomSalesSignals:
         monkeypatch.setattr(cf, "_active_client_insights", lambda db, org_id: [])
         monkeypatch.setattr(cf, "_fathom_summaries", lambda db, org_id: [])
         monkeypatch.setattr(cf, "_client_faq_themes_payload", lambda db, org_id: [])
+        monkeypatch.setattr(cf, "_sales_call_questions_payload", lambda db, org_id: [])
+        monkeypatch.setattr(cf, "_dm_data_allowed", lambda db, org_id: False)
         monkeypatch.setattr(cf, "_won_deal_objection_handling_payload", lambda db, org_id: [])
 
         signals = cf.collect_fathom_sales_signals(None, uuid.uuid4())

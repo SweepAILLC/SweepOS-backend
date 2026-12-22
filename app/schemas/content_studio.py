@@ -40,6 +40,20 @@ class PriorityReferenceOut(BaseModel):
     permalink: str
 
 
+class ConceptEvidenceOut(BaseModel):
+    """A call or DM theme a concept is built on. `conversation_id` links a DM quote to its
+    inbox thread (which needs inbox access); the lead's handle is never included."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    source: Literal["call", "dm"]
+    kind: str = "theme"
+    label: str
+    quote: Optional[str] = None
+    count: int = 0
+    conversation_id: Optional[str] = None
+
+
 class StageConceptOut(BaseModel):
     """Single video concept (long/short). Directional beats + one scripted hook — never a full script."""
 
@@ -53,6 +67,8 @@ class StageConceptOut(BaseModel):
     why_for_icp: str = ""
     funnel_path_to_sale: str = ""
     priority_reference: Optional[PriorityReferenceOut] = None
+    # Optional: bundles drafted before DM signals have none and render as before.
+    evidence: List[ConceptEvidenceOut] = Field(default_factory=list)
 
 
 class StageOut(BaseModel):
