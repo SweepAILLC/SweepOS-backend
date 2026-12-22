@@ -352,17 +352,18 @@ def record_disconnect(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
     forget_dm_derived_output(db, org_id)
 
 
-def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> int:
+def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str, *, same_account: bool = False) -> int:
     """On connect: threads stored before the account was recorded on them (migration 153 left
     them NULL because the org was disconnected then) belong to this account only when this org
-    disconnected this same account earlier. A different account never takes them, so their
+    disconnected this same account earlier, or it is re-authorising the account it was already
+    connected to (threads stored by older code during a deploy). A different account never takes them, so their
     DMs are not analysed again. Then, if what was mined came from another account, it is
     purged. Runs in the caller's transaction; returns rows claimed."""
     from app.models.instagram_conversation import InstagramConversation
     from app.services.dm_sales_signal_service import purge_if_account_changed
 
     claimed = 0
-    if org_id in _disconnected_org_ids(db, ig_user_id):
+    if same_account or org_id in _disconnected_org_ids(db, ig_user_id):
         claimed = (
             db.query(InstagramConversation)
             .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None))

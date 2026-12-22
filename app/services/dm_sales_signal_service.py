@@ -581,7 +581,18 @@ def dm_quotes_still_current(db: Session, org_id: uuid.UUID, quotes: List[str]) -
         OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
     ):
         current.update(sanitize_llm_text(str(q), 280) for q in (samples or []) if q)
-    return needed <= current
+    if needed <= current:
+        return True
+    # A quote can leave the samples without being withdrawn (another thread's quote took its
+    # place): it is still current while a mined thread holds it. A forgotten thread's signal
+    # row is gone, so a withdrawn quote is found in neither place.
+    from app.services.dm_sales_theme_writer import written_quotes
+
+    for row in db.query(InstagramConversationSignal).filter(InstagramConversationSignal.org_id == org_id):
+        current.update(sanitize_llm_text(str(q), 280) for q in written_quotes(read_signals(row)).values() if q)
+        if needed <= current:
+            return True
+    return False
 
 
 def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:

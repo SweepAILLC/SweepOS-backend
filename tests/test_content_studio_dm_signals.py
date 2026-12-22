@@ -287,3 +287,20 @@ def test_bundle_generation_with_its_quotes_intact_is_saved(db, fakes, monkeypatc
     _mine_validated_dm_theme(db, org, fakes)
     _regen_with_real_signals(db, org, monkeypatch, lambda: None)
     assert css.get_latest_generation_row(db, org.id) is not None
+
+
+@pg
+def test_a_sample_rotated_out_by_mining_still_saves_the_bundle(db, fakes, monkeypatch):
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+    from app.services import content_studio_service as css
+
+    org = _org(db)
+    _mine_validated_dm_theme(db, org, fakes)
+
+    def rotate():  # another thread's quote took the place of the one in the prompt
+        for t in db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm"):
+            t.sample_quotes = ["a newer prospect quote from another thread"]
+        db.flush()
+
+    _regen_with_real_signals(db, org, monkeypatch, rotate)
+    assert css.get_latest_generation_row(db, org.id) is not None

@@ -1038,3 +1038,17 @@ def test_forgetting_an_unmined_thread_keeps_dm_output(db, fakes):
     assert not S.forget_thread(db, conv)
     db.refresh(angle)
     assert _bundles(db, org) == 1 and angle.last_draft is not None
+
+
+@pg
+def test_reauthorising_the_same_account_claims_unrecorded_threads_and_keeps_signals(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    conv.ig_account_id = None  # stored by older code during the deploy
+    db.flush()
+    claim_unrecorded_threads(db, org.id, IG, same_account=True)
+    db.flush()
+    db.refresh(conv)
+    assert conv.ig_account_id == IG and _dm_counts(db, org)[0] == 1

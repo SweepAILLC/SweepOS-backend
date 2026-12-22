@@ -322,8 +322,16 @@ def angle_themes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[Di
 
 def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, include_dm: bool = True) -> List[str]:
     """Prospect language behind an angle, for Recreate when the angle has no posts yet."""
+    return theme_examples_with_dm_quotes(db, org_id, angle_id, include_dm=include_dm)[0]
+
+
+def theme_examples_with_dm_quotes(
+    db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, include_dm: bool = True
+) -> Tuple[List[str], List[str]]:
+    """theme_examples, plus the DM quotes those examples carry, read from the same rows: the
+    Recreate save checks exactly these are still current (none withdrawn during the call)."""
     themes = {t.id: t for t in demand_themes(db, org_id)}
-    out: List[str] = []
+    out: List[Tuple[str, List[str]]] = []
     for s in db.query(MessagingAngleSource).filter(
         MessagingAngleSource.org_id == org_id,
         MessagingAngleSource.source_type == SOURCE_THEME,
@@ -333,27 +341,13 @@ def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, inclu
         if theme is None or (theme.source == "dm" and not include_dm):
             continue
         quotes = [sanitize_llm_text(str(q), 280) for q in (theme.sample_quotes or [])[:3] if q]
-        out.append(
+        text = (
             f"Prospect {theme.kind} ({_channel(theme)}): {sanitize_llm_text(theme.label or '', 160)}\n"
             + "\n".join(f"- {q}" for q in quotes)
         )
-    return out[:3]
-
-
-def dm_theme_quotes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[str]:
-    """The DM quotes theme_examples puts in a Recreate prompt for this angle, as they appear
-    there, so the save can check none was withdrawn during the model call."""
-    themes = {t.id: t for t in demand_themes(db, org_id) if t.source == "dm"}
-    out: List[str] = []
-    for s in db.query(MessagingAngleSource).filter(
-        MessagingAngleSource.org_id == org_id,
-        MessagingAngleSource.source_type == SOURCE_THEME,
-        MessagingAngleSource.angle_id == angle_id,
-    ):
-        theme = themes.get(s.source_id)
-        if theme is not None:
-            out.extend(sanitize_llm_text(str(q), 280) for q in (theme.sample_quotes or [])[:3] if q)
-    return out
+        out.append((text, quotes if theme.source == "dm" else []))
+    out = out[:3]
+    return [t for t, _ in out], [q for _, qs in out for q in qs]
 
 
 class GapAlreadyAdded(LookupError):

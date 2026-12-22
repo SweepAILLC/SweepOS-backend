@@ -1068,12 +1068,11 @@ def recreate_angle(
         from app.services.dm_sales_signal_service import connected_account
 
         # DM themes go into the prompt only when the draft could be kept (a known account).
-        prospect_examples = demand.theme_examples(
+        prospect_examples, dm_quotes = demand.theme_examples_with_dm_quotes(
             db, org_id, angle.id, include_dm=bool(connected_account(db, org_id))
         )
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
-        dm_quotes = demand.dm_theme_quotes(db, org_id, angle.id) if connected_account(db, org_id) else []
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
     uses_dm = any("(dm)" in text.split("\n", 1)[0] for text in prospect_examples)
     dm_account = None
