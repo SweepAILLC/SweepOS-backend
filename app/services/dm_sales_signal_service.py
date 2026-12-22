@@ -718,8 +718,13 @@ def forget_thread(db: Session, conv: InstagramConversation) -> bool:
 def purge_org(db: Session, org_id: uuid.UUID) -> None:
     """All of an org's DMs are being deleted (Meta data deletion): remove everything derived
     from them, including DM themes and stall points. Other theme sources stay. Caller commits."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
     from app.models.org_sales_content_theme import OrgSalesContentTheme
 
+    # Token first, the order a mining store takes locks in (token FOR SHARE, then its rows).
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
     db.query(InstagramConversationSignal).filter(InstagramConversationSignal.org_id == org_id).delete(
         synchronize_session=False
     )
@@ -746,10 +751,14 @@ def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
         OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
     ).with_for_update().all()
     out = {"bundles": 0, "drafts": 0}
-    for row in db.query(ContentStudioGeneration).filter(ContentStudioGeneration.org_id == org_id).all():
-        if isinstance(row.ideas_json, dict) and row.ideas_json.get("dm_grounded"):
-            db.delete(row)
-            out["bundles"] += 1
+    out["bundles"] = (
+        db.query(ContentStudioGeneration)
+        .filter(
+            ContentStudioGeneration.org_id == org_id,
+            ContentStudioGeneration.ideas_json["dm_grounded"].as_boolean().is_(True),
+        )
+        .delete(synchronize_session=False)
+    )
     for angle in (
         db.query(MessagingAngle)
         .filter(MessagingAngle.org_id == org_id, MessagingAngle.last_draft.isnot(None))

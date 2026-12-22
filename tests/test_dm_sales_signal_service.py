@@ -937,3 +937,28 @@ def test_account_switch_during_the_model_call_writes_nothing(db, fakes, monkeypa
     with pytest.raises(S.MiningSkipped):
         S.mine_thread(db, conv, now=NOW)
     assert _dm_counts(db, org)[:2] == (0, 0)
+
+
+@pg
+def test_meta_deletion_for_an_old_account_leaves_the_new_accounts_inbox(db, fakes):
+    from app.api.instagram_dm import _record_account_switch
+    from app.api.instagram_dm_webhooks import delete_account_data
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old_thread = _thread(db, org, STALLED, username="old.lead")
+    new_account = "17841400000000077"
+    _record_account_switch(db, org.id, IG, new_account)
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+        {"account_id": new_account}, synchronize_session=False
+    )
+    new_thread = _thread(db, org, STALLED, username="new.lead", account=new_account)
+    S.mine_thread(db, new_thread, now=NOW)
+    db.flush()
+    assert delete_account_data(db, IG) == 1
+    ids = {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)}
+    assert ids == {new_thread.id} and old_thread.id not in ids
+    assert db.query(InstagramConversationSignal).filter_by(conversation_id=new_thread.id).count() == 1
+    assert db.query(OAuthToken).filter_by(org_id=org.id).count() == 1  # the new connection stays

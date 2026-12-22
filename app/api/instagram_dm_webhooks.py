@@ -417,9 +417,16 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
     for org_id in {t.org_id for t in tokens if has_insights_grant(t.scope)}:
         # Organic posts and insights came from this account through the same connection.
         purge_instagram_cache(db, org_id)
+    from app.services.dm_sales_signal_service import connected_account
     from app.services.dm_sales_signal_service import purge_org as purge_dm_signals
 
     for org_id in org_ids:
+        current = connected_account(db, org_id)
+        if current and current != str(ig_user_id):
+            # The org now runs on another account: remove only what came in on this one (or
+            # before accounts were recorded), never the connected account's inbox.
+            _delete_old_account_threads(db, org_id, str(ig_user_id))
+            continue
         # Lock the threads first, the order a mining store takes locks in (thread, then its
         # signals and themes), so the two wait for each other instead of deadlocking.
         db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).order_by(
@@ -439,6 +446,41 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         db.delete(token)
     db.commit()
     return len(org_ids)
+
+
+def _delete_old_account_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
+    """Meta deletion for an account the org has since switched away from: its threads, their
+    messages and signals (quotes taken back from the themes), and its queued deliveries."""
+    from sqlalchemy import Text, cast, or_
+
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.instagram_dm_event import InstagramDmEvent
+    from app.services.dm_sales_signal_service import forget_thread
+
+    old = (
+        db.query(InstagramConversation)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            or_(InstagramConversation.ig_account_id == ig_user_id, InstagramConversation.ig_account_id.is_(None)),
+        )
+        .order_by(InstagramConversation.id)
+        .with_for_update()
+        .all()
+    )
+    for conv in old:
+        forget_thread(db, conv)
+    ids = [c.id for c in old]
+    if ids:
+        db.query(InstagramDmEvent).filter(
+            InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id.in_(ids)
+        ).delete(synchronize_session=False)
+        db.query(InstagramConversation).filter(InstagramConversation.id.in_(ids)).delete(synchronize_session=False)
+    db.query(InboundWebhookEvent).filter(
+        InboundWebhookEvent.org_id == org_id,
+        InboundWebhookEvent.provider == PROVIDER,
+        cast(InboundWebhookEvent.payload, Text).contains(ig_user_id),
+    ).delete(synchronize_session=False)
 
 
 def _confirmation_code(ig_user_id: str, issued_at: int) -> str:
