@@ -122,6 +122,18 @@ def _parse_scope(scope: Optional[str]) -> dict:
     return out
 
 
+def _record_account_switch(db: Session, org_id: uuid.UUID, old: Optional[str], new: str) -> bool:
+    """Reconnecting with a different account replaces the token in place: record the old
+    account's disconnect too, so a later Meta data-deletion request for it still finds this
+    org (and DM-derived output goes with the old connection). True when it is the same
+    account re-authorised."""
+    if old and str(old) != str(new):
+        from app.api.instagram_dm_webhooks import record_disconnect
+
+        record_disconnect(db, org_id, str(old))
+    return bool(old) and str(old) == str(new)  # the same account, re-authorised
+
+
 def _get_dm_token(db: Session, org_id: uuid.UUID) -> Optional[OAuthToken]:
     return (
         db.query(OAuthToken)
@@ -312,7 +324,9 @@ def instagram_dm_callback(
         .first()
     )
     scope = _scope_string(page_id=page_id, username=ig_username, subscribed=subscribed)
+    same_account = False
     if existing:
+        same_account = _record_account_switch(db, org_id, existing.account_id, ig_business_id)
         existing.account_id = ig_business_id
         existing.access_token = encrypt_token(page_token)
         existing.scope = scope
@@ -325,6 +339,9 @@ def instagram_dm_callback(
             scope=scope,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, ig_business_id, same_account=same_account)
     db.commit()
 
     return RedirectResponse(url=_frontend_integrations_url(connected=True), status_code=303)
@@ -417,7 +434,9 @@ def instagram_login_callback(
     scope = _ig_login_scope_string(
         username=username, subscribed=subscribed, insights=_granted_insights(short_lived)
     )
+    same_account = False
     if existing:
+        same_account = _record_account_switch(db, org_id, existing.account_id, str(ig_user_id))
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
         existing.scope = scope
@@ -432,6 +451,9 @@ def instagram_login_callback(
             expires_at=expires_at,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, str(ig_user_id), same_account=same_account)
     db.commit()
 
     return RedirectResponse(url=_frontend_integrations_url(connected=True), status_code=303)
@@ -553,7 +575,9 @@ def bootstrap_instagram_dm_from_env(
 
     existing = _get_dm_token(db, org_id)
     scope = f"username:{username or ''}|login_type:instagram_login"
+    same_account = False
     if existing:
+        same_account = _record_account_switch(db, org_id, existing.account_id, str(ig_user_id))
         existing.account_id = str(ig_user_id)
         existing.access_token = encrypt_token(token_to_store)
         existing.scope = scope
@@ -568,6 +592,9 @@ def bootstrap_instagram_dm_from_env(
             expires_at=expires_at,
         )
         db.add(existing)
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    claim_unrecorded_threads(db, org_id, str(ig_user_id), same_account=same_account)
     db.commit()
 
     return BootstrapResponse(connected=True, ig_business_id=str(ig_user_id), ig_username=username)
@@ -700,6 +727,10 @@ def disconnect_instagram_dm(
 
             # A data deletion request for this account must still find this org later.
             record_disconnect(db, org_id, str(token.account_id))
+        else:
+            from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+            forget_dm_derived_output(db, org_id)
         db.delete(token)
         db.commit()
     return {"ok": True, "connected": False}

@@ -177,8 +177,11 @@ def upsert_conversation(
     inbound: bool,
     referral: Optional[Dict[str, Any]],
     source_type: str,
+    ig_account_id: Optional[str] = None,
 ) -> InstagramConversation:
-    """Create the thread if new (first touch decides its source), else widen its time range."""
+    """Create the thread if new (first touch decides its source), else widen its time range.
+    `ig_account_id` is the connected account that received it; DM sales signals mine only the
+    threads of the account connected now."""
     db.execute(
         pg_insert(InstagramConversation.__table__)
         .values(
@@ -193,6 +196,7 @@ def upsert_conversation(
             ad_id=(referral or {}).get("ad_id"),
             referral_ref=(referral or {}).get("ref"),
             referral=referral,
+            ig_account_id=ig_account_id,
         )
         .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
     )
@@ -209,6 +213,10 @@ def upsert_conversation(
         convo.last_message_at = sent_at
     if inbound and (convo.last_inbound_at is None or sent_at > convo.last_inbound_at):
         convo.last_inbound_at = sent_at
+    if ig_account_id and convo.ig_account_id is None:
+        # A thread from before the account was recorded (or a delete tombstone) takes the
+        # account its messages arrive on. Instagram ids are per account, so it never changes.
+        convo.ig_account_id = ig_account_id
     # A thread first seen as a plain DM keeps a later ad or link referral: Meta sends the
     # referral with (or just before) the first message it caused.
     if referral and not convo.referral:
@@ -221,7 +229,14 @@ def upsert_conversation(
 
 
 def _wipe_deleted(
-    db: Session, org_id: uuid.UUID, mid: str, *, participant_id: str, outbound: bool, sent_at: datetime
+    db: Session,
+    org_id: uuid.UUID,
+    mid: str,
+    *,
+    participant_id: str,
+    outbound: bool,
+    sent_at: datetime,
+    ig_account_id: Optional[str] = None,
 ) -> None:
     updated = db.query(InstagramDmEvent).filter(
         InstagramDmEvent.org_id == org_id, InstagramDmEvent.raw_ig_message_id == mid[:255]
@@ -238,7 +253,13 @@ def _wipe_deleted(
     # A thread created here has no times yet, so the inbox hides it until a real message lands.
     db.execute(
         pg_insert(InstagramConversation.__table__)
-        .values(id=uuid.uuid4(), org_id=org_id, ig_thread_id=participant_id, ig_participant_id=participant_id)
+        .values(
+            id=uuid.uuid4(),
+            org_id=org_id,
+            ig_thread_id=participant_id,
+            ig_participant_id=participant_id,
+            ig_account_id=ig_account_id,
+        )
         .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
     )
     convo_id = db.execute(
@@ -332,20 +353,23 @@ def ingest_messaging_event(
         if referral and not outbound:
             upsert_conversation(
                 db, org_id, participant_id=participant_id, sent_at=sent_at, inbound=False,
-                referral=referral, source_type=_source_type(referral, None),
+                referral=referral, source_type=_source_type(referral, None), ig_account_id=ig_business_id,
             )
         return None  # read receipts, reactions, postbacks: not a message
     mid = message.get("mid")
     if mid and message.get("is_deleted"):
         # The lead deleted it on Instagram: drop our copy of the text too.
-        _wipe_deleted(db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at)
+        _wipe_deleted(
+            db, org_id, str(mid), participant_id=participant_id, outbound=outbound, sent_at=sent_at,
+            ig_account_id=ig_business_id,
+        )
         return None
     if not mid:
         return None
 
     convo = upsert_conversation(
         db, org_id, participant_id=participant_id, sent_at=sent_at, inbound=not outbound,
-        referral=referral, source_type=_source_type(referral, message),
+        referral=referral, source_type=_source_type(referral, message), ig_account_id=ig_business_id,
     )
     text = message.get("text")
     text_encrypted = encrypt_token(text[:MAX_TEXT_CHARS]) if isinstance(text, str) and text else None

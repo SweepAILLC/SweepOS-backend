@@ -116,6 +116,9 @@ def candidate_threads(
         .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == InstagramConversation.org_id))
         .filter(
             InstagramConversation.org_id == org_id,
+            # Only the account connected now: an org that reconnects with a different account
+            # never has the old account's threads analysed again.
+            InstagramConversation.ig_account_id == _current_account_subquery(org_id),
             InstagramConversation.is_lead.is_(True),
             InstagramConversation.last_inbound_at.isnot(None),
             InstagramConversation.last_message_at >= now - _lookback(),
@@ -137,19 +140,38 @@ def candidate_threads(
     return [r[0] for r in rows]
 
 
+def _current_account_subquery(org_id: uuid.UUID):
+    """The Instagram account the org has connected now (NULL when disconnected, which matches
+    no thread)."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    return (
+        select(OAuthToken.account_id)
+        .where(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 def orgs_with_threads(db: Session, *, now: Optional[datetime] = None) -> List[uuid.UUID]:
-    """Orgs with recent threads and a live DM connection. A disconnected org's stored threads
-    are not mined any more."""
+    """Orgs with recent threads of the Instagram account they have connected now. A
+    disconnected org's stored threads, and an earlier account's, are not mined any more."""
     from app.models.oauth_token import OAuthProvider, OAuthToken
 
     now = now or datetime.now(timezone.utc)
-    connected = select(OAuthToken.org_id).where(OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
     rows = (
         db.query(InstagramConversation.org_id)
+        .join(
+            OAuthToken,
+            and_(
+                OAuthToken.org_id == InstagramConversation.org_id,
+                OAuthToken.provider == OAuthProvider.INSTAGRAM_DM,
+                OAuthToken.account_id == InstagramConversation.ig_account_id,
+            ),
+        )
         .filter(
             InstagramConversation.last_message_at >= now - _lookback(),
             InstagramConversation.last_inbound_at.isnot(None),
-            InstagramConversation.org_id.in_(connected),
         )
         .distinct()
         .all()
@@ -325,8 +347,11 @@ def mine_thread(db: Session, conv: InstagramConversation, *, now: Optional[datet
     org_id = conv.org_id
     seen = thread_fingerprint(db, conv)
     db.commit()  # no row locks held across the model call
-    if not still_connected(db, conv.org_id):
+    account = connected_account(db, conv.org_id)
+    if account is None:
         raise MiningSkipped("disconnected")  # disconnected after mine_org's check
+    if conv.ig_account_id != account:
+        raise MiningSkipped("other account")  # reconnected with a different account since
 
     # Same lock key as the copilot: the two never analyse one thread at the same moment.
     if not copilot._try_lock(conv.id):
@@ -449,6 +474,11 @@ def store(
         # A message was unsent, edited or added during the model call: what we read is stale.
         db.rollback()
         raise MiningSkipped("changed")
+    if not dm_output_still_allowed(db, conv.org_id, conv.ig_account_id):
+        # Disconnected or switched account during the model call. The token stays locked FOR
+        # SHARE until this commits, so a switch's purge runs after and removes what we write.
+        db.rollback()
+        raise MiningSkipped("other account")
     row = get_row(db, conv)
     if row is None:
         row = InstagramConversationSignal(org_id=conv.org_id, conversation_id=conv.id)
@@ -504,6 +534,84 @@ def still_connected(db: Session, org_id: uuid.UUID) -> bool:
         .first()
         is not None
     )
+
+
+def dm_output_still_allowed(
+    db: Session, org_id: uuid.UUID, account: Optional[str], quotes: Optional[List[str]] = None
+) -> bool:
+    """Just before saving output written from DM text after a long model call: the account the
+    DM data came from must still be the connected one, and every DM quote the prompt carried
+    must still be in the org's DM themes. A disconnect, switch or forgotten thread (message
+    unsent or edited, not a lead) during the call already dropped stored output, so saving
+    now would bring withdrawn wording back."""
+    if not account:
+        return False
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    try:
+        # FOR SHARE: a disconnect's token delete waits until the caller's save commits, so its
+        # forget_dm_derived_output then sees (and drops) what was just saved.
+        row = (
+            db.query(OAuthToken.account_id)
+            .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+            .with_for_update(read=True)
+            .first()
+        )
+        if row is None or str(row[0] or "") != account:
+            return False
+        return dm_quotes_still_current(db, org_id, quotes or [])
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.exception("dm signals: connection re-check failed org=%s", org_id)
+        db.rollback()
+        return False
+
+
+def dm_quotes_still_current(db: Session, org_id: uuid.UUID, quotes: List[str]) -> bool:
+    """True when each quote (as it went into a prompt: sanitised, capped at 280) is still a
+    sample quote of one of the org's DM themes. A forget_thread takes its quotes back under
+    the token lock the caller holds, so a withdrawn quote is seen here."""
+    from app.core.prompt_security import sanitize_llm_text
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    needed = {q for q in quotes if q}
+    if not needed:
+        return True
+    current = set()
+    for (samples,) in db.query(OrgSalesContentTheme.sample_quotes).filter(
+        OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
+    ):
+        current.update(sanitize_llm_text(str(q), 280) for q in (samples or []) if q)
+    if needed <= current:
+        return True
+    # A quote can leave the samples without being withdrawn (another thread's quote took its
+    # place): it is still current while a mined thread holds it. A forgotten thread's signal
+    # row is gone, so a withdrawn quote is found in neither place.
+    from app.services.dm_sales_theme_writer import written_quotes
+
+    for row in (
+        db.query(InstagramConversationSignal)
+        .filter(InstagramConversationSignal.org_id == org_id)
+        .order_by(InstagramConversationSignal.updated_at.desc())
+        .limit(QUOTE_THREADS_MAX_ROWS)  # bounded: the token is held FOR SHARE meanwhile
+    ):
+        current.update(sanitize_llm_text(str(q), 280) for q in written_quotes(read_signals(row)).values() if q)
+        if needed <= current:
+            return True
+    return False
+
+
+def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:
+    """The Instagram account id the org has connected now, or None when disconnected."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    row = (
+        db.query(OAuthToken.account_id)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .first()
+    )
+    if row is None:
+        return None
+    return str(row[0]) if row[0] else ""
 
 
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:
@@ -637,21 +745,40 @@ def forget_thread(db: Session, conv: InstagramConversation) -> bool:
     from app.services import dm_sales_theme_writer
     from app.services.dm_stall_points import recount
 
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
     row = get_row(db, conv)
     if row is None:
         return False
-    dm_sales_theme_writer.take_back_thread(db, row, read_signals(row))
+    # Token before the signal and theme rows: the order purge_org and a mining store use.
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == conv.org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
+    previous = read_signals(row)
+    contributed = bool(row.theme_keys) or any(dm_sales_theme_writer.written_quotes(previous).values())
+    dm_sales_theme_writer.take_back_thread(db, row, previous)
     db.delete(row)
     db.flush()
     recount(db, conv.org_id)
+    if contributed:
+        # Stored output written from DMs may repeat this thread's words in any form (a short
+        # phrase, an escaped quote): drop it all rather than guess. It regenerates from what
+        # remains; adopted angles and call-only output stay.
+        forget_dm_derived_output(db, conv.org_id)
     return True
+
 
 
 def purge_org(db: Session, org_id: uuid.UUID) -> None:
     """All of an org's DMs are being deleted (Meta data deletion): remove everything derived
     from them, including DM themes and stall points. Other theme sources stay. Caller commits."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
     from app.models.org_sales_content_theme import OrgSalesContentTheme
 
+    # Token first, the order a mining store takes locks in (token FOR SHARE, then its rows).
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
     db.query(InstagramConversationSignal).filter(InstagramConversationSignal.org_id == org_id).delete(
         synchronize_session=False
     )
@@ -659,3 +786,98 @@ def purge_org(db: Session, org_id: uuid.UUID) -> None:
     db.query(OrgSalesContentTheme).filter(
         OrgSalesContentTheme.org_id == org_id, OrgSalesContentTheme.source == "dm"
     ).delete(synchronize_session=False)
+    forget_dm_derived_output(db, org_id)
+
+
+def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
+    """Drop stored output that was written from DM text, so no DM wording is served (app or
+    MCP) once Instagram is disconnected, the account changes, or Meta asks for deletion: the
+    Content Studio bundle built with DM signals (it regenerates from calls on the next visit)
+    and Matrix Recreate drafts written from DM themes. Caller commits."""
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    # Lock the Instagram token first. A save of DM-written output holds it FOR SHARE from its
+    # connection re-check until it commits (dm_output_still_allowed), so this waits for that
+    # save and then sees, and drops, what it wrote. Without a token there is nothing to wait for.
+    db.query(OAuthToken.id).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).with_for_update().all()
+    out = {"bundles": 0, "drafts": 0}
+    out["bundles"] = (
+        db.query(ContentStudioGeneration)
+        .filter(
+            ContentStudioGeneration.org_id == org_id,
+            ContentStudioGeneration.ideas_json["dm_grounded"].as_boolean().is_(True),
+        )
+        .delete(synchronize_session=False)
+    )
+    for angle in (
+        db.query(MessagingAngle)
+        .filter(MessagingAngle.org_id == org_id, MessagingAngle.last_draft.isnot(None))
+        .all()
+    ):
+        if isinstance(angle.last_draft, dict) and angle.last_draft.get("uses_dm"):
+            angle.last_draft = None
+            out["drafts"] += 1
+    if out["bundles"]:
+        from app.services.marketing_intel_bundle import forget_org_cache
+
+        forget_org_cache(org_id)  # the MCP intel cache holds the bundle for up to a minute
+    db.flush()
+    return out
+
+
+def purge_if_account_changed(db: Session, org_id: uuid.UUID, ig_account_id: str) -> bool:
+    """On connect: when what was mined came from a different Instagram account, remove it all
+    (signals, DM themes, stall points, DM-derived output). The new account starts from its own
+    threads only, and the old account's DMs never reach a prompt again. Caller commits."""
+    other = (
+        db.query(InstagramConversationSignal.id)
+        .join(InstagramConversation, InstagramConversation.id == InstagramConversationSignal.conversation_id)
+        .filter(
+            InstagramConversationSignal.org_id == org_id,
+            or_(InstagramConversation.ig_account_id.is_(None), InstagramConversation.ig_account_id != str(ig_account_id)),
+        )
+        .first()
+    )
+    if other is None:
+        # Output written from an old account's DMs already went with that account: a switch
+        # records its disconnect (which drops it), and so does a Disconnect. Reconnecting the
+        # same account keeps its own output.
+        return False
+    purge_org(db, org_id)
+    return True
+
+
+QUOTE_THREADS_MAX_ROWS = 500
+
+
+def quote_threads(db: Session, org_id: uuid.UUID, theme_keys: List[str]) -> Dict[Tuple[str, str], str]:
+    """(theme key, sample quote) -> the lead thread that put that quote in the theme, for the
+    given DM themes. Content Studio links a DM evidence chip to its thread with it. Reads the
+    org's own stored signals; empty when Instagram is disconnected."""
+    from sqlalchemy.dialects.postgresql import array as pg_array
+
+    from app.services.dm_sales_theme_writer import written_quotes
+
+    wanted = {str(k) for k in theme_keys if k}
+    if not wanted or not still_connected(db, org_id):
+        return {}
+    rows = (
+        db.query(InstagramConversationSignal)
+        .filter(
+            InstagramConversationSignal.org_id == org_id,
+            InstagramConversationSignal.theme_keys.has_any(pg_array(sorted(wanted))),
+        )
+        .order_by(InstagramConversationSignal.mined_at.desc())
+        .limit(QUOTE_THREADS_MAX_ROWS)
+        .all()
+    )
+    out: Dict[Tuple[str, str], str] = {}
+    for row in rows:
+        for key, quote in written_quotes(read_signals(row)).items():
+            if key in wanted and quote:
+                out.setdefault((key, quote), str(row.conversation_id))
+    return out

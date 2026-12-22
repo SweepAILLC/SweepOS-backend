@@ -59,16 +59,24 @@ def fakes(monkeypatch):
     return F
 
 
-def _thread(db, org, events, *, is_lead=True, client_id=None, username="sam.fit"):
-    """events: (direction, hours_ago, text)."""
+def _thread(db, org, events, *, is_lead=True, client_id=None, username="sam.fit", account=None):
+    """events: (direction, hours_ago, text). The thread came in on `account`, by default the
+    Instagram account the org has connected."""
     from app.core.encryption import encrypt_token
     from app.models.instagram_conversation import InstagramConversation
     from app.models.instagram_dm_event import InstagramDmEvent
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    if account is None:
+        token = db.query(OAuthToken).filter(
+            OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+        ).first()
+        account = token.account_id if token else None
 
     times = [NOW - timedelta(hours=h) for _, h, _ in events]
     inbound = [t for (d, _, _), t in zip(events, times) if d == "inbound"]
     conv = InstagramConversation(org_id=org.id, ig_thread_id=f"ms-{uuid.uuid4().hex[:8]}", is_lead=is_lead,
-                                 client_id=client_id, participant_username=username,
+                                 client_id=client_id, participant_username=username, ig_account_id=account,
                                  last_message_at=max(times), last_inbound_at=max(inbound) if inbound else None)
     db.add(conv)
     db.flush()
@@ -360,18 +368,11 @@ def test_disconnect_between_the_check_and_the_model_call_sends_nothing(db, fakes
     _thread(db, org, STALLED)
     _thread(db, org, STALLED)
     fakes.answer = ANSWER
-    seen = []
-    real = S.still_connected
-
-    def connected_once(db_, org_id):
-        seen.append(org_id)
-        return len(seen) == 1  # mine_org's check passes; mine_thread's re-check finds it gone
-
-    monkeypatch.setattr(S, "still_connected", connected_once)
+    # mine_org's check passes; mine_thread's re-check after its commit finds the token gone.
+    monkeypatch.setattr(S, "connected_account", lambda db_, org_id: None)
     out = S.mine_org(db, org.id, limit=10, now=NOW)
     assert out == {"mined": 0, "skipped": 1, "failed": 0}
     assert fakes.calls == []  # nothing went to the model
-    monkeypatch.setattr(S, "still_connected", real)
 
 
 @pg
@@ -763,3 +764,308 @@ def test_re_mine_over_unreadable_signals_keeps_only_the_new_quote(db, fakes):
         newest=row.last_event_id, stage=None, tokens=(1, 1), now=NOW)
     db.refresh(theme)
     assert theme.sample_quotes == ["only have 2k followers"]
+
+
+@pg
+def test_new_instagram_account_mines_only_its_own_threads(db, fakes):
+    """The owner's rule: reconnecting with a different Instagram account never analyses the
+    old account's threads again, only threads that come in on the new account."""
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old = _thread(db, org, STALLED)  # came in on the first account
+    token = db.query(OAuthToken).filter(
+        OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).one()
+    token.account_id = "17841400000000099"  # reconnected with another account
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=NOW) == []
+    assert org.id not in S.orgs_with_threads(db, now=NOW)
+
+    new = _thread(db, org, STALLED)  # arrives on the new account
+    assert S.candidate_threads(db, org.id, now=NOW) == [new.id]
+    assert org.id in S.orgs_with_threads(db, now=NOW)
+    assert old.id not in S.candidate_threads(db, org.id, now=NOW)
+
+
+@pg
+def test_account_switch_during_a_pass_sends_nothing_for_the_old_thread(db, fakes):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    fakes.answer = ANSWER
+    db.query(OAuthToken).filter(
+        OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    ).update({"account_id": "17841400000000099"}, synchronize_session=False)
+    db.flush()
+    with pytest.raises(S.MiningSkipped, match="other account"):
+        S.mine_thread(db, conv, now=NOW)
+    assert fakes.calls == []
+
+
+@pg
+def test_threads_without_a_recorded_account_are_not_mined(db, fakes):
+    org = _org(db)
+    from app.models.instagram_conversation import InstagramConversation
+
+    _thread(db, org, STALLED)
+
+    db.query(InstagramConversation).filter(InstagramConversation.org_id == org.id).update(
+        {"ig_account_id": None}, synchronize_session=False
+    )
+    db.flush()
+    assert S.candidate_threads(db, org.id, now=NOW) == []
+
+
+def _dm_outputs(db, org, *, dm=True):
+    """A stored Content Studio bundle and a Matrix Recreate draft, written from DM text or not."""
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.messaging_angle import MessagingAngle
+
+    db.add(ContentStudioGeneration(org_id=org.id, batch_id=uuid.uuid4(),
+                                   ideas_json={"version": 12, "dm_grounded": dm, "stages": []}))
+    angle = MessagingAngle(org_id=org.id, name=f"angle {uuid.uuid4().hex[:6]}", status="active",
+                           organic_samples=0, paid_samples=0,
+                           last_draft={"channel": "organic", "hooks": ["h"], "uses_dm": dm})
+    db.add(angle)
+    db.flush()
+    return angle
+
+
+def _bundles(db, org):
+    from app.models.content_studio_generation import ContentStudioGeneration
+
+    return db.query(ContentStudioGeneration).filter_by(org_id=org.id).count()
+
+
+@pg
+def test_disconnect_drops_output_written_from_dms(db, fakes):
+    from app.api.instagram_dm_webhooks import record_disconnect
+
+    org = _org(db)
+    angle = _dm_outputs(db, org, dm=True)
+    record_disconnect(db, org.id, IG)
+    db.flush()
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+
+
+@pg
+def test_disconnect_keeps_output_written_from_calls_only(db, fakes):
+    from app.api.instagram_dm_webhooks import record_disconnect
+
+    org = _org(db)
+    angle = _dm_outputs(db, org, dm=False)
+    record_disconnect(db, org.id, IG)
+    db.flush()
+    db.refresh(angle)
+    assert _bundles(db, org) == 1 and angle.last_draft is not None
+
+
+@pg
+def test_meta_data_deletion_drops_output_written_from_dms(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    angle = _dm_outputs(db, org, dm=True)
+    delete_account_data(db, IG)
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+
+
+@pg
+def test_connecting_another_account_purges_what_the_old_one_produced(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    _dm_outputs(db, org, dm=True)
+    new_account = "17841400000000077"
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+        {"account_id": new_account}, synchronize_session=False
+    )
+    claim_unrecorded_threads(db, org.id, new_account)
+    db.flush()
+    assert _dm_counts(db, org) == (0, 0, 0)
+    assert _bundles(db, org) == 0
+
+
+@pg
+def test_reconnecting_the_same_account_keeps_its_signals(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    _mined_with_theme(db, org, fakes)
+    claim_unrecorded_threads(db, org.id, IG)
+    db.flush()
+    assert _dm_counts(db, org) == (1, 1, 1)
+
+
+@pg
+def test_in_place_account_switch_records_the_old_accounts_disconnect(db, fakes):
+    from app.api.instagram_dm import _record_account_switch
+    from app.api.instagram_dm_webhooks import _disconnected_org_ids
+
+    org = _org(db)
+    _record_account_switch(db, org.id, IG, IG)
+    assert org.id not in _disconnected_org_ids(db, IG)
+    _record_account_switch(db, org.id, IG, "17841400000000077")
+    assert org.id in _disconnected_org_ids(db, IG)
+
+
+@pg
+def test_account_switch_during_the_model_call_writes_nothing(db, fakes, monkeypatch):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    real = fakes.answer = ANSWER
+
+    def switch_then_answer(*a, **k):
+        db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+            {"account_id": "17841400000000077"}, synchronize_session=False
+        )
+        db.flush()
+        return real
+
+    from app.services import llm_client
+
+    llm_client.chat_json = switch_then_answer  # restored by the fixture's monkeypatch
+    with pytest.raises(S.MiningSkipped):
+        S.mine_thread(db, conv, now=NOW)
+    assert _dm_counts(db, org)[:2] == (0, 0)
+
+
+@pg
+def test_meta_deletion_for_an_old_account_leaves_the_new_accounts_inbox(db, fakes):
+    from app.api.instagram_dm import _record_account_switch
+    from app.api.instagram_dm_webhooks import delete_account_data
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.dm_sales_signals import InstagramConversationSignal
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old_thread = _thread(db, org, STALLED, username="old.lead")
+    new_account = "17841400000000077"
+    _record_account_switch(db, org.id, IG, new_account)
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).update(
+        {"account_id": new_account}, synchronize_session=False
+    )
+    new_thread = _thread(db, org, STALLED, username="new.lead", account=new_account)
+    S.mine_thread(db, new_thread, now=NOW)
+    db.flush()
+    assert delete_account_data(db, IG) == 1
+    ids = {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)}
+    assert ids == {new_thread.id} and old_thread.id not in ids
+    assert db.query(InstagramConversationSignal).filter_by(conversation_id=new_thread.id).count() == 1
+    assert db.query(OAuthToken).filter_by(org_id=org.id).count() == 1  # the new connection stays
+
+
+@pg
+def test_meta_deletion_for_an_old_account_while_disconnected_keeps_the_later_inbox(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data, record_disconnect
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old_thread = _thread(db, org, STALLED, username="old.lead")
+    new_account = "17841400000000077"
+    record_disconnect(db, org.id, IG)
+    later = _thread(db, org, STALLED, username="new.lead", account=new_account)
+    record_disconnect(db, org.id, new_account)
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    delete_account_data(db, IG)
+    ids = {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)}
+    assert ids == {later.id} and old_thread.id not in ids
+
+
+@pg
+def test_reauthorising_the_same_account_keeps_its_dm_output(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    _thread(db, org, STALLED, username="older.lead", account="17841400000000077")  # from a past account
+    _mined_with_theme(db, org, fakes)
+    _dm_outputs(db, org, dm=True)
+    claim_unrecorded_threads(db, org.id, IG)
+    db.flush()
+    assert _bundles(db, org) == 1
+
+
+@pg
+def test_meta_deletion_of_the_connected_account_drops_its_output_beside_older_threads(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data
+
+    org = _org(db)
+    older = _thread(db, org, STALLED, username="older.lead", account="17841400000000077")
+    _mined_with_theme(db, org, fakes)
+    angle = _dm_outputs(db, org, dm=True)
+    delete_account_data(db, IG)
+    db.refresh(angle)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+    from app.models.instagram_conversation import InstagramConversation
+
+    assert {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)} == {older.id}
+
+
+@pg
+def test_forgetting_a_mined_thread_drops_dm_written_output(db, fakes):
+    from app.models.messaging_angle import MessagingAngle
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    angle = _dm_outputs(db, org, dm=True)  # e.g. evidence holds a short phrase of the lead's words
+    calls_only = MessagingAngle(org_id=org.id, name="calls only", status="active", organic_samples=0,
+                                paid_samples=0, last_draft={"uses_dm": False, "hooks": ["h"]})
+    db.add(calls_only)
+    db.flush()
+    assert S.forget_thread(db, conv)  # the coach marked it not a lead, or a message was unsent
+    db.refresh(angle)
+    db.refresh(calls_only)
+    assert _bundles(db, org) == 0 and angle.last_draft is None
+    assert calls_only.last_draft is not None
+
+
+@pg
+def test_forgetting_an_unmined_thread_keeps_dm_output(db, fakes):
+    org = _org(db)
+    conv = _thread(db, org, STALLED)
+    angle = _dm_outputs(db, org, dm=True)
+    assert not S.forget_thread(db, conv)
+    db.refresh(angle)
+    assert _bundles(db, org) == 1 and angle.last_draft is not None
+
+
+@pg
+def test_reauthorising_the_same_account_claims_unrecorded_threads_and_keeps_signals(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    conv = _mined_with_theme(db, org, fakes)
+    conv.ig_account_id = None  # stored by older code during the deploy
+    db.flush()
+    claim_unrecorded_threads(db, org.id, IG, same_account=True)
+    db.flush()
+    db.refresh(conv)
+    assert conv.ig_account_id == IG and _dm_counts(db, org)[0] == 1
+
+
+@pg
+def test_reauthorising_leaves_an_earlier_accounts_unrecorded_threads_alone(db, fakes):
+    from datetime import datetime as dt
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    old = _thread(db, org, STALLED, username="from.account.a", account=None)
+    old.ig_account_id = None
+    old.created_at = dt(2020, 1, 1)  # before this connection began: an earlier account's history
+    db.flush()
+    claim_unrecorded_threads(db, org.id, IG, same_account=True)
+    db.flush()
+    db.refresh(old)
+    assert old.ig_account_id is None
+    assert old.id not in S.candidate_threads(db, org.id, now=NOW)

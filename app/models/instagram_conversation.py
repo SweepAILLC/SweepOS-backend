@@ -30,6 +30,10 @@ class InstagramConversation(Base):
     )
     ig_thread_id = Column(String(128), nullable=False)
     ig_participant_id = Column(String(128), nullable=True)
+    # The connected Instagram business account the thread came in on (migration 153). DM sales
+    # signals mine only the threads of the account connected now. NULL for threads of an org that
+    # was disconnected when the column was added, until that same account is connected again.
+    ig_account_id = Column(String(128), nullable=True)
     participant_username = Column(String(255), nullable=True)
     # Last profile lookup attempt; a failed lookup is not retried for a day.
     profile_checked_at = Column(DateTime(timezone=True), nullable=True)

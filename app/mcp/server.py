@@ -1346,6 +1346,37 @@ def _page_sales_signals(signals: Any, args: dict) -> Any:
     return out
 
 
+def _is_owner_proxy(auth_ctx: Optional[dict]) -> bool:
+    return bool((auth_ctx or {}).get("owner_proxy"))
+
+
+_DM_NOT_SHARED = "Drawn from this org's Instagram DMs, which are not shared across organizations."
+
+
+def _matrix_without_dm(result: dict) -> dict:
+    """Owner proxy: DM gaps (lead quotes) stay inside their org. Demand counts are numbers only."""
+    out = dict(result)
+    out["gaps"] = [g for g in result.get("gaps") or [] if g.get("channel") != "dm"]
+    return out
+
+
+def _angle_without_dm(detail: dict) -> dict:
+    out = dict(detail)
+    out["prospect_themes"] = [t for t in detail.get("prospect_themes") or [] if t.get("channel") != "dm"]
+    draft = detail.get("last_draft")
+    if isinstance(draft, dict) and draft.get("uses_dm"):
+        out["last_draft"] = None
+        out["last_draft_note"] = _DM_NOT_SHARED
+    return out
+
+
+def _intel_without_dm(payload: dict) -> dict:
+    bundle = payload.get("content_bundle")
+    if isinstance(bundle, dict) and bundle.get("dm_grounded"):
+        return {**payload, "content_bundle": None, "content_bundle_note": _DM_NOT_SHARED}
+    return payload
+
+
 def _dm_source_guard(source: str, auth_ctx: Optional[dict]) -> str:
     """DM-derived themes stay inside their own org: an owner proxy read gets call themes only."""
     return "calls" if (auth_ctx or {}).get("owner_proxy") else source
@@ -1470,19 +1501,20 @@ def _run_tool(
         include_sop = args.get("include_sop")
         if include_sop is None:
             include_sop = False
-        return _text_result(
-            get_marketing_intel_bootstrap_for_mcp(
-                db,
-                org_id,
-                user_id=user_id,
-                include_sop=bool(include_sop),
-            )
+        intel = get_marketing_intel_bootstrap_for_mcp(
+            db,
+            org_id,
+            user_id=user_id,
+            include_sop=bool(include_sop),
         )
+        return _text_result(_intel_without_dm(intel) if _is_owner_proxy(auth_ctx) else intel)
     if name == "get_org_sales_signals":
         return _text_result(_page_sales_signals(get_org_sales_signals_for_mcp(db, org_id), args))
     if name == "list_org_sales_themes":
         source = _dm_source_guard(str(args.get("source") or "calls"), auth_ctx)
         if source != "calls" and not _dm_data_allowed(db, org_id):
+            # Owner decision 2026-12-21: calls and DMs share one themes report, so a
+            # disconnected org asking for DM themes gets its call themes instead of nothing.
             source = "calls"
         return _text_result(
             list_org_sales_themes_for_mcp(
@@ -1591,7 +1623,9 @@ def _run_tool(
 
         return _text_result(compute_readiness(db, org_id))
     if name == "get_marketing_ideas":
-        return _text_result(get_marketing_ideas_for_mcp(db, org_id))
+        return _text_result(
+            get_marketing_ideas_for_mcp(db, org_id, allow_dm_grounded=not _is_owner_proxy(auth_ctx))
+        )
     if name == "get_instagram_performance":
         from app.services.date_window import explicit_window
 
@@ -2117,16 +2151,15 @@ def _run_messaging_matrix_tool(
         )
     if name == "get_messaging_matrix":
         channel = args.get("channel") if args.get("channel") in ("growth", "organic", "paid") else None
-        return _text_result(
-            mm.list_matrix(
-                db,
-                org_id,
-                channel=channel,
-                awareness_stage=args.get("awareness_stage") or None,
-                min_samples=max(0, min(int(args.get("min_samples") or 1), 50)),
-                limit=max(1, min(int(args.get("limit") or 20), 100)),
-            )
+        matrix = mm.list_matrix(
+            db,
+            org_id,
+            channel=channel,
+            awareness_stage=args.get("awareness_stage") or None,
+            min_samples=max(0, min(int(args.get("min_samples") or 1), 50)),
+            limit=max(1, min(int(args.get("limit") or 20), 100)),
         )
+        return _text_result(_matrix_without_dm(matrix) if _is_owner_proxy(auth_ctx) else matrix)
     try:
         angle_id = _uuid_arg(args, "angle_id")
     except ValueError:
@@ -2135,7 +2168,8 @@ def _run_messaging_matrix_tool(
         return _text_result({"error": "invalid angle_id"})
     if name == "get_messaging_angle":
         try:
-            return _text_result(mm.angle_detail(db, org_id, angle_id))
+            detail = mm.angle_detail(db, org_id, angle_id)
+            return _text_result(_angle_without_dm(detail) if _is_owner_proxy(auth_ctx) else detail)
         except LookupError:
             return _text_result({"error": "angle_not_found"})
     role = str((auth_ctx or {}).get("role") or "").lower()

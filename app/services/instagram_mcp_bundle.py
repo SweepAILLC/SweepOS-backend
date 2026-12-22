@@ -187,12 +187,22 @@ def get_instagram_underperforming_posts_for_mcp(
 def get_marketing_ideas_for_mcp(
     db: Session,
     org_id: uuid.UUID,
+    *,
+    allow_dm_grounded: bool = True,
 ) -> Dict[str, Any]:
-    """Latest drafted TOF/MOF/BOF Marketing Intel ideas (content studio bundle)."""
+    """Latest drafted TOF/MOF/BOF Marketing Intel ideas (content studio bundle). An owner reading
+    another org passes allow_dm_grounded=False: a bundle written from that org's DMs stays in it."""
     from app.services import content_studio_service as css
     from app.services.content_studio_bundle import BUNDLE_VERSION
 
     gen_row = css.get_latest_generation_row(db, org_id)
+    if gen_row and isinstance(gen_row.ideas_json, dict) and gen_row.ideas_json.get("dm_grounded") and not allow_dm_grounded:
+        return {
+            "org_id": str(org_id),
+            "has_ideas": False,
+            "bundle": None,
+            "hint": "This org's current ideas draw on its Instagram DMs, which are not shared across organizations.",
+        }
     if not gen_row or not isinstance(gen_row.ideas_json, dict):
         return {
             "org_id": str(org_id),

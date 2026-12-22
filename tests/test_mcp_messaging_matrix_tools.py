@@ -113,3 +113,37 @@ def test_recreate_failure_is_reported_not_raised(monkeypatch, consulting):
         )
     )
     assert out["error"] == "draft_failed"
+
+
+PROXY = {"owner_proxy": True, "role": "admin"}
+DM_GAP = {"theme_id": "t1", "label": "Do I need to be on camera?", "kind": "question", "channel": "dm",
+          "count": 4, "sample_quote": "do i have to show my face"}
+CALL_GAP = {**DM_GAP, "theme_id": "t2", "channel": "calls", "sample_quote": "is it worth it"}
+
+
+def test_owner_proxy_matrix_keeps_dm_gaps_in_their_org(consulting, monkeypatch):
+    monkeypatch.setattr(mm, "list_matrix", lambda db, org_id, **kw: {"angles": [], "gaps": [DM_GAP, CALL_GAP]})
+    own = _payload(mcp_server._run_messaging_matrix_tool("get_messaging_matrix", {}, ORG, None, auth_ctx={"role": "admin"}))
+    proxied = _payload(mcp_server._run_messaging_matrix_tool("get_messaging_matrix", {}, ORG, None, auth_ctx=PROXY))
+    assert [g["theme_id"] for g in own["gaps"]] == ["t1", "t2"]
+    assert [g["theme_id"] for g in proxied["gaps"]] == ["t2"]
+    assert "show my face" not in json.dumps(proxied)
+
+
+def test_owner_proxy_angle_drops_dm_themes_and_dm_drafts(consulting, monkeypatch):
+    detail = {"id": "a", "prospect_themes": [DM_GAP, CALL_GAP],
+              "last_draft": {"hooks": ["x"], "evidence": ["do i have to show my face"], "uses_dm": True}}
+    monkeypatch.setattr(mm, "angle_detail", lambda db, org_id, angle_id: detail)
+    args = {"angle_id": str(uuid.uuid4())}
+    proxied = _payload(mcp_server._run_messaging_matrix_tool("get_messaging_angle", args, ORG, None, auth_ctx=PROXY))
+    assert [t["theme_id"] for t in proxied["prospect_themes"]] == ["t2"]
+    assert proxied["last_draft"] is None and "show my face" not in json.dumps(proxied)
+    own = _payload(mcp_server._run_messaging_matrix_tool("get_messaging_angle", args, ORG, None, auth_ctx={"role": "admin"}))
+    assert own["last_draft"]["uses_dm"] is True
+
+
+def test_owner_proxy_intel_withholds_a_dm_grounded_bundle():
+    payload = {"content_bundle": {"dm_grounded": True, "stages": [{"why": 'DM signal: "only 2k followers"'}]}}
+    assert mcp_server._intel_without_dm(payload)["content_bundle"] is None
+    plain = {"content_bundle": {"dm_grounded": False, "stages": []}}
+    assert mcp_server._intel_without_dm(plain) is plain

@@ -346,6 +346,62 @@ def record_disconnect(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
         ),
         {"id": uuid.uuid4(), "org_id": org_id, "rt": _DISCONNECT_RESOURCE, "rid": account_ref(ig_user_id)},
     )
+    # Stored output written from DM text (idea bundle, Recreate drafts) goes with the connection.
+    from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+    forget_dm_derived_output(db, org_id)
+
+
+def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str, *, same_account: bool = False) -> int:
+    """On connect: threads stored before the account was recorded on them (migration 153 left
+    them NULL because the org was disconnected then) belong to this account only when this org
+    disconnected this same account earlier, or it is re-authorising the account it was already
+    connected to (threads stored by older code during a deploy). A different account never takes them, so their
+    DMs are not analysed again. Then, if what was mined came from another account, it is
+    purged. Runs in the caller's transaction; returns rows claimed."""
+    from app.models.instagram_conversation import InstagramConversation
+    from app.services.dm_sales_signal_service import purge_if_account_changed
+
+    claimed = 0
+    unrecorded = db.query(InstagramConversation).filter(
+        InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None)
+    )
+    if org_id in _disconnected_org_ids(db, ig_user_id):
+        claimed = unrecorded.update({"ig_account_id": ig_user_id}, synchronize_session=False)
+    elif same_account:
+        # Only threads stored while this connection was already live (older code during a
+        # deploy): created after the connection was made and after the org's last disconnect.
+        # Anything older may be an earlier account's history and stays unclaimed.
+        cutoff = _same_connection_since(db, org_id)
+        if cutoff is not None:
+            claimed = unrecorded.filter(InstagramConversation.created_at > cutoff).update(
+                {"ig_account_id": ig_user_id}, synchronize_session=False
+            )
+    # Anything mined from another account's threads goes, so it never reaches a prompt again.
+    purge_if_account_changed(db, org_id, ig_user_id)
+    return claimed
+
+
+def _same_connection_since(db: Session, org_id: uuid.UUID):
+    """When the org's current Instagram connection began: the later of the token's creation
+    and the org's last recorded Instagram disconnect. None without a token."""
+    from sqlalchemy import text
+
+    token_created = (
+        db.query(OAuthToken.created_at)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .scalar()
+    )
+    if token_created is None:
+        return None
+    last_disconnect = db.execute(
+        text(
+            "SELECT max(created_at) FROM audit_logs WHERE org_id = :org "
+            "AND event_type = CAST('oauth_disconnected' AS auditeventtype) AND resource_type = :rt"
+        ),
+        {"org": org_id, "rt": _DISCONNECT_RESOURCE},
+    ).scalar()
+    return max(token_created, last_disconnect) if last_disconnect else token_created
 
 
 def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:
@@ -392,9 +448,21 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
     for org_id in {t.org_id for t in tokens if has_insights_grant(t.scope)}:
         # Organic posts and insights came from this account through the same connection.
         purge_instagram_cache(db, org_id)
+    from app.services.dm_sales_signal_service import connected_account
     from app.services.dm_sales_signal_service import purge_org as purge_dm_signals
 
     for org_id in org_ids:
+        current = connected_account(db, org_id)
+        if (current and current != str(ig_user_id)) or _has_other_account_threads(db, org_id, str(ig_user_id)):
+            # The org has since used another account (connected now or not): remove only what
+            # came in on this one (or before accounts were recorded), never the other inbox.
+            _delete_old_account_threads(db, org_id, str(ig_user_id))
+            # Output written from DMs goes too: if it came from this account it must, and any
+            # from the other account was already dropped when that one was switched away from.
+            from app.services.dm_sales_signal_service import forget_dm_derived_output
+
+            forget_dm_derived_output(db, org_id)
+            continue
         # Lock the threads first, the order a mining store takes locks in (thread, then its
         # signals and themes), so the two wait for each other instead of deadlocking.
         db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).order_by(
@@ -414,6 +482,56 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         db.delete(token)
     db.commit()
     return len(org_ids)
+
+
+def _has_other_account_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> bool:
+    from app.models.instagram_conversation import InstagramConversation
+
+    return (
+        db.query(InstagramConversation.id)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.ig_account_id.isnot(None),
+            InstagramConversation.ig_account_id != ig_user_id,
+        )
+        .first()
+        is not None
+    )
+
+
+def _delete_old_account_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
+    """Meta deletion for an account the org has since switched away from: its threads, their
+    messages and signals (quotes taken back from the themes), and its queued deliveries."""
+    from sqlalchemy import Text, cast, or_
+
+    from app.models.inbound_webhook_event import InboundWebhookEvent
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.instagram_dm_event import InstagramDmEvent
+    from app.services.dm_sales_signal_service import forget_thread
+
+    old = (
+        db.query(InstagramConversation)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            or_(InstagramConversation.ig_account_id == ig_user_id, InstagramConversation.ig_account_id.is_(None)),
+        )
+        .order_by(InstagramConversation.id)
+        .with_for_update()
+        .all()
+    )
+    for conv in old:
+        forget_thread(db, conv)
+    ids = [c.id for c in old]
+    if ids:
+        db.query(InstagramDmEvent).filter(
+            InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id.in_(ids)
+        ).delete(synchronize_session=False)
+        db.query(InstagramConversation).filter(InstagramConversation.id.in_(ids)).delete(synchronize_session=False)
+    db.query(InboundWebhookEvent).filter(
+        InboundWebhookEvent.org_id == org_id,
+        InboundWebhookEvent.provider == PROVIDER,
+        cast(InboundWebhookEvent.payload, Text).contains(ig_user_id),
+    ).delete(synchronize_session=False)
 
 
 def _confirmation_code(ig_user_id: str, issued_at: int) -> str:

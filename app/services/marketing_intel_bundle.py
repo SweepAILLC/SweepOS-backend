@@ -225,7 +225,7 @@ def get_org_intelligence_for_mcp(
         ),
     }
     intelligence_empty = not out["intelligence_profile"] and not out["offer_ladder"]
-    if intelligence_empty and not signals.get("has_any"):
+    if intelligence_empty and not signals.get("has_call_signals", signals.get("has_any")):
         out["hint"] = (
             "No Intelligence profile configured for this org yet, and no call-derived "
             "signals are available either. Fill in the Intelligence tab in SweepOS "
@@ -238,6 +238,13 @@ def get_org_intelligence_for_mcp(
             "instead of waiting on the ICP form."
         )
     return out
+
+
+def forget_org_cache(org_id: uuid.UUID) -> None:
+    prefix = f"{org_id}:"
+    with _marketing_cache_lock:
+        for key in [k for k in _marketing_cache if k.startswith(prefix)]:
+            _marketing_cache.pop(key, None)
 
 
 def get_org_sales_signals_for_mcp(db: Session, org_id: uuid.UUID) -> Dict[str, Any]:
@@ -268,7 +275,8 @@ def get_org_sales_signals_for_mcp(db: Session, org_id: uuid.UUID) -> Dict[str, A
         "insights": insights,
         "active_client_insights": active,
         "meeting_summaries": signals.get("meeting_summaries") or [],
-        "has_any": bool(signals.get("has_any")),
+        # Call-derived only: this payload carries no DM fields.
+        "has_any": bool(signals.get("has_call_signals", signals.get("has_any"))),
         "field_guide": {
             "themes": "Validated/recurring objection themes across the org (sample_quotes = prospect language).",
             "insights[].objection_quotes": "Verbatim-style objection language from sales calls.",
@@ -456,6 +464,9 @@ def get_marketing_intel_bootstrap_for_mcp(
             sop = content_ideation_sop_block()[:12_000] + "\n\n…[sop truncated]"
         out["content_ideation_guidance"] = sop[:24_000]
 
+    if isinstance(content_bundle, dict) and content_bundle.get("dm_grounded"):
+        # Not cached: a disconnect handled by another worker must stop it at once.
+        return out
     with _marketing_cache_lock:
         _marketing_cache[cache_key] = (time.monotonic(), out)
         if len(_marketing_cache) > 64:

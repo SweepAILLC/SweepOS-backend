@@ -137,3 +137,37 @@ def test_gate_dependency_refuses_non_consulting_org(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         api.require_matrix_org_id(db=None, current_user=MagicMock(selected_org_id=uuid.uuid4()))
     assert exc.value.status_code == 403
+
+
+def test_add_gap_as_angle_needs_an_admin_and_uses_the_session_org(monkeypatch):
+    from app.services import messaging_matrix_demand as demand
+
+    seen = {}
+    theme = uuid.uuid4()
+
+    def fake_add(db, org_id, theme_id):
+        seen.update(org_id=org_id, theme_id=theme_id)
+        return MagicMock()
+
+    monkeypatch.setattr(demand, "add_gap_as_angle", fake_add)
+    monkeypatch.setattr(api.mm, "angle_out", lambda a: {"id": "new"})
+    assert _client(admin=False).post(f"/content-studio/messaging-matrix/gaps/{theme}/angle").status_code == 403
+    r = _client().post(f"/content-studio/messaging-matrix/gaps/{theme}/angle")
+    assert r.status_code == 201 and r.json() == {"id": "new"}
+    assert seen == {"org_id": ORG, "theme_id": theme}
+
+    def missing(db, org_id, theme_id):
+        raise LookupError("Theme not found")
+
+    monkeypatch.setattr(demand, "add_gap_as_angle", missing)
+    assert _client().post(f"/content-studio/messaging-matrix/gaps/{theme}/angle").status_code == 404
+
+
+def test_add_gap_as_angle_race_is_a_conflict(monkeypatch):
+    from app.services import messaging_matrix_demand as demand
+
+    def raced(db, org_id, theme_id):
+        raise demand.GapAlreadyAdded("This theme was just added as an angle")
+
+    monkeypatch.setattr(demand, "add_gap_as_angle", raced)
+    assert _client().post(f"/content-studio/messaging-matrix/gaps/{uuid.uuid4()}/angle").status_code == 409
