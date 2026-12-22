@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 SOURCE_THEME = "theme"
 THEME_TAG_PROMPT_VERSION = "v0.1"
+# A theme tag a person made with Add as angle: never sent to the model, never overwritten.
+MANUAL_TAG = "manual"
 FEATURE_THEME_TAG = "messaging_angle_theme_tag"
 DEMAND_WINDOW_DAYS = 90
 MAX_DEMAND_THEMES = 80
@@ -179,7 +181,7 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
     }
     for source_id, row in list(rows.items()):
         if source_id not in live_ids:
-            if row.angle_id is not None and (row.tag_confidence or 0) >= 1.0:
+            if row.prompt_version == MANUAL_TAG:
                 continue  # a person adopted this angle from the gap: the link keeps it listed
             db.delete(row)  # the theme was taken back or merged away
             rows.pop(source_id)
@@ -188,8 +190,13 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
     due = [
         t for t in themes
         if t.id not in rows
-        or rows[t.id].transcript_hash != _tag_hash(t, rows[t.id].angle_id is not None, angle_set)
-        or rows[t.id].prompt_version != THEME_TAG_PROMPT_VERSION
+        or (
+            rows[t.id].prompt_version != MANUAL_TAG
+            and (
+                rows[t.id].transcript_hash != _tag_hash(t, rows[t.id].angle_id is not None, angle_set)
+                or rows[t.id].prompt_version != THEME_TAG_PROMPT_VERSION
+            )
+        )
     ]
     if not due:
         return stats
@@ -228,7 +235,7 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
             db.add(row)
         else:
             db.refresh(row, with_for_update=True)  # a concurrent Add as angle may have tagged it
-            if row.angle_id is not None and (row.tag_confidence or 0) >= 1.0:
+            if row.prompt_version == MANUAL_TAG:
                 continue  # a person made this match: never overwritten
         row.angle_id = angle.id if angle else None
         row.quote = None
@@ -384,9 +391,9 @@ def add_gap_as_angle(db: Session, org_id: uuid.UUID, theme_id: uuid.UUID) -> Mes
             elif angle.status != "active":
                 angle.status = "active"
             row.angle_id = angle.id
-            row.tag_confidence = 1.0  # a person made this match
+            row.tag_confidence = 1.0
             row.transcript_hash = _tag_hash(theme, True, "")
-            row.prompt_version = THEME_TAG_PROMPT_VERSION
+            row.prompt_version = MANUAL_TAG  # a person made this match
             db.flush()
         db.commit()
     except IntegrityError as exc:

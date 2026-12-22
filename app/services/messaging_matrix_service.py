@@ -837,7 +837,7 @@ def list_matrix(
                 MessagingAngleSource.org_id == org_id,
                 MessagingAngleSource.source_type == demand.SOURCE_THEME,
                 MessagingAngleSource.angle_id.isnot(None),
-                MessagingAngleSource.tag_confidence >= 1.0,
+                MessagingAngleSource.prompt_version == demand.MANUAL_TAG,
             )
         }
         ranked = {a.id for a in rows}

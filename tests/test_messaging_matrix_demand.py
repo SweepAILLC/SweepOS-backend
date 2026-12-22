@@ -309,11 +309,27 @@ def test_refresh_never_overwrites_a_person_made_match(db, tagger):
     D.tag_themes(db, org.id, [price], can_llm=True)
     angle = D.add_gap_as_angle(db, org.id, gap.id)
     row = db.query(MessagingAngleSource).filter_by(org_id=org.id, source_id=gap.id).one()
-    row.prompt_version = "old"  # due again, as if refresh had loaded it before the add
+    gap.label = "Can I really do this without a team"  # reworded by the theme writer
     db.flush()
+    calls = len(tagger.prompts)
     D.tag_themes(db, org.id, [price, angle], can_llm=True)
     db.refresh(row)
-    assert row.angle_id == angle.id
+    assert row.angle_id == angle.id and row.prompt_version == D.MANUAL_TAG
+    assert all("without a team" not in p for p in tagger.prompts[calls:])  # never asked again
+
+
+@pg
+def test_a_confident_model_tag_is_not_treated_as_adopted(db, tagger):
+    org = _org(db)
+    price = _angle(db, org, "Price is a value problem")
+    theme = _theme(db, org, "Is the price worth it", kind="objection")
+    D.tag_themes(db, org.id, [price], can_llm=True)
+    row = db.query(MessagingAngleSource).filter_by(org_id=org.id, source_id=theme.id).one()
+    row.tag_confidence = 1.0
+    db.delete(theme)
+    db.flush()
+    D.tag_themes(db, org.id, [price], can_llm=True)
+    assert db.query(MessagingAngleSource).filter_by(org_id=org.id, source_id=theme.id).count() == 0
 
 
 @pg

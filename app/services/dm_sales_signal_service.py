@@ -788,18 +788,9 @@ def purge_if_account_changed(db: Session, org_id: uuid.UUID, ig_account_id: str)
         .first()
     )
     if other is None:
-        # No old signals left, but output written from them may still be stored.
-        old_threads = (
-            db.query(InstagramConversation.id)
-            .filter(
-                InstagramConversation.org_id == org_id,
-                InstagramConversation.ig_account_id.isnot(None),
-                InstagramConversation.ig_account_id != str(ig_account_id),
-            )
-            .first()
-        )
-        if old_threads is not None:
-            forget_dm_derived_output(db, org_id)
+        # Output written from an old account's DMs already went with that account: a switch
+        # records its disconnect (which drops it), and so does a Disconnect. Reconnecting the
+        # same account keeps its own output.
         return False
     purge_org(db, org_id)
     return True

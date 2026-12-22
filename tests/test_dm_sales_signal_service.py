@@ -962,3 +962,35 @@ def test_meta_deletion_for_an_old_account_leaves_the_new_accounts_inbox(db, fake
     assert ids == {new_thread.id} and old_thread.id not in ids
     assert db.query(InstagramConversationSignal).filter_by(conversation_id=new_thread.id).count() == 1
     assert db.query(OAuthToken).filter_by(org_id=org.id).count() == 1  # the new connection stays
+
+
+@pg
+def test_meta_deletion_for_an_old_account_while_disconnected_keeps_the_later_inbox(db, fakes):
+    from app.api.instagram_dm_webhooks import delete_account_data, record_disconnect
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    old_thread = _thread(db, org, STALLED, username="old.lead")
+    new_account = "17841400000000077"
+    record_disconnect(db, org.id, IG)
+    later = _thread(db, org, STALLED, username="new.lead", account=new_account)
+    record_disconnect(db, org.id, new_account)
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    delete_account_data(db, IG)
+    ids = {c.id for c in db.query(InstagramConversation).filter_by(org_id=org.id)}
+    assert ids == {later.id} and old_thread.id not in ids
+
+
+@pg
+def test_reauthorising_the_same_account_keeps_its_dm_output(db, fakes):
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    _thread(db, org, STALLED, username="older.lead", account="17841400000000077")  # from a past account
+    _mined_with_theme(db, org, fakes)
+    _dm_outputs(db, org, dm=True)
+    claim_unrecorded_threads(db, org.id, IG)
+    db.flush()
+    assert _bundles(db, org) == 1

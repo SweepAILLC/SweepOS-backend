@@ -422,9 +422,9 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
 
     for org_id in org_ids:
         current = connected_account(db, org_id)
-        if current and current != str(ig_user_id):
-            # The org now runs on another account: remove only what came in on this one (or
-            # before accounts were recorded), never the connected account's inbox.
+        if (current and current != str(ig_user_id)) or _has_other_account_threads(db, org_id, str(ig_user_id)):
+            # The org has since used another account (connected now or not): remove only what
+            # came in on this one (or before accounts were recorded), never the other inbox.
             _delete_old_account_threads(db, org_id, str(ig_user_id))
             continue
         # Lock the threads first, the order a mining store takes locks in (thread, then its
@@ -446,6 +446,21 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         db.delete(token)
     db.commit()
     return len(org_ids)
+
+
+def _has_other_account_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> bool:
+    from app.models.instagram_conversation import InstagramConversation
+
+    return (
+        db.query(InstagramConversation.id)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.ig_account_id.isnot(None),
+            InstagramConversation.ig_account_id != ig_user_id,
+        )
+        .first()
+        is not None
+    )
 
 
 def _delete_old_account_threads(db: Session, org_id: uuid.UUID, ig_user_id: str) -> None:
