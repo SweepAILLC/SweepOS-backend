@@ -189,6 +189,8 @@ class OwnerOrgNoticeCreate(BaseModel):
     body: str
     org_ids: Optional[List[UUID]] = None
     """If empty/omitted, send to every org with a consulting tier."""
+    cta_url: Optional[str] = None
+    cta_label: Optional[str] = None
 
 
 class OwnerOrgNoticeResponse(BaseModel):
@@ -197,6 +199,8 @@ class OwnerOrgNoticeResponse(BaseModel):
     organization_name: Optional[str] = None
     title: str
     body: str
+    cta_url: Optional[str] = None
+    cta_label: Optional[str] = None
     created_at: datetime
     read: Optional[bool] = None
 

@@ -249,6 +249,20 @@ class Settings(BaseSettings):
     DISCORD_CLIENT_SECRET: Optional[str] = None
     DISCORD_BOT_TOKEN: Optional[str] = None  # From the Bot tab of your Discord application
     DISCORD_REDIRECT_URI: str = "http://localhost:3003/api/oauth/discord/callback"
+    # Incoming webhook URL for Sweep ops (Kai/CSM) — VSL click alerts. Optional; no-op if unset.
+    DISCORD_SWEEP_OPS_WEBHOOK: Optional[str] = None
+
+    # Native fulfillment VSL delivery (consulting→DFY / DFY→retainer). Empty URL = safe no-op.
+    VSL_FULFILLMENT_CONSULTING_TO_DFY_URL: Optional[str] = None
+    VSL_FULFILLMENT_DFY_TO_RETAINER_URL: Optional[str] = None
+    # Worker cadence for T-30/T-14 offboarding + MTD pacing + ROI milestone scans.
+    VSL_FULFILLMENT_SWEEP_INTERVAL_SEC: int = 3600
+    VSL_FULFILLMENT_COOLDOWN_DAYS: int = 30
+    VSL_FULFILLMENT_PACING_MIN_USD: float = 5000.0
+    VSL_FULFILLMENT_PACING_RATIO: float = 1.3
+    VSL_FULFILLMENT_PACING_MIN_DAY: int = 10
+    VSL_FULFILLMENT_ROI_CASH_USD: float = 10000.0
+    VSL_FULFILLMENT_ROI_WIN_MIN_DAY: int = 45
 
     # Frontend
     FRONTEND_URL: str = "http://localhost:3003"  # Frontend URL for OAuth redirects

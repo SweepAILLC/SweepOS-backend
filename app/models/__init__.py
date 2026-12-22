@@ -68,6 +68,12 @@ from app.models.org_report import OrgReport
 from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
 from app.models.org_app_session import OrgAppSession
 from app.models.owner_org_notice import OwnerOrgNotice, OwnerOrgNoticeRead
+from app.models.vsl_fulfillment import (
+    VslFulfillmentDelivery,
+    VslFulfillmentPath,
+    VslTouchKind,
+    VslTriggerReason,
+)
 from app.models.sales_activity_event import SalesActivityEvent
 from app.models.rep_commission_rate import RepCommissionRate
 from app.models.sales_credit_change import SalesCreditChange
@@ -134,6 +140,10 @@ __all__ = [
     "OrgAppSession",
     "OwnerOrgNotice",
     "OwnerOrgNoticeRead",
+    "VslFulfillmentDelivery",
+    "VslFulfillmentPath",
+    "VslTouchKind",
+    "VslTriggerReason",
     "SalesActivityEvent",
     "RepCommissionRate",
     "SalesCreditChange",

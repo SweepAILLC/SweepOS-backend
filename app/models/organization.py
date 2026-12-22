@@ -17,7 +17,8 @@ class Organization(Base):
     fathom_webhook_id = Column(Text, nullable=True)
     fathom_webhook_secret = Column(Text, nullable=True)
     fathom_webhook_url = Column(Text, nullable=True)
-    # Consulting program on/off for org portal access: "consulting" | null (see app/core/consulting.py)
+    # Offer ladder for org portal access: "consulting" | "dfy" | "retainer" | null
+    # (see app/core/consulting.py). Legacy pro/core_consulting still accepted.
     consulting_tier = Column(String, nullable=True)
     # External booking link (Cal.com / Calendly) shown in the org portal
     booking_url = Column(Text, nullable=True)
