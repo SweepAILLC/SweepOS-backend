@@ -588,7 +588,12 @@ def dm_quotes_still_current(db: Session, org_id: uuid.UUID, quotes: List[str]) -
     # row is gone, so a withdrawn quote is found in neither place.
     from app.services.dm_sales_theme_writer import written_quotes
 
-    for row in db.query(InstagramConversationSignal).filter(InstagramConversationSignal.org_id == org_id):
+    for row in (
+        db.query(InstagramConversationSignal)
+        .filter(InstagramConversationSignal.org_id == org_id)
+        .order_by(InstagramConversationSignal.updated_at.desc())
+        .limit(QUOTE_THREADS_MAX_ROWS)  # bounded: the token is held FOR SHARE meanwhile
+    ):
         current.update(sanitize_llm_text(str(q), 280) for q in written_quotes(read_signals(row)).values() if q)
         if needed <= current:
             return True

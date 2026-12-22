@@ -363,15 +363,45 @@ def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str, *,
     from app.services.dm_sales_signal_service import purge_if_account_changed
 
     claimed = 0
-    if same_account or org_id in _disconnected_org_ids(db, ig_user_id):
-        claimed = (
-            db.query(InstagramConversation)
-            .filter(InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None))
-            .update({"ig_account_id": ig_user_id}, synchronize_session=False)
-        )
+    unrecorded = db.query(InstagramConversation).filter(
+        InstagramConversation.org_id == org_id, InstagramConversation.ig_account_id.is_(None)
+    )
+    if org_id in _disconnected_org_ids(db, ig_user_id):
+        claimed = unrecorded.update({"ig_account_id": ig_user_id}, synchronize_session=False)
+    elif same_account:
+        # Only threads stored while this connection was already live (older code during a
+        # deploy): created after the connection was made and after the org's last disconnect.
+        # Anything older may be an earlier account's history and stays unclaimed.
+        cutoff = _same_connection_since(db, org_id)
+        if cutoff is not None:
+            claimed = unrecorded.filter(InstagramConversation.created_at > cutoff).update(
+                {"ig_account_id": ig_user_id}, synchronize_session=False
+            )
     # Anything mined from another account's threads goes, so it never reaches a prompt again.
     purge_if_account_changed(db, org_id, ig_user_id)
     return claimed
+
+
+def _same_connection_since(db: Session, org_id: uuid.UUID):
+    """When the org's current Instagram connection began: the later of the token's creation
+    and the org's last recorded Instagram disconnect. None without a token."""
+    from sqlalchemy import text
+
+    token_created = (
+        db.query(OAuthToken.created_at)
+        .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+        .scalar()
+    )
+    if token_created is None:
+        return None
+    last_disconnect = db.execute(
+        text(
+            "SELECT max(created_at) FROM audit_logs WHERE org_id = :org "
+            "AND event_type = CAST('oauth_disconnected' AS auditeventtype) AND resource_type = :rt"
+        ),
+        {"org": org_id, "rt": _DISCONNECT_RESOURCE},
+    ).scalar()
+    return max(token_created, last_disconnect) if last_disconnect else token_created
 
 
 def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:

@@ -1052,3 +1052,20 @@ def test_reauthorising_the_same_account_claims_unrecorded_threads_and_keeps_sign
     db.flush()
     db.refresh(conv)
     assert conv.ig_account_id == IG and _dm_counts(db, org)[0] == 1
+
+
+@pg
+def test_reauthorising_leaves_an_earlier_accounts_unrecorded_threads_alone(db, fakes):
+    from datetime import datetime as dt
+    from app.api.instagram_dm_webhooks import claim_unrecorded_threads
+
+    org = _org(db)
+    old = _thread(db, org, STALLED, username="from.account.a", account=None)
+    old.ig_account_id = None
+    old.created_at = dt(2020, 1, 1)  # before this connection began: an earlier account's history
+    db.flush()
+    claim_unrecorded_threads(db, org.id, IG, same_account=True)
+    db.flush()
+    db.refresh(old)
+    assert old.ig_account_id is None
+    assert old.id not in S.candidate_threads(db, org.id, now=NOW)
