@@ -151,9 +151,10 @@ def _delta_pts(now: Optional[float], base: Optional[float], kind: str) -> Option
     return round(float(now) - float(base), 1)
 
 
-# Rates the Command Center averages day by day. A close logged the day after its call makes
-# both days' rates wrong (1 close from 2 calls showed as "Close % 0.0%"), so where both
-# totals are on the card list the report uses the window's own ratio instead.
+# The snapshot now sends rates as the window's own ratio (aggregation "ratio"), with a tier.
+# Older payloads averaged daily rates: a close logged the day after its call made both days'
+# rates wrong (1 close from 2 calls showed as "Close % 0.0%"), so for an "avg" rate card the
+# report still recomputes the window's ratio from the totals on the card list.
 _WINDOW_RATES = {"show_up_pct": ("calls_taken", "calls_booked"), "closing_rate_pct": ("closes", "calls_taken")}
 
 
@@ -163,7 +164,7 @@ def _window_rate_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for c in cards:
         c = dict(c)
         pair = _WINDOW_RATES.get(c.get("key"))
-        if pair:
+        if pair and c.get("aggregation") != "ratio":
             num, den = (by_key.get(k, {}).get("value") for k in pair)
             if num is not None and den:
                 c.update(value=round(float(num) / float(den) * 100.0, 1), aggregation="ratio", tier=None)
