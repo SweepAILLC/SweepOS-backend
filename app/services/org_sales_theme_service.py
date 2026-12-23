@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.db.runtime_schema import ensure_columns
 from app.core.config import settings
 from app.models.call_library_report import CallLibraryReport
 from app.models.client_call_insight import ClientCallInsight
@@ -74,27 +75,29 @@ def ensure_org_sales_content_themes_table(db: Session) -> None:
         # Pre-existing deployments created the table before source/closed_won_count existed —
         # add them idempotently and swap the old (org_id, theme_key) constraint for the new
         # source-aware one so sales_call and check_in rows for the same theme_key don't collide.
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes "
-                "ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'check_in'"
-            )
+        # Catalog-checked so an existing table takes no ACCESS EXCLUSIVE lock.
+        ensure_columns(
+            db,
+            "org_sales_content_themes",
+            [
+                ("source", "VARCHAR(16) NOT NULL DEFAULT 'check_in'"),
+                ("closed_won_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("kind", "VARCHAR(16)"),
+            ],
         )
         db.execute(
             text(
-                "ALTER TABLE org_sales_content_themes "
-                "ADD COLUMN IF NOT EXISTS closed_won_count INTEGER NOT NULL DEFAULT 0"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes ADD COLUMN IF NOT EXISTS kind VARCHAR(16)"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes "
-                "DROP CONSTRAINT IF EXISTS uq_org_sales_content_theme_org_key"
+                """
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'uq_org_sales_content_theme_org_key'
+                ) THEN
+                    ALTER TABLE org_sales_content_themes
+                    DROP CONSTRAINT uq_org_sales_content_theme_org_key;
+                END IF;
+            END $$;
+            """
             )
         )
         # Postgres has no "ADD CONSTRAINT IF NOT EXISTS" — CREATE TABLE already added this

@@ -537,6 +537,34 @@ class CampaignFunnelLinkIn(BaseModel):
     auto_suggested: bool = False
 
 
+_LIVE_CAMPAIGNS_TTL = 300.0
+_live_campaigns_cache: Dict[tuple, tuple] = {}
+
+
+def _live_campaigns_cached(db: Session, org_id: Any, token: Any) -> List[Dict[str, Any]]:
+    """Meta's campaign list for the org's ad account, cached briefly per account.
+
+    Ends the DB transaction before the network call. A failure returns [] (the synced
+    rows still show) and is not cached, so the next visit retries.
+    """
+    import time
+
+    key = (str(org_id), str(token.account_id))
+    hit = _live_campaigns_cache.get(key)
+    now = time.monotonic()
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        access_token = decrypt_token(token.access_token)
+        db.commit()
+        campaigns = mac.list_campaigns(ad_account_id=token.account_id, token=access_token) or []
+    except Exception:
+        logger.exception("meta_ads list_funnel_meta_mappings: list_campaigns failed org=%s", org_id)
+        return []
+    _live_campaigns_cache[key] = (now + _LIVE_CAMPAIGNS_TTL, campaigns)
+    return campaigns
+
+
 @router.get("/funnel-mappings")
 def list_funnel_meta_mappings(
     db: Session = Depends(get_db),
@@ -562,15 +590,29 @@ def list_funnel_meta_mappings(
         )
         linked_by_meta_campaign_id[row.meta_campaign_id] = str(row.funnel_id)
 
+    # Picker list = every synced campaign row, plus any campaign Meta knows about that
+    # the periodic sync has not written yet. The live Graph call is cached per
+    # (org, ad account) for a few minutes and runs after the DB transaction ends, so
+    # opening the Ads tab no longer waits on Meta (it took up to 20 s) every time.
     campaigns: List[Dict[str, Any]] = []
     token = mac.get_meta_ads_token(db, org_id)
     if token is not None and token.account_id:
-        try:
-            access_token = decrypt_token(token.access_token)
-            campaigns = mac.list_campaigns(ad_account_id=token.account_id, token=access_token)
-        except Exception:
-            logger.exception("meta_ads list_funnel_meta_mappings: list_campaigns failed org=%s", org_id)
-            campaigns = []
+        from app.models.meta_ad_account import MetaAdAccount
+
+        acct = str(token.account_id)
+        acct_ids = {acct, acct[4:] if acct.startswith("act_") else f"act_{acct}"}
+        synced_rows = (
+            db.query(MetaCampaign)
+            .join(MetaAdAccount, MetaAdAccount.id == MetaCampaign.ad_account_id)
+            .filter(MetaCampaign.org_id == org_id, MetaAdAccount.meta_ad_account_id.in_(acct_ids))
+            .all()
+        )
+        campaigns = [
+            {"id": r.meta_campaign_id, "name": r.name} for r in synced_rows if r.meta_campaign_id
+        ]
+        live = _live_campaigns_cached(db, org_id, token)
+        known = {c["id"] for c in campaigns}
+        campaigns.extend(c for c in live if c.get("id") and c.get("id") not in known)
 
     return {
         "funnels": [

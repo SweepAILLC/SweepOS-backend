@@ -155,6 +155,42 @@ def get_brevo_auth_headers(
 # The new endpoint at /integrations/stripe/summary uses real database data from webhooks
 
 
+# Status endpoints verify the stored credential against the provider's API. Terminal
+# loads several of them at once, so the verified result is kept per (org, token) for a
+# short time: OK results 5 min, errors 1 min. The key includes the stored (encrypted)
+# token, so reconnecting or rotating a key misses the cache immediately. A 401 that
+# deletes the token row is never cached.
+import hashlib as _hashlib
+import threading as _threading
+import time as _time
+
+_STATUS_TTL_OK = 300.0
+_STATUS_TTL_ERR = 60.0
+_STATUS_HTTP_TIMEOUT = httpx.Timeout(6.0, connect=3.0)
+_status_cache: Dict[tuple, Tuple[float, Any]] = {}
+_status_cache_lock = _threading.Lock()
+
+
+def _status_cache_key(provider: str, org_id: Any, token: Any) -> tuple:
+    raw = str(getattr(token, "access_token", "") or "").encode()
+    return (provider, str(org_id), str(getattr(token, "id", "")), _hashlib.sha256(raw).hexdigest()[:16])
+
+
+def _status_cache_get(key: tuple) -> Any:
+    with _status_cache_lock:
+        hit = _status_cache.get(key)
+        if hit and hit[0] > _time.monotonic():
+            return hit[1]
+        _status_cache.pop(key, None)
+    return None
+
+
+def _status_cache_put(key: tuple, value: Any, ttl: float) -> Any:
+    with _status_cache_lock:
+        _status_cache[key] = (_time.monotonic() + ttl, value)
+    return value
+
+
 @router.get("/brevo/status", response_model=BrevoStatus)
 def get_brevo_status(
     db: Session = Depends(get_db),
@@ -186,6 +222,11 @@ def get_brevo_status(
             message="Brevo token has expired. Please reconnect your account."
         )
     
+    cache_key = _status_cache_key("brevo", org_id, brevo_token)
+    cached = _status_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     # Fetch real account info from Brevo API
     try:
         # Decrypt the access token (could be OAuth token or API key)
@@ -217,10 +258,13 @@ def get_brevo_status(
             # OAuth token authentication
             headers["Authorization"] = f"Bearer {access_token}"
         
+        # End the DB transaction before the network call so no pooled connection or
+        # row lock is held while Brevo answers.
+        db.commit()
         response = httpx.get(
             "https://api.brevo.com/v3/account",
             headers=headers,
-            timeout=10.0
+            timeout=_STATUS_HTTP_TIMEOUT,
         )
         
         if response.status_code == 200:
@@ -230,31 +274,31 @@ def get_brevo_status(
             if account_name and account_data.get("lastName"):
                 account_name = f"{account_name} {account_data.get('lastName')}"
             
-            return BrevoStatus(
+            return _status_cache_put(cache_key, BrevoStatus(
                 connected=True,
                 account_email=account_email,
                 account_name=account_name or "Connected Account",
                 message="Brevo is connected and ready to use."
-            )
+            ), _STATUS_TTL_OK)
         elif response.status_code == 401:
             # Token is invalid or expired
-            return BrevoStatus(
+            return _status_cache_put(cache_key, BrevoStatus(
                 connected=False,
                 message="Brevo token is invalid. Please reconnect your account."
-            )
+            ), _STATUS_TTL_ERR)
         else:
             # API error but token exists
-            return BrevoStatus(
+            return _status_cache_put(cache_key, BrevoStatus(
                 connected=True,
                 message=f"Brevo is connected but unable to fetch account details (API error: {response.status_code})."
-            )
+            ), _STATUS_TTL_ERR)
             
     except httpx.HTTPError as e:
         # Network error - token exists but can't verify
-        return BrevoStatus(
+        return _status_cache_put(cache_key, BrevoStatus(
             connected=True,
             message="Brevo is connected but unable to verify account details (network error)."
-        )
+        ), _STATUS_TTL_ERR)
     except Exception as e:
         # Other error - return basic status
         print(f"[BREVO] Error fetching account info: {str(e)}")
@@ -349,6 +393,11 @@ def get_calcom_status(
             message="Cal.com token has expired. Please reconnect your account."
         )
     
+    cache_key = _status_cache_key("calcom", org_id, calcom_token)
+    cached = _status_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     # Fetch real account info from Cal.com API
     try:
         # Decrypt the access token (could be OAuth token or API key)
@@ -377,13 +426,16 @@ def get_calcom_status(
         # According to Cal.com API v2 docs: https://cal.com/docs/api-reference/v2/introduction
         # Authentication: Authorization: Bearer {API_KEY}
         # Endpoint: GET /me (under v2)
+        # End the DB transaction before the network call (no connection held while
+        # Cal.com answers); a 401 below opens a fresh one to delete the row.
+        db.commit()
         response = httpx.get(
             "https://api.cal.com/v2/me",
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json"
             },
-            timeout=10.0
+            timeout=_STATUS_HTTP_TIMEOUT,
         )
         
         if response.status_code == 200:
@@ -393,12 +445,12 @@ def get_calcom_status(
             account_email = account_data.get("email") or account_data.get("username")
             account_name = account_data.get("name") or account_data.get("username")
             
-            return CalComStatus(
+            return _status_cache_put(cache_key, CalComStatus(
                 connected=True,
                 account_email=account_email,
                 account_name=account_name,
                 message="Cal.com connected successfully."
-            )
+            ), _STATUS_TTL_OK)
         elif response.status_code == 401:
             # Invalid / revoked credential — remove row or UI shows "not connected" but Calendly connect still blocks
             _delete_calendar_oauth_token_row(
@@ -412,21 +464,21 @@ def get_calcom_status(
             # Transient or unexpected API error — token is stored for this org; keep UI "connected"
             error_text = response.text[:200] if response.text else "Unknown error"
             print(f"[CALCOM STATUS] API error {response.status_code}: {error_text}")
-            return CalComStatus(
+            return _status_cache_put(cache_key, CalComStatus(
                 connected=True,
                 message=(
                     f"Cal.com is connected, but account details could not be refreshed right now "
                     f"(HTTP {response.status_code}). Try again later."
                 ),
-            )
+            ), _STATUS_TTL_ERR)
             
     except httpx.HTTPError as e:
         # Network error - token exists but can't verify
         print(f"[CALCOM STATUS] Network error: {str(e)}")
-        return CalComStatus(
+        return _status_cache_put(cache_key, CalComStatus(
             connected=True,  # Token exists, so consider it connected
             message="Cal.com is connected but unable to verify account details (network error)."
-        )
+        ), _STATUS_TTL_ERR)
     except Exception as e:
         # Other error - return basic status
         print(f"[CALCOM STATUS] Error fetching account info: {str(e)}")
@@ -3712,11 +3764,22 @@ def get_calendar_synced_bookings(
 # ---------- Calendar sales call tracking (sales vs check-in, close rate) ----------
 
 
+_calendar_sales_schema_ready = False
+
+
 def _ensure_calendar_sales_tables(db: Session) -> None:
-    """Create calendar_booking_sales and event_type_sales_calls if they don't exist (fallback when migrations didn't run or DB mismatch)."""
+    """Create calendar_booking_sales and event_type_sales_calls if they don't exist.
+
+    Fallback for DBs where migrations did not run. Runs its DDL at most once per
+    process, and indexes/columns are catalog-checked first, so an up-to-date DB takes
+    no SHARE/ACCESS EXCLUSIVE lock on client_check_ins on every request.
+    """
+    global _calendar_sales_schema_ready
+    if _calendar_sales_schema_ready:
+        return
     from sqlalchemy import text
+    from app.db.runtime_schema import ensure_columns, ensure_index
     try:
-        # event_type_sales_calls
         db.execute(text("""
             CREATE TABLE IF NOT EXISTS event_type_sales_calls (
                 id UUID PRIMARY KEY,
@@ -3726,9 +3789,6 @@ def _ensure_calendar_sales_tables(db: Session) -> None:
                 created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
             )
         """))
-        db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_event_type_sales_calls_org_provider ON event_type_sales_calls (org_id, provider, event_type_id)"))
-        db.execute(text("CREATE INDEX IF NOT EXISTS ix_event_type_sales_calls_org_id ON event_type_sales_calls (org_id)"))
-        # calendar_booking_sales
         db.execute(text("""
             CREATE TABLE IF NOT EXISTS calendar_booking_sales (
                 id UUID PRIMARY KEY,
@@ -3742,25 +3802,28 @@ def _ensure_calendar_sales_tables(db: Session) -> None:
                 updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
             )
         """))
-        db.execute(text("CREATE INDEX IF NOT EXISTS ix_calendar_booking_sales_org_id ON calendar_booking_sales (org_id)"))
-        db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_calendar_booking_sales_provider_event_id ON calendar_booking_sales (org_id, provider, event_id)"))
-        # Add is_sales_call / sale_closed to client_check_ins if missing (migration 029)
-        try:
-            db.execute(text("""
-                ALTER TABLE client_check_ins
-                ADD COLUMN IF NOT EXISTS is_sales_call BOOLEAN NOT NULL DEFAULT false
-            """))
-            db.execute(text("""
-                ALTER TABLE client_check_ins
-                ADD COLUMN IF NOT EXISTS sale_closed BOOLEAN
-            """))
-        except Exception as alt_e:
-            print(f"[CALENDAR SALES] ensure client_check_ins columns: {alt_e}")
         db.commit()
     except Exception as e:
         db.rollback()
         print(f"[CALENDAR SALES] ensure tables failed: {e}")
         raise
+    ok = all([
+        ensure_index(db, "ix_event_type_sales_calls_org_provider",
+                     "CREATE UNIQUE INDEX IF NOT EXISTS ix_event_type_sales_calls_org_provider ON event_type_sales_calls (org_id, provider, event_type_id)"),
+        ensure_index(db, "ix_event_type_sales_calls_org_id",
+                     "CREATE INDEX IF NOT EXISTS ix_event_type_sales_calls_org_id ON event_type_sales_calls (org_id)"),
+        ensure_index(db, "ix_calendar_booking_sales_org_id",
+                     "CREATE INDEX IF NOT EXISTS ix_calendar_booking_sales_org_id ON calendar_booking_sales (org_id)"),
+        ensure_index(db, "ix_calendar_booking_sales_provider_event_id",
+                     "CREATE UNIQUE INDEX IF NOT EXISTS ix_calendar_booking_sales_provider_event_id ON calendar_booking_sales (org_id, provider, event_id)"),
+        # is_sales_call / sale_closed on client_check_ins (migration 029)
+        ensure_columns(db, "client_check_ins", [
+            ("is_sales_call", "BOOLEAN NOT NULL DEFAULT false"),
+            ("sale_closed", "BOOLEAN"),
+        ]),
+    ])
+    if ok:
+        _calendar_sales_schema_ready = True
 
 
 @router.get("/calendar/sales-close-rate")

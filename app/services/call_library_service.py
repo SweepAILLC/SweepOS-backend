@@ -8,12 +8,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from sqlalchemy import desc, func, text
+from sqlalchemy import desc, func
 from sqlalchemy.orm import Session, joinedload
 
 if TYPE_CHECKING:
     from fastapi import BackgroundTasks
 
+from app.db.runtime_schema import ensure_columns
 from app.models.call_library_report import CallLibraryReport
 from app.models.fathom_call_record import FathomCallRecord
 from app.core.config import settings
@@ -56,7 +57,8 @@ def _restore_substantive_report_after_failure(
     )
     return True
 
-# ORM includes call_title_override; DB may lag migrations — add column once per process if missing.
+# ORM columns the DB may lag on. Each guard runs once per process and only reads the
+# catalog unless a column is really missing (see app.db.runtime_schema).
 _call_title_override_column_ensured = False
 _call_media_columns_ensured = False
 _call_deal_columns_ensured = False
@@ -64,115 +66,69 @@ _fathom_meeting_title_column_ensured = False
 _call_analysis_kind_column_ensured = False
 
 
+def _runtime_ensure_disabled() -> bool:
+    return bool(getattr(settings, "DISABLE_RUNTIME_SCHEMA_ENSURE", False))
+
+
 def _ensure_call_title_override_column(db: Session) -> None:
-    """Idempotent ADD COLUMN for deploys where alembic 039 has not been applied yet."""
+    """Add call_title_override when alembic 039 has not been applied yet."""
     global _call_title_override_column_ensured
     if _call_title_override_column_ensured:
         return
-    if getattr(settings, "DISABLE_RUNTIME_SCHEMA_ENSURE", False):
-        _call_title_override_column_ensured = True
-        return
-    try:
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS call_title_override TEXT"
-            )
-        )
-        db.commit()
-        _call_title_override_column_ensured = True
-    except Exception as e:
-        db.rollback()
-        _call_title_override_column_ensured = True
-        logger.warning("call_library: ensure call_title_override column failed: %s", e)
+    if not _runtime_ensure_disabled():
+        ensure_columns(db, "call_library_reports", [("call_title_override", "TEXT")])
+    _call_title_override_column_ensured = True
 
 
 def _ensure_call_media_columns(db: Session) -> None:
-    """Idempotent ADD COLUMN for share/video URLs on call_library_reports."""
+    """Add share/video URL columns on call_library_reports when missing."""
     global _call_media_columns_ensured
     if _call_media_columns_ensured:
         return
-    try:
-        db.execute(text("ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS share_url TEXT"))
-        db.execute(text("ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS video_url TEXT"))
-        db.commit()
-        _call_media_columns_ensured = True
-    except Exception as e:
-        db.rollback()
-        logger.warning("call_library: ensure media columns failed: %s", e)
-        _call_media_columns_ensured = True
+    if not _runtime_ensure_disabled():
+        ensure_columns(
+            db, "call_library_reports", [("share_url", "TEXT"), ("video_url", "TEXT")]
+        )
+    _call_media_columns_ensured = True
 
 
 def _ensure_call_deal_columns(db: Session) -> None:
-    """Idempotent ADD COLUMN for the deal outcome fields surfaced next to call_score."""
+    """Add the deal outcome fields surfaced next to call_score when missing."""
     global _call_deal_columns_ensured
     if _call_deal_columns_ensured:
         return
-    try:
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports "
-                "ADD COLUMN IF NOT EXISTS deal_closed BOOLEAN NOT NULL DEFAULT false"
-            )
+    if not _runtime_ensure_disabled():
+        ensure_columns(
+            db,
+            "call_library_reports",
+            [
+                ("deal_closed", "BOOLEAN NOT NULL DEFAULT false"),
+                ("deal_value_cents", "BIGINT"),
+                ("deal_currency", "VARCHAR(8)"),
+                ("deal_billing", "VARCHAR(32)"),
+            ],
         )
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS deal_value_cents BIGINT"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS deal_currency VARCHAR(8)"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports ADD COLUMN IF NOT EXISTS deal_billing VARCHAR(32)"
-            )
-        )
-        db.commit()
-        _call_deal_columns_ensured = True
-    except Exception as e:
-        db.rollback()
-        logger.warning("call_library: ensure deal columns failed: %s", e)
-        _call_deal_columns_ensured = True
+    _call_deal_columns_ensured = True
 
 
 def _ensure_fathom_meeting_title_column(db: Session) -> None:
-    """Idempotent ADD COLUMN for meeting_title on fathom_call_records."""
+    """Add meeting_title on fathom_call_records when missing."""
     global _fathom_meeting_title_column_ensured
     if _fathom_meeting_title_column_ensured:
         return
-    try:
-        db.execute(text("ALTER TABLE fathom_call_records ADD COLUMN IF NOT EXISTS meeting_title TEXT"))
-        db.commit()
-        _fathom_meeting_title_column_ensured = True
-    except Exception as e:
-        db.rollback()
-        logger.warning("call_library: ensure meeting_title column failed: %s", e)
-        _fathom_meeting_title_column_ensured = True
+    if not _runtime_ensure_disabled():
+        ensure_columns(db, "fathom_call_records", [("meeting_title", "TEXT")])
+    _fathom_meeting_title_column_ensured = True
 
 
 def _ensure_call_analysis_kind_column(db: Session) -> None:
-    """Idempotent ADD COLUMN for analysis_kind on call_library_reports."""
+    """Add analysis_kind on call_library_reports when missing."""
     global _call_analysis_kind_column_ensured
     if _call_analysis_kind_column_ensured:
         return
-    if getattr(settings, "DISABLE_RUNTIME_SCHEMA_ENSURE", False):
-        _call_analysis_kind_column_ensured = True
-        return
-    try:
-        db.execute(
-            text(
-                "ALTER TABLE call_library_reports "
-                "ADD COLUMN IF NOT EXISTS analysis_kind VARCHAR(16)"
-            )
-        )
-        db.commit()
-        _call_analysis_kind_column_ensured = True
-    except Exception as e:
-        db.rollback()
-        logger.warning("call_library: ensure analysis_kind column failed: %s", e)
-        _call_analysis_kind_column_ensured = True
+    if not _runtime_ensure_disabled():
+        ensure_columns(db, "call_library_reports", [("analysis_kind", "VARCHAR(16)")])
+    _call_analysis_kind_column_ensured = True
 
 
 def _stored_analysis_kind(row: CallLibraryReport) -> Optional[str]:

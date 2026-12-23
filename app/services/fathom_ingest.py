@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
-from sqlalchemy import text
 
+from app.db.runtime_schema import ensure_columns
 from app.models.client import find_client_by_email
 from app.models.fathom_call_record import FathomCallRecord
 from app.services.fathom_attendee_clients import resolve_clients_for_meeting
@@ -69,20 +69,17 @@ _fathom_media_columns_ensured = False
 
 
 def _ensure_fathom_media_columns(db: Session) -> None:
-    """Idempotent ADD COLUMN for deploys where DB migrations haven't been applied yet."""
+    """Add media/title columns when DB migrations haven't been applied yet."""
     global _fathom_media_columns_ensured
     if _fathom_media_columns_ensured:
         return
-    try:
-        db.execute(text("ALTER TABLE fathom_call_records ADD COLUMN IF NOT EXISTS share_url TEXT"))
-        db.execute(text("ALTER TABLE fathom_call_records ADD COLUMN IF NOT EXISTS video_url TEXT"))
-        db.execute(text("ALTER TABLE fathom_call_records ADD COLUMN IF NOT EXISTS meeting_title TEXT"))
-        db.commit()
-        _fathom_media_columns_ensured = True
-    except Exception:
-        db.rollback()
-        # Soft-fail: the app can still ingest without these columns.
-        _fathom_media_columns_ensured = True
+    # Soft-fail inside ensure_columns: the app can still ingest without these columns.
+    ensure_columns(
+        db,
+        "fathom_call_records",
+        [("share_url", "TEXT"), ("video_url", "TEXT"), ("meeting_title", "TEXT")],
+    )
+    _fathom_media_columns_ensured = True
 
 
 def _extract_media_urls(meeting: Dict[str, Any]) -> Dict[str, Optional[str]]:

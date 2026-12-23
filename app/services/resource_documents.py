@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.db.runtime_schema import ensure_columns
 from app.services.sop_categories import (
     ensure_sop_categories_table,
     locked_category_slugs,
@@ -368,15 +369,20 @@ def ensure_resource_documents_table(db: Session) -> None:
             """
         )
     )
-    # Older installs may have created the table before category existed.
-    db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'SOP'"))
-    db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS sop_category TEXT"))
-    db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS video_url TEXT"))
-    db.execute(text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS sort_order INTEGER"))
-    # Deleted docs keep a tombstone row: a built-in needs one to stay hidden (its default
-    # would show again), and a custom one must not be re-promoted from an older org copy.
-    db.execute(
-        text("ALTER TABLE resource_documents ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT false")
+    # Older installs may have created the table before these columns existed. Deleted
+    # docs keep a tombstone row (is_deleted): a built-in needs one to stay hidden, and a
+    # custom one must not be re-promoted from an older org copy. Catalog-checked, so an
+    # up-to-date table takes no lock on every resources request.
+    ensure_columns(
+        db,
+        "resource_documents",
+        [
+            ("category", "TEXT NOT NULL DEFAULT 'SOP'"),
+            ("sop_category", "TEXT"),
+            ("video_url", "TEXT"),
+            ("sort_order", "INTEGER"),
+            ("is_deleted", "BOOLEAN NOT NULL DEFAULT false"),
+        ],
     )
     db.commit()
     ensure_sop_categories_table(db)
