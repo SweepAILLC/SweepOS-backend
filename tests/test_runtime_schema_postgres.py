@@ -104,3 +104,32 @@ def test_existing_index_runs_no_ddl(db):
         db, f"ix_{TABLE}_present", f"CREATE INDEX ix_{TABLE}_present ON {TABLE} (present)"
     )
     assert not [s for s in seen if s.upper().startswith("CREATE INDEX")]
+
+
+def test_blocked_alter_gives_up_within_lock_timeout(monkeypatch):
+    """A missing column on a table another session is reading must fail fast, not queue."""
+    import time
+
+    from app.db import runtime_schema
+
+    monkeypatch.setattr(runtime_schema, "LOCK_TIMEOUT", "300ms")
+    probe = f"{TABLE}_l"
+    engine = create_engine(PG_URL)
+    with engine.begin() as c:
+        c.execute(text(f"DROP TABLE IF EXISTS {probe}"))
+        c.execute(text(f"CREATE TABLE {probe} (id INTEGER PRIMARY KEY)"))
+    holder = engine.connect()
+    txn = holder.begin()
+    try:
+        holder.execute(text(f"SELECT * FROM {probe}"))  # ACCESS SHARE until rollback
+        with Session(engine) as s:
+            started = time.monotonic()
+            assert ensure_columns(s, probe, [("added", "TEXT")]) is False
+            assert time.monotonic() - started < 3
+            assert not s.in_transaction()
+    finally:
+        txn.rollback()
+        holder.close()
+        with engine.begin() as c:
+            c.execute(text(f"DROP TABLE IF EXISTS {probe}"))
+        engine.dispose()

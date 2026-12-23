@@ -74,12 +74,13 @@ def _ensure_fathom_media_columns(db: Session) -> None:
     if _fathom_media_columns_ensured:
         return
     # Soft-fail inside ensure_columns: the app can still ingest without these columns.
-    ensure_columns(
+    # Flag set only on success so a lock_timeout miss retries on the next ingest.
+    if ensure_columns(
         db,
         "fathom_call_records",
         [("share_url", "TEXT"), ("video_url", "TEXT"), ("meeting_title", "TEXT")],
-    )
-    _fathom_media_columns_ensured = True
+    ):
+        _fathom_media_columns_ensured = True
 
 
 def _extract_media_urls(meeting: Dict[str, Any]) -> Dict[str, Optional[str]]:

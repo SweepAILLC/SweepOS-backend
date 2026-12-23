@@ -549,17 +549,24 @@ def _live_campaigns_cached(db: Session, org_id: Any, token: Any) -> List[Dict[st
     rows still show) and is remembered for a minute, so a Meta outage does not make
     every Ads visit wait out the 30 s Graph timeout again.
     """
+    import hashlib
     import time
 
-    key = (str(org_id), str(token.account_id))
+    # Read everything off the ORM row before commit: with expire_on_commit, touching
+    # ``token`` afterwards would run a refresh SELECT and hold a new transaction open
+    # for the whole Graph call. The key carries a hash of the stored token, so a
+    # reconnect is not served the previous token's result.
+    account_id = str(token.account_id)
+    enc_token = token.access_token or ""
+    key = (str(org_id), account_id, hashlib.sha256(enc_token.encode()).hexdigest()[:16])
     hit = _live_campaigns_cache.get(key)
     now = time.monotonic()
     if hit and hit[0] > now:
         return hit[1]
     try:
-        access_token = decrypt_token(token.access_token)
+        access_token = decrypt_token(enc_token)
         db.commit()
-        campaigns = mac.list_campaigns(ad_account_id=token.account_id, token=access_token) or []
+        campaigns = mac.list_campaigns(ad_account_id=account_id, token=access_token) or []
     except Exception:
         logger.exception("meta_ads list_funnel_meta_mappings: list_campaigns failed org=%s", org_id)
         _live_campaigns_cache[key] = (now + _LIVE_CAMPAIGNS_ERR_TTL, [])
@@ -582,7 +589,11 @@ def list_funnel_meta_mappings(
 
     _require_content_studio(db, current_user)
     org_id = _org_id(current_user)
-    funnels = db.query(Funnel).filter(Funnel.org_id == org_id).order_by(Funnel.name.asc()).all()
+    # Plain values, read now: the live-campaign lookup below commits, which expires ORM rows.
+    funnels = [
+        (str(f.id), f.name)
+        for f in db.query(Funnel).filter(Funnel.org_id == org_id).order_by(Funnel.name.asc()).all()
+    ]
     linked_rows = db.query(MetaCampaign).filter(MetaCampaign.org_id == org_id, MetaCampaign.funnel_id.isnot(None)).all()
 
     by_funnel: Dict[str, List[Dict[str, Any]]] = {}
@@ -610,8 +621,13 @@ def list_funnel_meta_mappings(
             .filter(MetaCampaign.org_id == org_id, MetaAdAccount.meta_ad_account_id.in_(acct_ids))
             .all()
         )
+        # Campaigns deleted or archived on Meta stay in the synced table; keep them out
+        # of the picker, as Meta's live list does.
         campaigns = [
-            {"id": r.meta_campaign_id, "name": r.name} for r in synced_rows if r.meta_campaign_id
+            {"id": r.meta_campaign_id, "name": r.name}
+            for r in synced_rows
+            if r.meta_campaign_id
+            and str(r.effective_status or r.status or "").upper() not in ("DELETED", "ARCHIVED")
         ]
         live = _live_campaigns_cached(db, org_id, token)
         known = {c["id"] for c in campaigns}
@@ -620,11 +636,11 @@ def list_funnel_meta_mappings(
     return {
         "funnels": [
             {
-                "funnel_id": str(f.id),
-                "funnel_name": f.name,
-                "linked_campaigns": by_funnel.get(str(f.id), []),
+                "funnel_id": fid,
+                "funnel_name": fname,
+                "linked_campaigns": by_funnel.get(fid, []),
             }
-            for f in funnels
+            for fid, fname in funnels
         ],
         "campaigns": [
             {

@@ -75,9 +75,9 @@ def _ensure_call_title_override_column(db: Session) -> None:
     global _call_title_override_column_ensured
     if _call_title_override_column_ensured:
         return
-    if not _runtime_ensure_disabled():
-        ensure_columns(db, "call_library_reports", [("call_title_override", "TEXT")])
-    _call_title_override_column_ensured = True
+    # Set the flag only on success so a lock_timeout miss retries on the next call.
+    if _runtime_ensure_disabled() or ensure_columns(db, "call_library_reports", [("call_title_override", "TEXT")]):
+        _call_title_override_column_ensured = True
 
 
 def _ensure_call_media_columns(db: Session) -> None:
@@ -85,11 +85,11 @@ def _ensure_call_media_columns(db: Session) -> None:
     global _call_media_columns_ensured
     if _call_media_columns_ensured:
         return
-    if not _runtime_ensure_disabled():
-        ensure_columns(
+    # Set the flag only on success so a lock_timeout miss retries on the next call.
+    if _runtime_ensure_disabled() or ensure_columns(
             db, "call_library_reports", [("share_url", "TEXT"), ("video_url", "TEXT")]
-        )
-    _call_media_columns_ensured = True
+        ):
+        _call_media_columns_ensured = True
 
 
 def _ensure_call_deal_columns(db: Session) -> None:
@@ -97,8 +97,8 @@ def _ensure_call_deal_columns(db: Session) -> None:
     global _call_deal_columns_ensured
     if _call_deal_columns_ensured:
         return
-    if not _runtime_ensure_disabled():
-        ensure_columns(
+    # Set the flag only on success so a lock_timeout miss retries on the next call.
+    if _runtime_ensure_disabled() or ensure_columns(
             db,
             "call_library_reports",
             [
@@ -107,8 +107,8 @@ def _ensure_call_deal_columns(db: Session) -> None:
                 ("deal_currency", "VARCHAR(8)"),
                 ("deal_billing", "VARCHAR(32)"),
             ],
-        )
-    _call_deal_columns_ensured = True
+        ):
+        _call_deal_columns_ensured = True
 
 
 def _ensure_fathom_meeting_title_column(db: Session) -> None:
@@ -116,9 +116,9 @@ def _ensure_fathom_meeting_title_column(db: Session) -> None:
     global _fathom_meeting_title_column_ensured
     if _fathom_meeting_title_column_ensured:
         return
-    if not _runtime_ensure_disabled():
-        ensure_columns(db, "fathom_call_records", [("meeting_title", "TEXT")])
-    _fathom_meeting_title_column_ensured = True
+    # Set the flag only on success so a lock_timeout miss retries on the next call.
+    if _runtime_ensure_disabled() or ensure_columns(db, "fathom_call_records", [("meeting_title", "TEXT")]):
+        _fathom_meeting_title_column_ensured = True
 
 
 def _ensure_call_analysis_kind_column(db: Session) -> None:
@@ -126,9 +126,9 @@ def _ensure_call_analysis_kind_column(db: Session) -> None:
     global _call_analysis_kind_column_ensured
     if _call_analysis_kind_column_ensured:
         return
-    if not _runtime_ensure_disabled():
-        ensure_columns(db, "call_library_reports", [("analysis_kind", "VARCHAR(16)")])
-    _call_analysis_kind_column_ensured = True
+    # Set the flag only on success so a lock_timeout miss retries on the next call.
+    if _runtime_ensure_disabled() or ensure_columns(db, "call_library_reports", [("analysis_kind", "VARCHAR(16)")]):
+        _call_analysis_kind_column_ensured = True
 
 
 def _stored_analysis_kind(row: CallLibraryReport) -> Optional[str]:

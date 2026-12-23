@@ -61,17 +61,18 @@ def ensure_funnel_lead_notifications_schema(db: Session) -> bool:
         FunnelLeadNotification.__table__.create(db.bind, checkfirst=True)
         # Catalog-checked: organizations is read on every request, so an
         # unconditional ALTER here would park auth behind an ACCESS EXCLUSIVE lock.
-        from app.db.runtime_schema import ensure_columns
+        from app.db.runtime_schema import ensure_columns, ensure_index
 
         if not ensure_columns(db, "organizations", [("notification_settings", "JSONB")]):
             raise RuntimeError("organizations.notification_settings missing")
-        db.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_funnel_lead_notifications_unsent_org_created "
-                "ON funnel_lead_notifications (org_id, created_at) "
-                "WHERE sent_at IS NULL"
-            )
-        )
+        if not ensure_index(
+            db,
+            "ix_funnel_lead_notifications_unsent_org_created",
+            "CREATE INDEX IF NOT EXISTS ix_funnel_lead_notifications_unsent_org_created "
+            "ON funnel_lead_notifications (org_id, created_at) "
+            "WHERE sent_at IS NULL",
+        ):
+            raise RuntimeError("ix_funnel_lead_notifications_unsent_org_created missing")
         db.commit()
         _SCHEMA_READY = True
         return True
