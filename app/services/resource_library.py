@@ -40,8 +40,15 @@ def ensure_resource_library_table(db: Session) -> None:
             """
         )
     )
-    db.execute(text("CREATE INDEX IF NOT EXISTS ix_org_resource_library_org_id ON org_resource_library (org_id)"))
     db.commit()
+    from app.db.runtime_schema import ensure_index
+
+    # Catalog-checked: CREATE INDEX IF NOT EXISTS takes a SHARE lock before checking.
+    ensure_index(
+        db,
+        "ix_org_resource_library_org_id",
+        "CREATE INDEX IF NOT EXISTS ix_org_resource_library_org_id ON org_resource_library (org_id)",
+    )
 
 
 def _sanitize_tags(tags: Any) -> List[str]:

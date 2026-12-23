@@ -5,7 +5,6 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.models.client import Client, LifecycleState
@@ -436,9 +435,12 @@ def build_funnel_simulator_baselines(
 
 def ensure_funnel_simulator_scenarios_table(db: Session) -> None:
     FunnelSimulatorScenario.__table__.create(db.bind, checkfirst=True)
-    db.execute(
-        text(
-            "CREATE INDEX IF NOT EXISTS ix_funnel_simulator_scenarios_org_id "
-            "ON funnel_simulator_scenarios (org_id)"
-        )
+    from app.db.runtime_schema import ensure_index
+
+    # Catalog-checked: CREATE INDEX IF NOT EXISTS takes a SHARE lock before checking,
+    # and this runs on every funnel-simulator request.
+    ensure_index(
+        db,
+        "ix_funnel_simulator_scenarios_org_id",
+        "CREATE INDEX IF NOT EXISTS ix_funnel_simulator_scenarios_org_id ON funnel_simulator_scenarios (org_id)",
     )
