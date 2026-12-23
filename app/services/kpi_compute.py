@@ -433,6 +433,7 @@ def build_kpi_snapshot(
     for defn in SNAPSHOT_CARD_DEFS:
         key = defn["key"]
         breakdown: Optional[Dict[str, float]] = None
+        parts: Optional[Dict[str, float]] = None
         if key == "total_leads":
             convos = sum(float(d.get("new_conversations") or 0) for d in dicts)
             respondents = sum(float(d.get("respondents") or 0) for d in dicts)
@@ -462,7 +463,7 @@ def build_kpi_snapshot(
             num = sum(float(d.get(num_key) or 0) for d in dicts)
             den = sum(float(d.get(den_key) or 0) for d in dicts)
             value = safe_pct(num, den)
-            breakdown = {"numerator": num, "denominator": den} if den > 0 else None
+            parts = {"numerator": num, "denominator": den} if den > 0 else None
             tier_val = value
         else:
             vals = [float(d[key]) for d in dicts if isinstance(d.get(key), (int, float))]
@@ -480,6 +481,7 @@ def build_kpi_snapshot(
                 aggregation=defn["aggregation"],
                 tier=tier,
                 breakdown=breakdown,
+                parts=parts,
             )
         )
 
