@@ -6,6 +6,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, asc, and_, or_, text, exists
+from bisect import bisect_left
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
@@ -190,16 +191,29 @@ def _platform_sales_call_rates(
     by_org: Dict[Any, list] = {}
     for r in rows:
         by_org.setdefault(r.org_id, []).append(r)
+    # Sorted start times per org, so each window slices its rows by bisect instead of
+    # rescanning every platform call (1 + up to 36 windows per /admin/health load).
+    for org_rows in by_org.values():
+        org_rows.sort(key=lambda r: r.start_time)
+    starts = {oid: [r.start_time for r in org_rows] for oid, org_rows in by_org.items()}
     conv = {oid: org_conversion_dates(db, oid) for oid in by_org}
 
     out: List[Dict[str, Any]] = []
     for ws, we in windows:
         booked = taken = closed = 0
         for oid, org_rows in by_org.items():
-            c = sales_call_rate_counts(org_rows, conv[oid], ws, we, now_utc=now_utc)
+            lo = bisect_left(starts[oid], ws)
+            hi = bisect_left(starts[oid], we)
+            if lo == hi:
+                continue
+            c = sales_call_rate_counts(org_rows[lo:hi], conv[oid], ws, we, now_utc=now_utc)
             booked += c["sales_calls_booked"]
             taken += c["sales_calls_taken"]
-            closed += c["closed_count"]
+            # An org's closes only count in a window where it took calls: closes with no
+            # calls behind them (e.g. imported payment history) have no denominator and
+            # would push the platform rate past 100%. Same as the org view, which shows none.
+            if c["sales_calls_taken"]:
+                closed += c["closed_count"]
         out.append(
             {
                 "sales_calls_booked": booked,

@@ -3,6 +3,7 @@
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from app.services.kpi_integration_sync import rate_pct, sales_call_rate_counts
 
@@ -80,6 +81,34 @@ def test_platform_rate_sums_orgs_before_dividing(monkeypatch):
 
     now = T1
     (c,) = admin._platform_sales_call_rates(db, [(T0, T1)], now)
-    assert (c["sales_calls_booked"], c["sales_calls_taken"], c["closed_count"]) == (5, 4, 2)
+    # org_b took no calls, so its close has nothing behind it and is left out of the
+    # platform numerator (else imported payment history could push the rate past 100%).
+    assert (c["sales_calls_booked"], c["sales_calls_taken"], c["closed_count"]) == (5, 4, 1)
     assert c["show_up_rate_pct"] == 80.0  # 4/5, not the mean of 100% and 0%
-    assert c["close_rate_pct"] == 50.0
+    assert c["close_rate_pct"] == 25.0
+
+
+def test_platform_close_rate_cannot_exceed_100_from_closes_without_calls(monkeypatch):
+    from app.api import admin
+    import app.services.kpi_integration_sync as kis
+
+    org_a, org_b = uuid.uuid4(), uuid.uuid4()
+
+    def row(org, day, **kw):
+        r = _call(day, **kw)
+        r.org_id = org
+        return r
+
+    rows = [row(org_a, 1), row(org_b, 40)]  # org_b's only call is after this window
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = rows
+    # org_b has 30 first payments in the window (synced Stripe history) but no calls in it.
+    conv = {
+        org_a: {uuid.uuid4(): date(2026, 12, 2)},
+        org_b: {uuid.uuid4(): date(2026, 12, 3) for _ in range(30)},
+    }
+    monkeypatch.setattr(kis, "org_conversion_dates", lambda _db, oid: conv[oid])
+
+    (c,) = admin._platform_sales_call_rates(db, [(T0, T1)], T1 + timedelta(days=60))
+    assert (c["sales_calls_taken"], c["closed_count"]) == (1, 1)
+    assert c["close_rate_pct"] == 100.0

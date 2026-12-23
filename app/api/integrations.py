@@ -3795,9 +3795,24 @@ def get_calendar_sales_close_rate(
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     try:
         now = datetime.now(timezone.utc)
+        # All time starts at the org's first sales call: closes before any call was on the
+        # calendar (e.g. imported payment history) have no calls taken behind them.
+        first_call = (
+            db.query(func.min(ClientCheckIn.start_time))
+            .filter(
+                ClientCheckIn.org_id == org_id,
+                ClientCheckIn.is_sales_call.is_(True),
+                ClientCheckIn.cancelled.is_(False),
+            )
+            .scalar()
+        )
+        if first_call is None:
+            return _CLOSE_RATE_EMPTY
+        if first_call.tzinfo is None:
+            first_call = first_call.replace(tzinfo=timezone.utc)
         conv = org_conversion_dates(db, org_id)
         all_time = compute_sales_call_rates_for_window(
-            db, org_id, datetime(2000, 1, 1, tzinfo=timezone.utc), now, now_utc=now, conversion_dates=conv
+            db, org_id, first_call, now, now_utc=now, conversion_dates=conv
         )
         last_30d = compute_sales_call_rates_for_window(
             db, org_id, now - timedelta(days=30), now, now_utc=now, conversion_dates=conv
@@ -3833,7 +3848,10 @@ def get_platform_calendar_sales_close_rate(
         return {"all_time": _close_rate_rollup(all_time), "last_30d": _close_rate_rollup(last_30d)}
     except Exception:
         logger.exception("[CALENDAR SALES] Could not compute platform close rate")
-        return _CLOSE_RATE_EMPTY
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not compute platform close rate",
+        )
 
 
 @router.patch("/calendar/bookings/sales")
