@@ -1,6 +1,6 @@
 """
 MCP tools for the Sales Data tab (sales dashboard, call audits), the rest of the Marketing
-Intel tab (Meta Ads drill-downs, Content Engine survey + transcript analyses) and funnel
+Intel tab (Meta Ads drill-downs, Content Engine transcript analyses) and funnel
 snapshots (read, model, save).
 
 server.py registers GROWTH_TOOLS and routes calls to run_growth_tool(). Reads wrap the same

@@ -1060,8 +1060,8 @@ from app.mcp.extra_tools import (  # noqa: E402  (after TOOLS so extra_tools can
 
 TOOLS.extend(EXTRA_TOOLS)
 
-# Sales Data (sales dashboard, call audits), Meta Ads drill-downs, Content Engine survey and
-# funnel snapshots (read + model + gated save).
+# Sales Data (sales dashboard, call audits), Meta Ads drill-downs, Content Engine transcript analyses
+# and funnel snapshots (read + model + gated save).
 from app.mcp.growth_tools import (  # noqa: E402
     GROWTH_TOOL_NAMES,
     GROWTH_TOOLS,

@@ -183,8 +183,8 @@ EXTRA_TOOLS: List[dict] = [
         "that week's posts, organic new clients and their first-30-day cash. Plus posts/views per "
         "client, cash per 1K views, the posts-per-week target (coach, the org's usual pace, or a "
         "starter target for new accounts), weeks on target, average clients after on-target vs "
-        "off-target weeks, the best-matching delay between posting and clients, and onboarding-"
-        "survey evidence. This is association, not proof: say 'linked with', never 'caused'. "
+        "off-target weeks and the best-matching delay between posting and clients. This is "
+        "association, not proof: say 'linked with', never 'caused'. "
         "Null comparison/lag fields mean not enough data yet.",
         {
             "days": {"type": "integer", "default": 180, "minimum": 28, "maximum": 365},
