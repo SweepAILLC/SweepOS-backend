@@ -212,6 +212,22 @@ def _platform_sales_call_rates(
     return out
 
 
+def _utc_month_start(dt: datetime) -> datetime:
+    """UTC-aware instant at start of calendar month for dt (naive assumed UTC)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _add_one_calendar_month_first(dt_start: datetime) -> datetime:
+    """dt_start must be UTC-aware first-of-month."""
+    y, m = dt_start.year, dt_start.month
+    if m == 12:
+        return dt_start.replace(year=y + 1, month=1)
+    return dt_start.replace(month=m + 1)
+
+
 def _org_sales_call_rates(
     db: Session,
     org_id: UUID,
