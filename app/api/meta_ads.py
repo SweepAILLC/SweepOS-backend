@@ -538,6 +538,7 @@ class CampaignFunnelLinkIn(BaseModel):
 
 
 _LIVE_CAMPAIGNS_TTL = 300.0
+_LIVE_CAMPAIGNS_ERR_TTL = 60.0
 _live_campaigns_cache: Dict[tuple, tuple] = {}
 
 
@@ -545,7 +546,8 @@ def _live_campaigns_cached(db: Session, org_id: Any, token: Any) -> List[Dict[st
     """Meta's campaign list for the org's ad account, cached briefly per account.
 
     Ends the DB transaction before the network call. A failure returns [] (the synced
-    rows still show) and is not cached, so the next visit retries.
+    rows still show) and is remembered for a minute, so a Meta outage does not make
+    every Ads visit wait out the 30 s Graph timeout again.
     """
     import time
 
@@ -560,6 +562,7 @@ def _live_campaigns_cached(db: Session, org_id: Any, token: Any) -> List[Dict[st
         campaigns = mac.list_campaigns(ad_account_id=token.account_id, token=access_token) or []
     except Exception:
         logger.exception("meta_ads list_funnel_meta_mappings: list_campaigns failed org=%s", org_id)
+        _live_campaigns_cache[key] = (now + _LIVE_CAMPAIGNS_ERR_TTL, [])
         return []
     _live_campaigns_cache[key] = (now + _LIVE_CAMPAIGNS_TTL, campaigns)
     return campaigns
