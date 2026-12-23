@@ -27,7 +27,7 @@ def test_rate_cards_use_ratio_of_totals():
     snap = build_kpi_snapshot(rows, range_start=date(2026, 9, 1), range_end=date(2026, 9, 2))
 
     booking = _card(snap, "convo_to_booking_pct")
-    assert booking.value == round(3 / 21 * 100, 2)  # 14.29, not (10 + 100) / 2 = 55
+    assert booking.value == 14.3  # 3 / 21, not (10 + 100) / 2 = 55
     assert booking.aggregation == "ratio"
     assert booking.breakdown is None  # breakdown stays the Total Leads parts list
     assert booking.parts == {"numerator": 3, "denominator": 21}
@@ -36,7 +36,7 @@ def test_rate_cards_use_ratio_of_totals():
     assert reply.value == 21.0  # 21 replies / 100 sent
     assert reply.parts == {"numerator": 21, "denominator": 100}
 
-    assert _card(snap, "show_up_pct").value == round(2 / 3 * 100, 2)
+    assert _card(snap, "show_up_pct").value == 66.7
     assert _card(snap, "closing_rate_pct").value == 50.0
 
 

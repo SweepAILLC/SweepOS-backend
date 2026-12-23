@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, asc, and_, or_, text, exists
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from app.core.consulting import CONSULTING_TIER_VALUES, normalize_consulting_tier
@@ -149,88 +149,67 @@ def _sales_calls_booked_count(
     return q.scalar() or 0
 
 
-def _global_show_up_rate_pct(
+def _platform_sales_call_rates(
     db: Session,
-    period_start: datetime,
-    period_end: datetime,
+    windows: List[Tuple[datetime, datetime]],
     now_utc: datetime,
-) -> Optional[float]:
-    """Past sales-call check-ins in window: attended / scheduled (non-cancelled, sales calls only)."""
-    q = db.query(ClientCheckIn).filter(
-        ClientCheckIn.is_sales_call == True,  # noqa: E712
-        ClientCheckIn.cancelled == False,  # noqa: E712
-        ClientCheckIn.provider.in_(["calcom", "calendly"]),
-        ClientCheckIn.start_time >= period_start,
-        ClientCheckIn.start_time < period_end,
-        ClientCheckIn.start_time < now_utc,
-    )
-    rows = q.all()
-    if not rows:
-        return None
-    attended = sum(1 for c in rows if not getattr(c, "no_show", False))
-    total = len(rows)
-    return round((attended / total) * 100.0, 1) if total else None
+) -> List[Dict[str, Any]]:
+    """
+    Platform-wide show-up / close rate per window: the same formula as every org view
+    (kpi_integration_sync.sales_call_rate_counts), summed across orgs, so the platform
+    rate is total taken / total booked and total closed / total taken.
 
+    One query loads the sales calls for all windows; conversion dates are resolved once per
+    org that has sales calls in range (orgs without calls have no close-rate denominator).
+    """
+    from app.services.kpi_integration_sync import org_conversion_dates, rate_pct, sales_call_rate_counts
 
-def _global_close_rate_pct(
-    db: Session,
-    period_start: datetime,
-    period_end: datetime,
-    now_utc: datetime,
-) -> Optional[float]:
-    """Sales calls: share with client having at least one succeeded Stripe payment (matches org calendar endpoint)."""
-    has_succeeded_payment = exists().where(
-        and_(
-            StripePayment.client_id == ClientCheckIn.client_id,
-            StripePayment.org_id == ClientCheckIn.org_id,
-            StripePayment.status == "succeeded",
+    if not windows:
+        return []
+    grid_start = min(ws for ws, _ in windows)
+    rows = (
+        db.query(
+            ClientCheckIn.id,
+            ClientCheckIn.org_id,
+            ClientCheckIn.provider,
+            ClientCheckIn.event_id,
+            ClientCheckIn.start_time,
+            ClientCheckIn.completed,
+            ClientCheckIn.no_show,
+            ClientCheckIn.cancelled,
+            ClientCheckIn.is_sales_call,
         )
-    )
-    base = (
-        db.query(func.count(ClientCheckIn.id))
         .filter(
-            ClientCheckIn.is_sales_call == True,
-            ClientCheckIn.cancelled == False,
-            ClientCheckIn.provider.in_(["calcom", "calendly"]),
-            ClientCheckIn.start_time >= period_start,
-            ClientCheckIn.start_time < period_end,
+            ClientCheckIn.is_sales_call == True,  # noqa: E712
+            ClientCheckIn.cancelled == False,  # noqa: E712
+            ClientCheckIn.start_time >= grid_start,
             ClientCheckIn.start_time < now_utc,
         )
+        .all()
     )
-    total = base.scalar() or 0
-    if not total:
-        return None
-    closed = (
-        db.query(func.count(ClientCheckIn.id))
-        .filter(
-            ClientCheckIn.is_sales_call == True,
-            ClientCheckIn.cancelled == False,
-            ClientCheckIn.provider.in_(["calcom", "calendly"]),
-            ClientCheckIn.start_time >= period_start,
-            ClientCheckIn.start_time < period_end,
-            ClientCheckIn.start_time < now_utc,
+    by_org: Dict[Any, list] = {}
+    for r in rows:
+        by_org.setdefault(r.org_id, []).append(r)
+    conv = {oid: org_conversion_dates(db, oid) for oid in by_org}
+
+    out: List[Dict[str, Any]] = []
+    for ws, we in windows:
+        booked = taken = closed = 0
+        for oid, org_rows in by_org.items():
+            c = sales_call_rate_counts(org_rows, conv[oid], ws, we, now_utc=now_utc)
+            booked += c["sales_calls_booked"]
+            taken += c["sales_calls_taken"]
+            closed += c["closed_count"]
+        out.append(
+            {
+                "sales_calls_booked": booked,
+                "sales_calls_taken": taken,
+                "closed_count": closed,
+                "show_up_rate_pct": rate_pct(taken, booked),
+                "close_rate_pct": rate_pct(closed, taken),
+            }
         )
-        .filter(has_succeeded_payment)
-        .scalar()
-        or 0
-    )
-    return round((closed / total) * 100.0, 1)
-
-
-def _utc_month_start(dt: datetime) -> datetime:
-    """UTC-aware instant at start of calendar month for dt (naive assumed UTC)."""
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    dt = dt.astimezone(timezone.utc)
-    return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-
-def _add_one_calendar_month_first(dt_start: datetime) -> datetime:
-    """dt_start must be UTC-aware first-of-month."""
-    y, m = dt_start.year, dt_start.month
-    if m == 12:
-        return dt_start.replace(year=y + 1, month=1)
-    return dt_start.replace(month=m + 1)
+    return out
 
 
 def _org_sales_call_rates(
@@ -1079,8 +1058,6 @@ def get_global_health(
         or 0
     )
 
-    show_up_rate_last_30d_pct = _global_show_up_rate_pct(db, thirty_utc, now_utc, now_utc)
-    close_rate_last_30d_pct = _global_close_rate_pct(db, thirty_utc, now_utc, now_utc)
 
     # Calendar months since first org onboarding (cap 36 months): monthly show-up, close rate, Stripe post-onboarding
     health_trend_periods: List[HealthTrendPeriod] = []
@@ -1088,7 +1065,7 @@ def get_global_health(
     grid_start = _month_series_global_start(db, now_utc, MAX_HEALTH_MONTHS)
     # Sales calls across the whole grid in one narrow query (was four queries per month).
     grid_calls = (
-        db.query(ClientCheckIn.start_time, ClientCheckIn.provider, ClientCheckIn.no_show, ClientCheckIn.client_id, ClientCheckIn.org_id)
+        db.query(ClientCheckIn.start_time)
         .filter(
             ClientCheckIn.is_sales_call == True,  # noqa: E712
             ClientCheckIn.cancelled == False,  # noqa: E712
@@ -1096,12 +1073,16 @@ def get_global_health(
         )
         .all()
     )
-    paid_client_keys = {
-        (cid, oid)
-        for cid, oid in db.query(StripePayment.client_id, StripePayment.org_id)
-        .filter(StripePayment.status == "succeeded", StripePayment.client_id.isnot(None))
-        .distinct()
-    }
+    # Show-up / close: the shared org formula summed across orgs, for the 30d tiles and each month.
+    month_windows: List[Tuple[datetime, datetime]] = []
+    _mc = grid_start
+    while _mc <= now_utc:
+        month_windows.append((_mc, min(_add_one_calendar_month_first(_mc), now_utc)))
+        _mc = _add_one_calendar_month_first(_mc)
+    _platform_rates = _platform_sales_call_rates(db, [(thirty_utc, now_utc)] + month_windows, now_utc)
+    show_up_rate_last_30d_pct = _platform_rates[0]["show_up_rate_pct"]
+    close_rate_last_30d_pct = _platform_rates[0]["close_rate_pct"]
+    month_rates = iter(_platform_rates[1:])
     month_cursor = grid_start
     while month_cursor <= now_utc:
         month_end_exclusive = min(_add_one_calendar_month_first(month_cursor), now_utc)
@@ -1114,12 +1095,8 @@ def get_global_health(
 
         in_month = [c for c in grid_calls if month_cursor <= c.start_time < month_end_exclusive]
         calls_ct = len(in_month)
-        past = [c for c in in_month if c.provider in ("calcom", "calendly") and c.start_time < now_utc]
-        if past:
-            sup = round(sum(1 for c in past if not c.no_show) / len(past) * 100.0, 1)
-            cr = round(sum(1 for c in past if (c.client_id, c.org_id) in paid_client_keys) / len(past) * 100.0, 1)
-        else:
-            sup = cr = None
+        _m = next(month_rates)
+        sup, cr = _m["show_up_rate_pct"], _m["close_rate_pct"]
 
         cum_clients = (
             db.query(func.count(Client.id)).filter(Client.created_at < pe_naive_exclusive).scalar() or 0
@@ -2526,11 +2503,8 @@ def admin_get_kpi_entries(
             "closes": e.closes,
             "cash_collected": float(e.cash_collected) if e.cash_collected is not None else None,
             "closing_rate_pct": _rate(e.closes, e.calls_taken),
-            "show_up_pct": _rate(
-                (e.calls_taken or 0),
-                (e.calls_booked or 0),
-            ),
-            "convo_to_booking_pct": _rate(e.calls_booked, e.outreach_sent),
+            "show_up_pct": _rate(e.calls_taken, e.calls_booked),
+            "convo_to_booking_pct": _rate(e.calls_booked, e.respondents),
         }
         for e in entries
     ]

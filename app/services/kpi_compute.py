@@ -462,7 +462,8 @@ def build_kpi_snapshot(
             num_key, den_key = _SNAPSHOT_RATE_PARTS[key]
             num = sum(float(d.get(num_key) or 0) for d in dicts)
             den = sum(float(d.get(den_key) or 0) for d in dicts)
-            value = safe_pct(num, den)
+            # Same one-decimal rounding as the calendar engine (kpi_integration_sync.rate_pct).
+            value = round(num / den * 100.0, 1) if den else None
             parts = {"numerator": num, "denominator": den} if den > 0 else None
             tier_val = value
         else:
