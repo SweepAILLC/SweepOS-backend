@@ -2,6 +2,8 @@
 flows through org theme aggregation as a separately-queryable kind. See
 docs/prd/content-generation-signal-upgrades/ISSUES.md issues 5-6."""
 import uuid
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -35,6 +37,15 @@ class TestClipKindNormalization:
 
 
 class TestQuestionThemeAggregation:
+    @pytest.fixture(autouse=True)
+    def _schema_already_ensured(self, monkeypatch):
+        # The fake DBs here can't answer the schema guard's catalog queries, and the
+        # guard now raises instead of silently passing. These tests cover theme
+        # aggregation, not the guard (see test_runtime_schema_postgres.py).
+        from app.services import org_sales_theme_service
+
+        monkeypatch.setattr(org_sales_theme_service, "_TABLES_ENSURED", True)
+
     def test_three_distinct_clients_with_question_clips_validate_separately_from_objection(self):
         db = _FakeThemeDb()
         org_id = uuid.uuid4()
