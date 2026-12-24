@@ -2,6 +2,8 @@
 existing ClientCallInsight pool (source="check_in"), and the win-weighted validation tier.
 See docs/prd/content-generation-signal-upgrades/ISSUES.md issues 2-3."""
 import uuid
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -11,6 +13,16 @@ from app.services.org_sales_theme_service import (
     record_from_completed_call_library_report,
     record_from_completed_insight,
 )
+
+
+@pytest.fixture(autouse=True)
+def _schema_already_ensured(monkeypatch):
+    # _FakeThemeDb can't answer the schema guard's catalog queries, and the guard now
+    # raises instead of silently passing. These tests cover theme recording, not the
+    # guard (see test_runtime_schema_postgres.py).
+    from app.services import org_sales_theme_service
+
+    monkeypatch.setattr(org_sales_theme_service, "_TABLES_ENSURED", True)
 
 
 class _FakeThemeQuery:

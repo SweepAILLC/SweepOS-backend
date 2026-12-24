@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.db.runtime_schema import ensure_columns, ensure_index
 from app.core.config import settings
 from app.models.call_library_report import CallLibraryReport
 from app.models.client_call_insight import ClientCallInsight
@@ -74,27 +75,30 @@ def ensure_org_sales_content_themes_table(db: Session) -> None:
         # Pre-existing deployments created the table before source/closed_won_count existed —
         # add them idempotently and swap the old (org_id, theme_key) constraint for the new
         # source-aware one so sales_call and check_in rows for the same theme_key don't collide.
+        # Catalog-checked so an existing table takes no ACCESS EXCLUSIVE lock.
+        if not ensure_columns(
+            db,
+            "org_sales_content_themes",
+            [
+                ("source", "VARCHAR(16) NOT NULL DEFAULT 'check_in'"),
+                ("closed_won_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("kind", "VARCHAR(16)"),
+            ],
+        ):
+            raise RuntimeError("org_sales_content_themes columns missing (schema guard failed)")
         db.execute(
             text(
-                "ALTER TABLE org_sales_content_themes "
-                "ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'check_in'"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes "
-                "ADD COLUMN IF NOT EXISTS closed_won_count INTEGER NOT NULL DEFAULT 0"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes ADD COLUMN IF NOT EXISTS kind VARCHAR(16)"
-            )
-        )
-        db.execute(
-            text(
-                "ALTER TABLE org_sales_content_themes "
-                "DROP CONSTRAINT IF EXISTS uq_org_sales_content_theme_org_key"
+                """
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'uq_org_sales_content_theme_org_key'
+                ) THEN
+                    ALTER TABLE org_sales_content_themes
+                    DROP CONSTRAINT uq_org_sales_content_theme_org_key;
+                END IF;
+            END $$;
+            """
             )
         )
         # Postgres has no "ADD CONSTRAINT IF NOT EXISTS" — CREATE TABLE already added this
@@ -115,16 +119,19 @@ def ensure_org_sales_content_themes_table(db: Session) -> None:
             """
             )
         )
-        db.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_org_sales_content_themes_org_id ON org_sales_content_themes (org_id)"
-            )
-        )
-        db.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_org_sales_content_themes_org_last_seen ON org_sales_content_themes (org_id, last_seen_at)"
-            )
-        )
+        # Catalog-checked: CREATE INDEX IF NOT EXISTS takes a SHARE lock before checking.
+        for name, ddl in (
+            (
+                "ix_org_sales_content_themes_org_id",
+                "CREATE INDEX IF NOT EXISTS ix_org_sales_content_themes_org_id ON org_sales_content_themes (org_id)",
+            ),
+            (
+                "ix_org_sales_content_themes_org_last_seen",
+                "CREATE INDEX IF NOT EXISTS ix_org_sales_content_themes_org_last_seen ON org_sales_content_themes (org_id, last_seen_at)",
+            ),
+        ):
+            if not ensure_index(db, name, ddl):
+                raise RuntimeError(f"index {name} missing (schema guard failed)")
         db.commit()
     except Exception as e:
         db.rollback()

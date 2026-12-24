@@ -1094,35 +1094,35 @@ def _ensure_client_check_ins_table(db: Session) -> None:
         db.rollback()
         print(f"[CHECKIN SYNC] ensure client_check_ins create: {e}")
         raise
-    # Add columns from later migrations if missing
-    for col_sql in (
-        "ALTER TABLE client_check_ins ADD COLUMN IF NOT EXISTS no_show BOOLEAN NOT NULL DEFAULT false",
-        "ALTER TABLE client_check_ins ADD COLUMN IF NOT EXISTS is_sales_call BOOLEAN NOT NULL DEFAULT false",
-        "ALTER TABLE client_check_ins ADD COLUMN IF NOT EXISTS sale_closed BOOLEAN",
-        # Migration 044: event-type identity for the post-booking automation trigger.
-        "ALTER TABLE client_check_ins ADD COLUMN IF NOT EXISTS event_type_id VARCHAR",
-        "ALTER TABLE client_check_ins ADD COLUMN IF NOT EXISTS event_type_label VARCHAR",
+    # Columns and indexes from later migrations. Catalog-checked: a plain
+    # ALTER ... ADD COLUMN IF NOT EXISTS takes ACCESS EXCLUSIVE even when the column
+    # exists, which parked every client_check_ins read behind an idle transaction.
+    from app.db.runtime_schema import ensure_columns, ensure_index
+
+    ensure_columns(
+        db,
+        "client_check_ins",
+        [
+            ("no_show", "BOOLEAN NOT NULL DEFAULT false"),
+            ("is_sales_call", "BOOLEAN NOT NULL DEFAULT false"),
+            ("sale_closed", "BOOLEAN"),
+            # Migration 044: event-type identity for the post-booking automation trigger.
+            ("event_type_id", "VARCHAR"),
+            ("event_type_label", "VARCHAR"),
+        ],
+    )
+    for idx_name, col in (
+        ("ix_client_check_ins_org_id", "org_id"),
+        ("ix_client_check_ins_client_id", "client_id"),
+        ("ix_client_check_ins_event_id", "event_id"),
+        ("ix_client_check_ins_start_time", "start_time"),
+        ("ix_client_check_ins_attendee_email", "attendee_email"),
     ):
-        try:
-            db.execute(text(col_sql))
-            db.commit()
-        except Exception as alt_e:
-            db.rollback()
-            print(f"[CHECKIN SYNC] ensure client_check_ins column: {alt_e}")
-    # Create indexes if not exist (idempotent)
-    for idx_sql in (
-        "CREATE INDEX IF NOT EXISTS ix_client_check_ins_org_id ON client_check_ins (org_id)",
-        "CREATE INDEX IF NOT EXISTS ix_client_check_ins_client_id ON client_check_ins (client_id)",
-        "CREATE INDEX IF NOT EXISTS ix_client_check_ins_event_id ON client_check_ins (event_id)",
-        "CREATE INDEX IF NOT EXISTS ix_client_check_ins_start_time ON client_check_ins (start_time)",
-        "CREATE INDEX IF NOT EXISTS ix_client_check_ins_attendee_email ON client_check_ins (attendee_email)",
-    ):
-        try:
-            db.execute(text(idx_sql))
-            db.commit()
-        except Exception as idx_e:
-            db.rollback()
-            print(f"[CHECKIN SYNC] ensure client_check_ins index: {idx_e}")
+        ensure_index(
+            db,
+            idx_name,
+            f"CREATE INDEX IF NOT EXISTS {idx_name} ON client_check_ins ({col})",  # ship-gate: ok constant identifiers from the tuple above
+        )
     # Unique constraint (one check-in per event per org) - skip if already exists
     try:
         db.execute(text("""
