@@ -45,6 +45,7 @@ def _query_mock(
 
 def _checkin(client_id, *, start_time, completed, no_show, is_sales_call=True, sale_closed=False):
     return SimpleNamespace(
+        id=uuid.uuid4(),
         client_id=client_id,
         start_time=start_time,
         completed=completed,

@@ -3763,103 +3763,64 @@ def _ensure_calendar_sales_tables(db: Session) -> None:
         raise
 
 
+def _close_rate_rollup(counts: dict) -> dict:
+    """Response block for the close-rate endpoints: closes / calls taken (the shared formula)."""
+    rate = counts.get("close_rate_pct")
+    return {
+        "total_sales_calls": counts.get("sales_calls_taken", 0),
+        "closed_count": counts.get("closed_count", 0),
+        "close_rate_pct": rate if rate is not None else 0,
+    }
+
+
+_CLOSE_RATE_EMPTY = {
+    "all_time": {"total_sales_calls": 0, "closed_count": 0, "close_rate_pct": 0},
+    "last_30d": {"total_sales_calls": 0, "closed_count": 0, "close_rate_pct": 0},
+}
+
+
 @router.get("/calendar/sales-close-rate")
 def get_calendar_sales_close_rate(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Return sales close rates from client check-ins (sales calls taken).
-
-    Closed is derived from client_id + whether the client has at least one succeeded Stripe payment.
-    So 'closed' is derived from payment status, not a stored flag.
-
-    Cancelled check-ins are excluded from both totals and closed counts.
+    Sales close rate for the org: closes / sales calls taken, from the shared engine
+    (kpi_integration_sync.compute_sales_call_rates_for_window), the same number as Home,
+    the owner dashboard and the KPI snapshot. total_sales_calls is the calls taken.
     """
+    from datetime import timezone
+    from app.services.kpi_integration_sync import compute_sales_call_rates_for_window, org_conversion_dates
+
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     try:
-        from datetime import timezone
         now = datetime.now(timezone.utc)
-        start_30d = now - timedelta(days=30)
-
-        # Sales close rate should align with the Past table (Cal.com/Calendly/GHL events),
-        # so exclude "manual" check-ins from the computation.
-        base_filter = (
-            (ClientCheckIn.org_id == org_id) &
-            (ClientCheckIn.is_sales_call == True) &
-            (ClientCheckIn.cancelled == False) &
-            (ClientCheckIn.provider.in_(["calcom", "calendly", "ghl"]))
+        # All time starts at the org's first sales call: closes before any call was on the
+        # calendar (e.g. imported payment history) have no calls taken behind them.
+        first_call = (
+            db.query(func.min(ClientCheckIn.start_time))
+            .filter(
+                ClientCheckIn.org_id == org_id,
+                ClientCheckIn.is_sales_call.is_(True),
+                ClientCheckIn.cancelled.is_(False),
+            )
+            .scalar()
         )
-        # Close-rate should be based on past sales calls (matches the "Past" table).
-        past_filter = base_filter & (ClientCheckIn.start_time < now)
-
-        total_all_time = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(past_filter)
-            .scalar()
-        ) or 0
-        total_last_30d = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(
-                past_filter,
-                ClientCheckIn.start_time >= start_30d
-            )
-            .scalar()
-        ) or 0
-
-        # Closed = sales calls where either:
-        # - operator explicitly marked the call as closed (sale_closed == true), OR
-        # - the client has at least one succeeded Stripe payment.
-        #
-        # This makes the Calendar tab feel responsive: toggling "Sale closed" updates close rate
-        # immediately, while still supporting the "derive from Stripe" behavior when the flag is unset.
-        has_succeeded_payment = exists().where(
-            and_(
-                StripePayment.client_id == ClientCheckIn.client_id,
-                StripePayment.org_id == org_id,
-                StripePayment.status == "succeeded",
-            )
+        if first_call is None:
+            return _CLOSE_RATE_EMPTY
+        if first_call.tzinfo is None:
+            first_call = first_call.replace(tzinfo=timezone.utc)
+        conv = org_conversion_dates(db, org_id)
+        all_time = compute_sales_call_rates_for_window(
+            db, org_id, first_call, now, now_utc=now, conversion_dates=conv
         )
-        is_marked_closed = (getattr(ClientCheckIn, "sale_closed") == True)  # noqa: E712
-
-        closed_all_time = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(
-                past_filter,
-                or_(is_marked_closed, has_succeeded_payment),
-            )
-            .scalar()
-        ) or 0
-        closed_last_30d = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(
-                past_filter,
-                ClientCheckIn.start_time >= start_30d,
-                or_(is_marked_closed, has_succeeded_payment),
-            )
-            .scalar()
-        ) or 0
-
-        close_rate_pct_all_time = round((closed_all_time / total_all_time) * 100) if total_all_time else 0
-        close_rate_pct_last_30d = round((closed_last_30d / total_last_30d) * 100) if total_last_30d else 0
-        return {
-            "all_time": {
-                "total_sales_calls": total_all_time,
-                "closed_count": closed_all_time,
-                "close_rate_pct": close_rate_pct_all_time,
-            },
-            "last_30d": {
-                "total_sales_calls": total_last_30d,
-                "closed_count": closed_last_30d,
-                "close_rate_pct": close_rate_pct_last_30d,
-            },
-        }
-    except Exception as e:
-        print(f"[CALENDAR SALES] Could not compute close rate: {e}")
-        return {
-            "all_time": {"total_sales_calls": 0, "closed_count": 0, "close_rate_pct": 0},
-            "last_30d": {"total_sales_calls": 0, "closed_count": 0, "close_rate_pct": 0},
-        }
+        last_30d = compute_sales_call_rates_for_window(
+            db, org_id, now - timedelta(days=30), now, now_utc=now, conversion_dates=conv
+        )
+        return {"all_time": _close_rate_rollup(all_time), "last_30d": _close_rate_rollup(last_30d)}
+    except Exception:
+        logger.exception("[CALENDAR SALES] Could not compute close rate")
+        return _CLOSE_RATE_EMPTY
 
 
 @router.get("/calendar/platform-sales-close-rate")
@@ -3868,87 +3829,29 @@ def get_platform_calendar_sales_close_rate(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Platform-wide rollup of the same sales close-rate logic as GET /calendar/sales-close-rate
-    (each org's Calendar tab). Weighted across all workspaces: total closed / total past sales calls.
-
-    Admin-only. Used by the owner Health tab KPI so it matches calendar definitions (sale_closed or
-    succeeded Stripe on the same org + client).
+    Platform-wide close rate: the shared org formula summed across workspaces
+    (total closes / total calls taken). Admin-only; same numbers as GET /admin/health.
     """
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Platform calendar close rate is only available to administrators",
         )
+    from datetime import timezone
+    from app.api import admin as admin_api
+
     try:
-        from datetime import timezone
-
         now = datetime.now(timezone.utc)
-        start_30d = now - timedelta(days=30)
-
-        base_filter = (
-            (ClientCheckIn.is_sales_call == True)  # noqa: E712
-            & (ClientCheckIn.cancelled == False)  # noqa: E712
-            & (ClientCheckIn.provider.in_(["calcom", "calendly", "ghl"]))
+        all_time, last_30d = admin_api._platform_sales_call_rates(
+            db, [(datetime(2000, 1, 1, tzinfo=timezone.utc), now), (now - timedelta(days=30), now)], now
         )
-        past_filter = base_filter & (ClientCheckIn.start_time < now)
-
-        total_all_time = (
-            db.query(func.count(ClientCheckIn.id)).filter(past_filter).scalar()
-        ) or 0
-        total_last_30d = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(past_filter, ClientCheckIn.start_time >= start_30d)
-            .scalar()
-        ) or 0
-
-        has_succeeded_payment = exists().where(
-            and_(
-                StripePayment.client_id == ClientCheckIn.client_id,
-                StripePayment.org_id == ClientCheckIn.org_id,
-                StripePayment.status == "succeeded",
-            )
-        )
-        is_marked_closed = getattr(ClientCheckIn, "sale_closed") == True  # noqa: E712
-
-        closed_all_time = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(past_filter, or_(is_marked_closed, has_succeeded_payment))
-            .scalar()
-        ) or 0
-        closed_last_30d = (
-            db.query(func.count(ClientCheckIn.id))
-            .filter(
-                past_filter,
-                ClientCheckIn.start_time >= start_30d,
-                or_(is_marked_closed, has_succeeded_payment),
-            )
-            .scalar()
-        ) or 0
-
-        close_rate_pct_all_time = (
-            round((closed_all_time / total_all_time) * 100) if total_all_time else 0
-        )
-        close_rate_pct_last_30d = (
-            round((closed_last_30d / total_last_30d) * 100) if total_last_30d else 0
-        )
-        return {
-            "all_time": {
-                "total_sales_calls": total_all_time,
-                "closed_count": closed_all_time,
-                "close_rate_pct": close_rate_pct_all_time,
-            },
-            "last_30d": {
-                "total_sales_calls": total_last_30d,
-                "closed_count": closed_last_30d,
-                "close_rate_pct": close_rate_pct_last_30d,
-            },
-        }
-    except Exception as e:
-        print(f"[CALENDAR SALES] Platform close rate failed: {e}")
+        return {"all_time": _close_rate_rollup(all_time), "last_30d": _close_rate_rollup(last_30d)}
+    except Exception:
+        logger.exception("[CALENDAR SALES] Could not compute platform close rate")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not compute platform calendar close rate",
-        ) from e
+            detail="Could not compute platform close rate",
+        )
 
 
 @router.patch("/calendar/bookings/sales")

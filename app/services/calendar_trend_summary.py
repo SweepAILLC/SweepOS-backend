@@ -187,13 +187,3 @@ def compute_calendar_trend_summary(
         "attendance_eligible_past": rates["sales_calls_booked"],
         "showed_up_count": rates["sales_calls_taken"],
     }
-
-
-def show_up_rate_for_period(
-    rows: list[ClientCheckIn],
-) -> Optional[float]:
-    """Past sales-call rows only: attended = not no_show."""
-    if not rows:
-        return None
-    attended = sum(1 for c in rows if not getattr(c, "no_show", False))
-    return round((attended / len(rows)) * 100.0, 1)

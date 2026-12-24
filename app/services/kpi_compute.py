@@ -377,12 +377,22 @@ SNAPSHOT_CARD_DEFS = (
     {"key": "calls_booked_activity", "label": "Calls Booked (Activity)", "kind": "int", "aggregation": "sum", "tier_metric": None},
     {"key": "calls_taken", "label": "Sales Calls Taken", "kind": "int", "aggregation": "sum", "tier_metric": None},
     {"key": "closes", "label": "Closes", "kind": "int", "aggregation": "sum", "tier_metric": None},
-    {"key": "convo_to_booking_pct", "label": "Convo→Book", "kind": "pct", "aggregation": "avg", "tier_metric": "convo_to_booking_pct"},
-    {"key": "outreach_reply_pct", "label": "Reply %", "kind": "pct", "aggregation": "avg", "tier_metric": "outreach_reply_pct"},
-    {"key": "show_up_pct", "label": "Show-up %", "kind": "pct", "aggregation": "avg", "tier_metric": "show_up_pct"},
-    {"key": "closing_rate_pct", "label": "Close %", "kind": "pct", "aggregation": "avg", "tier_metric": "closing_rate_pct"},
+    # Rates are the window's own ratio (total numerator / total denominator), the same math as
+    # the Organic rate tiles. A mean of daily rates let a 1-reply, 1-booking day count as 100%.
+    {"key": "convo_to_booking_pct", "label": "Convo → Booking %", "kind": "pct", "aggregation": "ratio", "tier_metric": "convo_to_booking_pct"},
+    {"key": "outreach_reply_pct", "label": "Reply Rate", "kind": "pct", "aggregation": "ratio", "tier_metric": "outreach_reply_pct"},
+    {"key": "show_up_pct", "label": "Show-up %", "kind": "pct", "aggregation": "ratio", "tier_metric": "show_up_pct"},
+    {"key": "closing_rate_pct", "label": "Close %", "kind": "pct", "aggregation": "ratio", "tier_metric": "closing_rate_pct"},
     {"key": "cash_collected", "label": "Cash Collected", "kind": "currency", "aggregation": "sum", "tier_metric": None},
 )
+
+# Snapshot rate card -> (numerator field, denominator field); mirrors compute_rates.
+_SNAPSHOT_RATE_PARTS = {
+    "outreach_reply_pct": ("respondents", "outreach_sent"),
+    "convo_to_booking_pct": ("calls_booked", "respondents"),
+    "show_up_pct": ("calls_taken", "calls_booked"),
+    "closing_rate_pct": ("closes", "calls_taken"),
+}
 
 
 def build_kpi_snapshot(
@@ -423,6 +433,7 @@ def build_kpi_snapshot(
     for defn in SNAPSHOT_CARD_DEFS:
         key = defn["key"]
         breakdown: Optional[Dict[str, float]] = None
+        parts: Optional[Dict[str, float]] = None
         if key == "total_leads":
             convos = sum(float(d.get("new_conversations") or 0) for d in dicts)
             respondents = sum(float(d.get("respondents") or 0) for d in dicts)
@@ -447,6 +458,14 @@ def build_kpi_snapshot(
             value = round(total, 2) if any_val else None
             # Tier volume metrics against daily average
             tier_val = (total / n) if any_val and defn.get("tier_metric") else None
+        elif key in _SNAPSHOT_RATE_PARTS:
+            num_key, den_key = _SNAPSHOT_RATE_PARTS[key]
+            num = sum(float(d.get(num_key) or 0) for d in dicts)
+            den = sum(float(d.get(den_key) or 0) for d in dicts)
+            # Same one-decimal rounding as the calendar engine (kpi_integration_sync.rate_pct).
+            value = round(num / den * 100.0, 1) if den else None
+            parts = {"numerator": num, "denominator": den} if den > 0 else None
+            tier_val = value
         else:
             vals = [float(d[key]) for d in dicts if isinstance(d.get(key), (int, float))]
             value = round(sum(vals) / len(vals), 2) if vals else None
@@ -463,6 +482,7 @@ def build_kpi_snapshot(
                 aggregation=defn["aggregation"],
                 tier=tier,
                 breakdown=breakdown,
+                parts=parts,
             )
         )
 
