@@ -514,9 +514,14 @@ def build_sales_dashboard(
     # With a closer filter they cover that closer's calls when the closer is a linked user.
     from app.services.sales_call_form import closer_form_summary
 
-    out["closer_forms"] = closer_form_summary(
-        db, org_id, lo, hi, closer_user_id=match["rep_user_id"] if match else None
-    )
+    if want and not (match and match["rep_user_id"]):
+        # The filtered closer isn't a linked user: their forms can't be told apart, so show
+        # none rather than the whole org's (same as payment_close).
+        out["closer_forms"] = closer_form_summary(db, org_id, lo, hi, closer_user_id=None, empty=True)
+    else:
+        out["closer_forms"] = closer_form_summary(
+            db, org_id, lo, hi, closer_user_id=match["rep_user_id"] if match else None
+        )
     out["window_days"] = None if window is not None else days
     out["salesperson"] = salesperson or None
     out["salespeople"] = [name for name, _ in salespeople.most_common()]

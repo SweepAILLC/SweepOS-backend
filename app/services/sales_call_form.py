@@ -7,10 +7,14 @@ Two AI reads of the same Fathom call arrive in order, and each fills what it kno
    cash collected and the closer.
 2. The call insight (call_insight_service), which runs right after: the deal context's
    one-sentence real blocker (why_not_closed) becomes the stall point, plus the situation
-   and the next move. Its outcome fills in only when the report had none.
+   and the next move. When the report read the call as not closed, the insight may refine
+   that to "decision pending". Either may arrive first; the report pulls in an insight that
+   is already there, and only the report creates a form, so forms match analyzed sales calls.
 
-A Close Survey for the same call confirms the form (source "close_survey"); after that the
-AI never changes its outcome again, though re-analysis may still refresh the context.
+A Close Survey confirms the form of the call it was filed for: the client's latest sales
+check-in. Often the survey comes before the recording is analyzed; then it creates a form
+with no recording yet, and the report adopts it when that call is analyzed. Once confirmed
+(source "close_survey") the AI never changes the outcome, though it still adds context.
 
 Nothing here writes payments or moves pipeline cards: the auto-close and no-close paths
 already do that. The form is the record dashboards read. Every caller wraps these calls
@@ -23,6 +27,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import exists, or_
 from sqlalchemy.orm import Session
 
 from app.models.client_checkin import ClientCheckIn
@@ -52,6 +57,7 @@ _INSIGHT_CATEGORY_LABEL = {
 }
 _MAX_OBJECTIONS = 5
 _SAME_CALL = timedelta(hours=12)
+_SURVEY_SLACK = timedelta(hours=36)
 
 
 def _utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -142,24 +148,80 @@ def _matching_check_in(db: Session, org_id: uuid.UUID, client_id: Optional[uuid.
     )
 
 
-def _get_or_new(db: Session, org_id: uuid.UUID, rec: FathomCallRecord) -> SalesCallForm:
-    form = (
-        db.query(SalesCallForm)
-        .filter(SalesCallForm.org_id == org_id, SalesCallForm.fathom_call_record_id == rec.id)
+def _form_for_record(db: Session, org_id: uuid.UUID, record_id: uuid.UUID, *, lock: bool = False):
+    q = db.query(SalesCallForm).filter(
+        SalesCallForm.org_id == org_id, SalesCallForm.fathom_call_record_id == record_id
+    )
+    return (q.with_for_update() if lock and _is_postgres(db) else q).first()
+
+
+def _is_postgres(db: Session) -> bool:
+    try:
+        return db.get_bind().dialect.name == "postgresql"
+    except Exception:
+        return False
+
+
+def _waiting_survey_form(db: Session, org_id: uuid.UUID, client_id, when: Optional[datetime], ci):
+    """A Close Survey form for this call that has no recording yet."""
+    if not client_id:
+        return None
+    q = db.query(SalesCallForm).filter(
+        SalesCallForm.org_id == org_id,
+        SalesCallForm.client_id == client_id,
+        SalesCallForm.fathom_call_record_id.is_(None),
+    )
+    if ci is not None:
+        hit = q.filter(SalesCallForm.check_in_id == ci.id).first()
+        if hit is not None:
+            return hit
+    if when is None:
+        return None
+    # A survey with no calendar call to anchor it: within a day and a half of this call.
+    return (
+        q.filter(
+            SalesCallForm.check_in_id.is_(None),
+            SalesCallForm.call_at >= when - _SURVEY_SLACK,
+            SalesCallForm.call_at <= when + _SURVEY_SLACK,
+        )
+        .order_by(SalesCallForm.call_at.desc())
         .first()
     )
+
+
+def _get_or_new(db: Session, org_id: uuid.UUID, rec: FathomCallRecord) -> SalesCallForm:
+    form = _form_for_record(db, org_id, rec.id, lock=True)
+    when = _utc(rec.meeting_at)
+    ci = _matching_check_in(db, org_id, rec.client_id, when)
     if form is None:
-        form = SalesCallForm(id=uuid.uuid4(), org_id=org_id, fathom_call_record_id=rec.id, outcome="not_closed", source="ai")
-        db.add(form)
+        form = _waiting_survey_form(db, org_id, rec.client_id, when, ci)
+        if form is not None:
+            form.fathom_call_record_id = rec.id
+    if form is None:
+        if _is_postgres(db):
+            # The report and the insight can finish at once: let the unique key pick one row.
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            db.execute(
+                pg_insert(SalesCallForm.__table__)
+                .values(
+                    id=uuid.uuid4(), org_id=org_id, fathom_call_record_id=rec.id,
+                    outcome="not_closed", source="ai",
+                    created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+                )
+                .on_conflict_do_nothing(index_elements=["fathom_call_record_id"])
+            )
+            form = _form_for_record(db, org_id, rec.id, lock=True)
+        else:
+            form = SalesCallForm(id=uuid.uuid4(), org_id=org_id, fathom_call_record_id=rec.id, outcome="not_closed", source="ai")
+            db.add(form)
     form.client_id = rec.client_id or form.client_id
-    form.call_at = _utc(rec.meeting_at) or form.call_at
-    if form.check_in_id is None:
-        ci = _matching_check_in(db, org_id, form.client_id, form.call_at)
-        if ci is not None:
-            form.check_in_id = ci.id
-            if form.closer_user_id is None and ci.host_user_id:
-                form.closer_user_id = ci.host_user_id
-    if rec.closer_user_id:
+    form.call_at = when or form.call_at
+    if ci is not None and form.check_in_id is None:
+        form.check_in_id = ci.id
+    if ci is not None and form.closer_user_id is None and ci.host_user_id:
+        form.closer_user_id = ci.host_user_id
+    if rec.closer_user_id and form.source != "close_survey":
         form.closer_user_id = rec.closer_user_id
     return form
 
@@ -211,6 +273,21 @@ def fill_from_call_library_report(
     ctx = report_json.get("call_context") if isinstance(report_json.get("call_context"), dict) else {}
     form.situation = form.situation or _clip(ctx.get("background"), 600)
     db.flush()
+
+    # The call insight may have finished first: add its deal context now.
+    from app.models.client_call_insight import ClientCallInsight
+
+    ins = (
+        db.query(ClientCallInsight.insight_json)
+        .filter(
+            ClientCallInsight.org_id == org_id,
+            ClientCallInsight.fathom_call_record_id == rec.id,
+            ClientCallInsight.status == "complete",
+        )
+        .first()
+    )
+    if ins and isinstance(ins[0], dict):
+        enrich_from_call_insight(db, org_id, rec.id, ins[0])
     return form
 
 
@@ -224,25 +301,17 @@ def enrich_from_call_insight(
     dc = insight_json.get("deal_context") if isinstance(insight_json, dict) else None
     if not isinstance(dc, dict) or dc.get("call_type") not in ("sales_call", "sales_follow_up"):
         return None
-    rec = (
-        db.query(FathomCallRecord)
-        .filter(FathomCallRecord.id == fathom_call_record_id, FathomCallRecord.org_id == org_id)
-        .first()
-    )
-    if rec is None:
+    # Only the sales report creates a form (it decides the call is a sales call); the
+    # report pulls in an insight that finished first.
+    form = _form_for_record(db, org_id, fathom_call_record_id, lock=True)
+    if form is None:
         return None
-    existing = (
-        db.query(SalesCallForm)
-        .filter(SalesCallForm.org_id == org_id, SalesCallForm.fathom_call_record_id == rec.id)
-        .first()
-    )
-    form = existing or _get_or_new(db, org_id, rec)
 
-    insight_outcome = str(dc.get("outcome") or "")
-    if existing is None and form.source != "close_survey":
-        # No sales report for this call: the insight's read is all there is.
-        form.outcome = insight_outcome if insight_outcome in ("closed", "not_closed", "pending_decision") else "not_closed"
-    elif form.source != "close_survey" and form.outcome == "not_closed" and insight_outcome == "pending_decision":
+    if (
+        form.source != "close_survey"
+        and form.outcome == "not_closed"
+        and str(dc.get("outcome") or "") == "pending_decision"
+    ):
         # A concrete decision date was set on the call: more precise than "didn't close".
         form.outcome = "pending_decision"
 
@@ -284,23 +353,49 @@ def confirm_from_close_survey(
     deal_outcome: str,
     entry_day: date,
     closer_user_id: Optional[uuid.UUID] = None,
+    now: Optional[datetime] = None,
 ) -> Optional[SalesCallForm]:
-    """A closer's survey confirms the form of that client's most recent analyzed call
-    (within a week before the entry day). The closer's outcome wins from then on."""
-    end = datetime.combine(entry_day + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
-    form = (
-        db.query(SalesCallForm)
+    """A closer's survey confirms the form of the call it is about: the client's latest
+    sales check-in that has started (the call the survey already stamps). When that call's
+    recording isn't analyzed yet, a form waits for it. From then on the closer's outcome wins."""
+    now = _utc(now) or datetime.now(timezone.utc)
+    ci = (
+        db.query(ClientCheckIn)
         .filter(
-            SalesCallForm.org_id == org_id,
-            SalesCallForm.client_id == client_id,
-            SalesCallForm.call_at >= end - timedelta(days=8),
-            SalesCallForm.call_at < end,
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id == client_id,
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.start_time <= now + timedelta(hours=1),
         )
-        .order_by(SalesCallForm.call_at.desc())
+        .order_by(ClientCheckIn.start_time.desc())
         .first()
     )
+    q = db.query(SalesCallForm).filter(SalesCallForm.org_id == org_id, SalesCallForm.client_id == client_id)
+    form = None
+    if ci is not None:
+        start = _utc(ci.start_time)
+        form = q.filter(SalesCallForm.check_in_id == ci.id).first() or (
+            q.filter(SalesCallForm.call_at >= start - _SAME_CALL, SalesCallForm.call_at <= start + _SAME_CALL)
+            .order_by(SalesCallForm.call_at.desc())
+            .first()
+        )
+        anchor = start
+    else:
+        # No calendar call: the entry day (a local date) is the only anchor.
+        anchor = datetime.combine(entry_day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=12)
+        form = (
+            q.filter(SalesCallForm.call_at >= anchor - _SURVEY_SLACK, SalesCallForm.call_at <= anchor + _SURVEY_SLACK)
+            .order_by(SalesCallForm.call_at.desc())
+            .first()
+        )
     if form is None:
-        return None
+        form = SalesCallForm(
+            id=uuid.uuid4(), org_id=org_id, client_id=client_id, fathom_call_record_id=None,
+            check_in_id=ci.id if ci is not None else None, call_at=anchor, outcome="not_closed",
+        )
+        if ci is not None and ci.host_user_id:
+            form.closer_user_id = ci.host_user_id
+        db.add(form)
     form.source = "close_survey"
     form.outcome = _SURVEY_OUTCOME.get(deal_outcome, form.outcome)
     if form.outcome == "closed":
@@ -324,6 +419,7 @@ def closer_form_summary(
     hi: Optional[datetime],
     *,
     closer_user_id: Optional[str] = None,
+    empty: bool = False,
 ) -> Dict[str, Any]:
     """Roll up the window's closer forms for the Sales Dashboard.
 
@@ -340,7 +436,7 @@ def closer_form_summary(
         q = q.filter(SalesCallForm.call_at < _utc(hi))
     if closer_user_id:
         q = q.filter(SalesCallForm.closer_user_id == uuid.UUID(str(closer_user_id)))
-    forms = q.order_by(SalesCallForm.call_at.desc()).all()
+    forms = [] if empty else q.order_by(SalesCallForm.call_at.desc()).all()
 
     outcomes = {k: 0 for k in OUTCOMES}
     by_stage: Dict[str, int] = {}
@@ -415,6 +511,8 @@ def backfill_sales_call_forms(db: Session, org_id: uuid.UUID, *, limit: int = 50
             CallLibraryReport.org_id == org_id,
             FathomCallRecord.org_id == org_id,
             CallLibraryReport.status == "complete",
+            or_(CallLibraryReport.analysis_kind.is_(None), CallLibraryReport.analysis_kind != "glance"),
+            ~exists().where(SalesCallForm.fathom_call_record_id == CallLibraryReport.fathom_call_record_id),
         )
         .order_by(FathomCallRecord.meeting_at.desc().nullslast())
         .limit(limit * 2)

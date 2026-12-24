@@ -30,7 +30,8 @@ class SalesCallForm(Base):
     fathom_call_record_id = Column(
         UUID(as_uuid=True),
         ForeignKey("fathom_call_records.id", ondelete="CASCADE"),
-        nullable=False,
+        # Null only while a Close Survey's form waits for its call's recording to be analyzed.
+        nullable=True,
         unique=True,
     )
     check_in_id = Column(UUID(as_uuid=True), ForeignKey("client_check_ins.id", ondelete="SET NULL"), nullable=True)

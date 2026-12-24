@@ -147,11 +147,79 @@ def test_close_survey_confirms_and_the_ai_never_overrides_it(db):
     assert form.stall_point is None
 
 
-def test_survey_with_no_analyzed_call_changes_nothing(db):
-    from app.services.sales_call_form import confirm_from_close_survey
+def test_survey_before_analysis_waits_for_the_call_and_leaves_older_forms_alone(db):
+    from app.models.client_checkin import ClientCheckIn
+    from app.models.fathom_call_record import FathomCallRecord
+    from app.services.sales_call_form import confirm_from_close_survey, fill_from_call_library_report
 
-    org, _, client, _, now = _seed(db)
-    assert confirm_from_close_survey(db, org.id, client.id, deal_outcome="no", entry_day=now.date()) is None
+    org, _, client, discovery, now = _seed(db)  # discovery call 2 days ago, analyzed
+    old = fill_from_call_library_report(db, org.id, discovery.id, None, LOST_REPORT)
+    old_stall = old.stall_point
+
+    # Closing call an hour ago (an evening call in US time is already "tomorrow" in UTC).
+    closing_at = now - timedelta(hours=1)
+    db.add(ClientCheckIn(
+        org_id=org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calcom",
+        start_time=closing_at, attendee_email=client.email, is_sales_call=True,
+        completed=True, no_show=False, cancelled=False,
+    ))
+    db.flush()
+    local_day = (now - timedelta(hours=8)).date()
+    waiting = confirm_from_close_survey(db, org.id, client.id, deal_outcome="yes", entry_day=local_day)
+    assert waiting.fathom_call_record_id is None and waiting.outcome == "closed"
+    db.refresh(old)
+    assert old.source == "ai" and old.outcome == "not_closed" and old.stall_point == old_stall
+
+    # The recording is analyzed later; the report adopts the waiting form and keeps the closer's answer.
+    rec = FathomCallRecord(
+        id=uuid.uuid4(), org_id=org.id, client_id=client.id,
+        fathom_recording_id=int(uuid.uuid4().int % 10**9), meeting_at=closing_at, sentiment_status="complete",
+    )
+    db.add(rec)
+    db.flush()
+    form = fill_from_call_library_report(db, org.id, rec.id, None, LOST_REPORT)
+    assert form.id == waiting.id
+    assert form.fathom_call_record_id == rec.id
+    assert form.source == "close_survey" and form.outcome == "closed"
+    assert form.primary_objection == "too_expensive"  # the AI still adds the context
+
+
+def test_insight_first_then_report(db):
+    from app.models.client_call_insight import ClientCallInsight
+    from app.services.sales_call_form import enrich_from_call_insight, fill_from_call_library_report
+
+    org, _, client, rec, _ = _seed(db)
+    assert enrich_from_call_insight(db, org.id, rec.id, INSIGHT) is None  # no form until the report
+    db.add(ClientCallInsight(
+        id=uuid.uuid4(), org_id=org.id, client_id=client.id, fathom_call_record_id=rec.id,
+        insight_json=INSIGHT, status="complete",
+    ))
+    db.flush()
+    form = fill_from_call_library_report(db, org.id, rec.id, None, LOST_REPORT)
+    assert form.outcome == "pending_decision"
+    assert form.stall_point == "Wife controls the budget and wasn't on the call."
+    assert form.next_move.startswith("Send the 60-member case study")
+
+
+def test_report_twice_keeps_one_form(db):
+    from app.models.sales_call_form import SalesCallForm
+    from app.services.sales_call_form import fill_from_call_library_report
+
+    org, _, _, rec, _ = _seed(db)
+    a = fill_from_call_library_report(db, org.id, rec.id, None, LOST_REPORT)
+    b = fill_from_call_library_report(db, org.id, rec.id, None, LOST_REPORT)
+    assert a.id == b.id
+    assert db.query(SalesCallForm).filter(SalesCallForm.org_id == org.id).count() == 1
+
+
+def test_dashboard_closer_filter_never_shows_the_whole_org(db):
+    from app.services.sales_dashboard_service import build_sales_dashboard
+    from app.services.sales_call_form import fill_from_call_library_report
+
+    org, _, _, rec, _ = _seed(db)
+    fill_from_call_library_report(db, org.id, rec.id, None, LOST_REPORT)
+    assert build_sales_dashboard(db, org.id, days=30)["closer_forms"]["total"] == 1
+    assert build_sales_dashboard(db, org.id, days=30, salesperson="Nobody")["closer_forms"]["total"] == 0
 
 
 def test_low_signal_and_non_sales_calls_leave_no_form(db):
@@ -216,3 +284,25 @@ def test_backfill_fills_existing_reports_once(db):
     form = db.query(SalesCallForm).filter(SalesCallForm.org_id == org.id).one()
     assert form.stall_point == "Wife controls the budget and wasn't on the call."
     assert backfill_sales_call_forms(db, org.id) == 0
+
+
+def test_backfill_reaches_older_calls_on_rerun(db):
+    from app.models.call_library_report import CallLibraryReport
+    from app.models.fathom_call_record import FathomCallRecord
+    from app.services.sales_call_form import backfill_sales_call_forms
+
+    org, _, client, _, now = _seed(db)
+    for d in (3, 4, 5):
+        rec = FathomCallRecord(
+            id=uuid.uuid4(), org_id=org.id, client_id=client.id,
+            fathom_recording_id=int(uuid.uuid4().int % 10**9), meeting_at=now - timedelta(days=d),
+            sentiment_status="complete",
+        )
+        db.add(rec)
+        db.flush()
+        db.add(CallLibraryReport(
+            id=uuid.uuid4(), org_id=org.id, fathom_call_record_id=rec.id, status="complete",
+            analysis_kind="sales", report_json=LOST_REPORT,
+        ))
+    db.flush()
+    assert [backfill_sales_call_forms(db, org.id, limit=1) for _ in range(4)] == [1, 1, 1, 0]

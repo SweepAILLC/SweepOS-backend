@@ -29,7 +29,7 @@ def upgrade() -> None:
             "fathom_call_record_id",
             postgresql.UUID(as_uuid=True),
             sa.ForeignKey("fathom_call_records.id", ondelete="CASCADE"),
-            nullable=False,
+            nullable=True,  # null while a Close Survey form waits for its recording
             unique=True,
         ),
         sa.Column("check_in_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("client_check_ins.id", ondelete="SET NULL"), nullable=True),
