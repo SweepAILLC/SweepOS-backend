@@ -253,3 +253,48 @@ def test_apply_overrides_respects_key_filter():
     replaced = sc.apply_overrides(bases, {(wk, "leads"): 9, (wk, "ad_spend"): 25}, keys={"ad_spend"})
     assert bases[wk].leads == 5 and bases[wk].spend == 25.0
     assert replaced == {(wk, "ad_spend"): 10.0}
+
+
+@pytest.mark.parametrize("channel", ["paid", "organic", None])
+@pytest.mark.parametrize("compare", [None, (date(2026, 8, 1), date(2026, 8, 31))])
+def test_reusing_current_values_matches_a_fresh_compute(channel, compare):
+    # The dashboard passes the weekly values it already computed; the scorecard must
+    # come out identical to computing them again, with one fewer pass over the data.
+    weeks = [date(2026, 9, 7), date(2026, 9, 14), date(2026, 9, 21)]
+    bases = {
+        weeks[0]: sc.WeekBase(leads=10, calls_on_calendar=4, live_calls=2, spend=120.0, has_spend_row=True, cash=500.0),
+        weeks[1]: sc.WeekBase(leads=30, calls_on_calendar=4, live_calls=0, spend=80.0, has_spend_row=True),
+        weeks[2]: sc.WeekBase(leads=1, calls_on_calendar=1, live_calls=1),
+    }
+    args = (None, uuid.uuid4(), date(2026, 9, 1), date(2026, 9, 27), channel, None, set())
+    with patch.object(sc, "collect_funnel_facts", return_value=SimpleNamespace()), patch.object(
+        sc,
+        "_week_bases",
+        side_effect=lambda _db, _org, wks, *_a, **_k: {
+            wk: sc.WeekBase(**vars(bases[wk])) if wk in bases else sc.WeekBase(leads=5, live_calls=1)
+            for wk in wks
+        },
+    ):
+        fresh = sc.compute_scorecard(*args, today=date(2026, 9, 24), compare=compare)
+        precomputed = sc.weekly_metric_values(
+            None, args[1], weeks, channel, None, set(), include_ads=channel != "organic"
+        )
+        with patch.object(sc, "weekly_metric_values", wraps=sc.weekly_metric_values) as spy:
+            reused = sc.compute_scorecard(*args, today=date(2026, 9, 24), compare=compare, current_values=precomputed)
+    assert reused == fresh
+    # Only the compare range (if any) is computed; the current range is reused.
+    assert spy.call_count == (1 if compare else 0)
+
+
+def test_current_values_ignored_with_a_campaign_toggle():
+    weeks = [date(2026, 9, 7)]
+    bogus = ({m.key: [999.0] for m in sc.METRICS}, {})
+    with patch.object(sc, "collect_funnel_facts", return_value=SimpleNamespace()), patch.object(
+        sc, "_week_bases", return_value={weeks[0]: sc.WeekBase(leads=3)}
+    ):
+        out = sc.compute_scorecard(
+            None, uuid.uuid4(), date(2026, 9, 1), date(2026, 9, 13), "paid", uuid.uuid4(), set(),
+            today=date(2026, 9, 24), campaign_meta_id="123", current_values=bogus,
+        )
+    rows = {m["key"]: m for m in out["metrics"]}
+    assert rows["leads"]["values"] == [3]
