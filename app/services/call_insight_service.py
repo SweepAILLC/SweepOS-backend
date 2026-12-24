@@ -618,6 +618,17 @@ def run_call_insight_for_fathom_record(
         row.id,
     )
 
+    # Sales calls: add the deal context (real blocker, situation, next move) to the
+    # AI-filled closer form.
+    try:
+        from app.services.sales_call_form import enrich_from_call_insight
+
+        if enrich_from_call_insight(db, org_id, fathom_call_record_id, insight_json):
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning("sales_call_form enrich skipped record=%s: %s", fathom_call_record_id, e)
+
     # A sales call that ended without a sale: "no close" tag + move the lead to Engaged.
     try:
         from app.services.no_close import mark_from_call_insight

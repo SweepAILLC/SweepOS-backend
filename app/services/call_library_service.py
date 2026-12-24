@@ -650,6 +650,21 @@ def generate_and_persist_report(
             except Exception:
                 pass
 
+    if analysis_kind == "sales":
+        # The AI fills the closer form from the report; the call insight below adds the
+        # deal context (real blocker, situation, next move).
+        try:
+            from app.services.sales_call_form import fill_from_call_library_report
+
+            if fill_from_call_library_report(
+                db, org_id, fathom_record_id, library_row.id, report_json,
+                deal_closed=bool(getattr(library_row, "deal_closed", False)),
+            ):
+                db.commit()
+        except Exception as form_err:
+            db.rollback()
+            logger.warning("sales_call_form fill failed record=%s: %s", fathom_record_id, form_err)
+
     # Refresh AI call insights for the primary client now that the call is fully processed.
     if rec.client_id and rec.sentiment_status == "complete":
         try:

@@ -1,0 +1,455 @@
+"""Fill the closer form for a sales call from the AI's analysis of it.
+
+Two AI reads of the same Fathom call arrive in order, and each fills what it knows best:
+
+1. The Call Library sales report (call_library_service): outcome from deal_outcome, the
+   objections with quotes and whether each was handled, the stage the call stalled in,
+   cash collected and the closer.
+2. The call insight (call_insight_service), which runs right after: the deal context's
+   one-sentence real blocker (why_not_closed) becomes the stall point, plus the situation
+   and the next move. Its outcome fills in only when the report had none.
+
+A Close Survey for the same call confirms the form (source "close_survey"); after that the
+AI never changes its outcome again, though re-analysis may still refresh the context.
+
+Nothing here writes payments or moves pipeline cards: the auto-close and no-close paths
+already do that. The form is the record dashboards read. Every caller wraps these calls
+so a failure never breaks report generation or the survey.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy.orm import Session
+
+from app.models.client_checkin import ClientCheckIn
+from app.models.fathom_call_record import FathomCallRecord
+from app.models.sales_call_form import SalesCallForm
+
+logger = logging.getLogger(__name__)
+
+OUTCOMES = ("closed", "verbal_yes", "pending_decision", "not_closed", "no_show")
+OUTCOME_LABELS = {
+    "closed": "Closed",
+    "verbal_yes": "Agreed, not paid yet",
+    "pending_decision": "Decision pending",
+    "not_closed": "Didn't close",
+    "no_show": "No-show",
+}
+# deal_context.objections[].category -> the dashboard's objection labels.
+_INSIGHT_CATEGORY_LABEL = {
+    "price": "too_expensive",
+    "time": "bad_timing",
+    "timing": "bad_timing",
+    "partner_or_spouse": "need_partner",
+    "fit": "wont_work",
+    "trust": "wont_work",
+    "self_doubt": "think_about_it",
+    "other": "other",
+}
+_MAX_OBJECTIONS = 5
+_SAME_CALL = timedelta(hours=12)
+
+
+def _utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _clip(value: Any, n: int) -> Optional[str]:
+    s = str(value or "").strip()
+    return s[:n] if s else None
+
+
+def _report_outcome(report: Dict[str, Any], deal_closed: bool) -> str:
+    deal = report.get("deal_outcome") if isinstance(report.get("deal_outcome"), dict) else {}
+    if deal_closed or bool(deal.get("cash_collected_on_call")):
+        return "closed"
+    if bool(deal.get("verbally_agreed_not_paid")):
+        return "verbal_yes"
+    return "not_closed"
+
+
+def _report_objections(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+    from app.services.sales_dashboard_service import infer_objection_label
+
+    oa = report.get("objection_handling_audit")
+    items = oa.get("objections") if isinstance(oa, dict) else None
+    out: List[Dict[str, Any]] = []
+    for o in items if isinstance(items, list) else []:
+        if not isinstance(o, dict):
+            continue
+        label = infer_objection_label(o.get("objection_label"), o.get("surface_quote"), o.get("quote"), o.get("summary"))
+        out.append(
+            {
+                "label": label,
+                "quote": _clip(o.get("surface_quote") or o.get("quote"), 240),
+                "handled_well": bool(o.get("handled_well")),
+                "summary": _clip(o.get("summary"), 240),
+            }
+        )
+    # Unhandled objections first: they are the ones that cost the deal.
+    out.sort(key=lambda o: o["handled_well"])
+    return out[:_MAX_OBJECTIONS]
+
+
+def _stall_stage(report: Dict[str, Any]) -> Optional[str]:
+    from app.services.sales_dashboard_service import _score
+
+    scores = [
+        (s, k)
+        for s, k in (
+            (_score(report.get("discovery_audit"), "discovery_score"), "discovery"),
+            (_score(report.get("pitching_audit"), "pitch_score"), "pitch"),
+            (_score(report.get("objection_handling_audit"), "objection_score"), "objections"),
+        )
+        if s is not None
+    ]
+    return min(scores)[1] if scores else None
+
+
+def _report_stall_point(objections: List[Dict[str, Any]], report: Dict[str, Any]) -> Optional[str]:
+    """Fallback stall point until the call insight's why_not_closed arrives."""
+    for o in objections:
+        if not o["handled_well"] and (o.get("summary") or o.get("quote")):
+            return _clip(o.get("summary") or o.get("quote"), 400)
+    for w in report.get("weaknesses") or []:
+        if isinstance(w, dict) and (w.get("title") or w.get("detail")):
+            return _clip(w.get("detail") or w.get("title"), 400)
+        if isinstance(w, str) and w.strip():
+            return _clip(w, 400)
+    return None
+
+
+def _matching_check_in(db: Session, org_id: uuid.UUID, client_id: Optional[uuid.UUID], when: Optional[datetime]):
+    if not client_id or when is None:
+        return None
+    return (
+        db.query(ClientCheckIn)
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.client_id == client_id,
+            ClientCheckIn.is_sales_call.is_(True),
+            ClientCheckIn.start_time >= when - _SAME_CALL,
+            ClientCheckIn.start_time <= when + _SAME_CALL,
+        )
+        .order_by(ClientCheckIn.start_time.desc())
+        .first()
+    )
+
+
+def _get_or_new(db: Session, org_id: uuid.UUID, rec: FathomCallRecord) -> SalesCallForm:
+    form = (
+        db.query(SalesCallForm)
+        .filter(SalesCallForm.org_id == org_id, SalesCallForm.fathom_call_record_id == rec.id)
+        .first()
+    )
+    if form is None:
+        form = SalesCallForm(id=uuid.uuid4(), org_id=org_id, fathom_call_record_id=rec.id, outcome="not_closed", source="ai")
+        db.add(form)
+    form.client_id = rec.client_id or form.client_id
+    form.call_at = _utc(rec.meeting_at) or form.call_at
+    if form.check_in_id is None:
+        ci = _matching_check_in(db, org_id, form.client_id, form.call_at)
+        if ci is not None:
+            form.check_in_id = ci.id
+            if form.closer_user_id is None and ci.host_user_id:
+                form.closer_user_id = ci.host_user_id
+    if rec.closer_user_id:
+        form.closer_user_id = rec.closer_user_id
+    return form
+
+
+def fill_from_call_library_report(
+    db: Session,
+    org_id: uuid.UUID,
+    fathom_call_record_id: uuid.UUID,
+    call_library_report_id: uuid.UUID,
+    report_json: Dict[str, Any],
+    *,
+    deal_closed: bool = False,
+) -> Optional[SalesCallForm]:
+    """Fill (or refresh) the form from a completed sales report. Flushes; caller commits."""
+    if not isinstance(report_json, dict) or report_json.get("low_signal"):
+        return None
+    rec = (
+        db.query(FathomCallRecord)
+        .filter(FathomCallRecord.id == fathom_call_record_id, FathomCallRecord.org_id == org_id)
+        .first()
+    )
+    if rec is None:
+        return None
+
+    form = _get_or_new(db, org_id, rec)
+    form.call_library_report_id = call_library_report_id
+    objections = _report_objections(report_json)
+    form.objections = objections or form.objections
+    unhandled = [o for o in objections if not o["handled_well"]]
+    form.primary_objection = (unhandled or objections)[0]["label"] if objections else form.primary_objection
+
+    deal = report_json.get("deal_outcome") if isinstance(report_json.get("deal_outcome"), dict) else {}
+    form.confidence = _clip(deal.get("confidence"), 8) or form.confidence
+    if bool(deal.get("cash_collected_on_call")):
+        try:
+            amount = float(deal.get("amount")) if deal.get("amount") is not None else None
+        except (TypeError, ValueError):
+            amount = None
+        form.cash_collected_cents = int(round(amount * 100)) if amount and amount > 0 else form.cash_collected_cents
+
+    if form.source != "close_survey":
+        form.outcome = _report_outcome(report_json, deal_closed)
+    if form.outcome == "closed":
+        form.stall_stage = None
+        form.stall_point = None
+    else:
+        form.stall_stage = _stall_stage(report_json)
+        form.stall_point = form.stall_point or _report_stall_point(objections, report_json)
+    ctx = report_json.get("call_context") if isinstance(report_json.get("call_context"), dict) else {}
+    form.situation = form.situation or _clip(ctx.get("background"), 600)
+    db.flush()
+    return form
+
+
+def enrich_from_call_insight(
+    db: Session,
+    org_id: uuid.UUID,
+    fathom_call_record_id: uuid.UUID,
+    insight_json: Dict[str, Any],
+) -> Optional[SalesCallForm]:
+    """Add the call insight's deal context: real blocker, situation, next move. Flushes."""
+    dc = insight_json.get("deal_context") if isinstance(insight_json, dict) else None
+    if not isinstance(dc, dict) or dc.get("call_type") not in ("sales_call", "sales_follow_up"):
+        return None
+    rec = (
+        db.query(FathomCallRecord)
+        .filter(FathomCallRecord.id == fathom_call_record_id, FathomCallRecord.org_id == org_id)
+        .first()
+    )
+    if rec is None:
+        return None
+    existing = (
+        db.query(SalesCallForm)
+        .filter(SalesCallForm.org_id == org_id, SalesCallForm.fathom_call_record_id == rec.id)
+        .first()
+    )
+    form = existing or _get_or_new(db, org_id, rec)
+
+    insight_outcome = str(dc.get("outcome") or "")
+    if existing is None and form.source != "close_survey":
+        # No sales report for this call: the insight's read is all there is.
+        form.outcome = insight_outcome if insight_outcome in ("closed", "not_closed", "pending_decision") else "not_closed"
+    elif form.source != "close_survey" and form.outcome == "not_closed" and insight_outcome == "pending_decision":
+        # A concrete decision date was set on the call: more precise than "didn't close".
+        form.outcome = "pending_decision"
+
+    if form.outcome != "closed":
+        form.stall_point = _clip(dc.get("why_not_closed"), 400) or form.stall_point
+    form.situation = _clip(dc.get("situation"), 600) or form.situation
+    form.next_move = _clip(dc.get("next_move"), 400) or form.next_move
+
+    if not form.objections:
+        objs = []
+        for o in dc.get("objections") or []:
+            if not isinstance(o, dict) or not o.get("objection"):
+                continue
+            objs.append(
+                {
+                    "label": _INSIGHT_CATEGORY_LABEL.get(str(o.get("category") or "other"), "other"),
+                    "quote": _clip(o.get("quote"), 240),
+                    "handled_well": bool(o.get("resolved")),
+                    "summary": _clip(o.get("objection"), 240),
+                }
+            )
+        objs.sort(key=lambda o: o["handled_well"])
+        if objs:
+            form.objections = objs[:_MAX_OBJECTIONS]
+            unhandled = [o for o in objs if not o["handled_well"]]
+            form.primary_objection = (unhandled or objs)[0]["label"]
+    db.flush()
+    return form
+
+
+_SURVEY_OUTCOME = {"yes": "closed", "no": "not_closed", "no_show": "no_show"}
+
+
+def confirm_from_close_survey(
+    db: Session,
+    org_id: uuid.UUID,
+    client_id: uuid.UUID,
+    *,
+    deal_outcome: str,
+    entry_day: date,
+    closer_user_id: Optional[uuid.UUID] = None,
+) -> Optional[SalesCallForm]:
+    """A closer's survey confirms the form of that client's most recent analyzed call
+    (within a week before the entry day). The closer's outcome wins from then on."""
+    end = datetime.combine(entry_day + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+    form = (
+        db.query(SalesCallForm)
+        .filter(
+            SalesCallForm.org_id == org_id,
+            SalesCallForm.client_id == client_id,
+            SalesCallForm.call_at >= end - timedelta(days=8),
+            SalesCallForm.call_at < end,
+        )
+        .order_by(SalesCallForm.call_at.desc())
+        .first()
+    )
+    if form is None:
+        return None
+    form.source = "close_survey"
+    form.outcome = _SURVEY_OUTCOME.get(deal_outcome, form.outcome)
+    if form.outcome == "closed":
+        form.stall_stage = None
+        form.stall_point = None
+    if closer_user_id:
+        form.closer_user_id = closer_user_id
+    db.flush()
+    return form
+
+
+_STAGE_LABELS = {"discovery": "Discovery", "pitch": "Pitch", "objections": "Objection handling"}
+_OPEN_OUTCOMES = ("not_closed", "pending_decision", "verbal_yes")
+_RECENT_STALLS = 12
+
+
+def closer_form_summary(
+    db: Session,
+    org_id: uuid.UUID,
+    lo: Optional[datetime],
+    hi: Optional[datetime],
+    *,
+    closer_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Roll up the window's closer forms for the Sales Dashboard.
+
+    Outcomes, how many the AI filled vs a closer confirmed, where unclosed calls stalled
+    (by stage), and the most recent stall points with their objection and next move.
+    """
+    from app.models.client import Client
+    from app.services.sales_dashboard_service import OBJECTION_LABELS
+
+    q = db.query(SalesCallForm).filter(SalesCallForm.org_id == org_id)
+    if lo is not None:
+        q = q.filter(SalesCallForm.call_at >= _utc(lo))
+    if hi is not None:
+        q = q.filter(SalesCallForm.call_at < _utc(hi))
+    if closer_user_id:
+        q = q.filter(SalesCallForm.closer_user_id == uuid.UUID(str(closer_user_id)))
+    forms = q.order_by(SalesCallForm.call_at.desc()).all()
+
+    outcomes = {k: 0 for k in OUTCOMES}
+    by_stage: Dict[str, int] = {}
+    confirmed = 0
+    for f in forms:
+        outcomes[f.outcome] = outcomes.get(f.outcome, 0) + 1
+        if f.source == "close_survey":
+            confirmed += 1
+        if f.outcome in _OPEN_OUTCOMES and f.stall_stage:
+            by_stage[f.stall_stage] = by_stage.get(f.stall_stage, 0) + 1
+
+    open_forms = [f for f in forms if f.outcome in _OPEN_OUTCOMES and f.stall_point][:_RECENT_STALLS]
+    names: Dict[uuid.UUID, str] = {}
+    client_ids = [f.client_id for f in open_forms if f.client_id]
+    if client_ids:
+        for c in db.query(Client.id, Client.first_name, Client.last_name).filter(
+            Client.org_id == org_id, Client.id.in_(client_ids)
+        ):
+            first = (c.first_name or "").strip()
+            last = (c.last_name or "").strip()
+            names[c.id] = f"{first} {last[:1]}.".strip() if last else (first or "Lead")
+
+    return {
+        "total": len(forms),
+        "ai_filled": len(forms) - confirmed,
+        "confirmed": confirmed,
+        "outcomes": [
+            {"outcome": k, "label": OUTCOME_LABELS[k], "count": outcomes.get(k, 0)} for k in OUTCOMES
+        ],
+        "stall_stages": sorted(
+            (
+                {"stage": k, "label": _STAGE_LABELS.get(k, k), "count": v}
+                for k, v in by_stage.items()
+            ),
+            key=lambda s: -s["count"],
+        ),
+        "recent_stalls": [
+            {
+                "form_id": str(f.id),
+                "client_id": str(f.client_id) if f.client_id else None,
+                "client_name": names.get(f.client_id) if f.client_id else None,
+                "call_at": _utc(f.call_at).isoformat() if f.call_at else None,
+                "outcome": f.outcome,
+                "outcome_label": OUTCOME_LABELS.get(f.outcome, f.outcome),
+                "stall_point": f.stall_point,
+                "stall_stage": _STAGE_LABELS.get(f.stall_stage) if f.stall_stage else None,
+                "objection": OBJECTION_LABELS.get(f.primary_objection) if f.primary_objection else None,
+                "next_move": f.next_move,
+                "confirmed": f.source == "close_survey",
+            }
+            for f in open_forms
+        ],
+    }
+
+
+def backfill_sales_call_forms(db: Session, org_id: uuid.UUID, *, limit: int = 500) -> int:
+    """Fill forms for one org's already-analyzed sales calls that have none yet, newest
+    first, from their stored report and call insight. No LLM calls. Commits per call so a
+    bad row only skips itself. Returns the number of forms written."""
+    from app.models.call_library_report import CallLibraryReport
+    from app.models.client_call_insight import ClientCallInsight
+    from app.services.sales_dashboard_service import is_sales_report
+
+    have = {
+        r[0]
+        for r in db.query(SalesCallForm.fathom_call_record_id).filter(SalesCallForm.org_id == org_id)
+    }
+    rows = (
+        db.query(CallLibraryReport, FathomCallRecord.meeting_at)
+        .join(FathomCallRecord, FathomCallRecord.id == CallLibraryReport.fathom_call_record_id)
+        .filter(
+            CallLibraryReport.org_id == org_id,
+            FathomCallRecord.org_id == org_id,
+            CallLibraryReport.status == "complete",
+        )
+        .order_by(FathomCallRecord.meeting_at.desc().nullslast())
+        .limit(limit * 2)
+        .all()
+    )
+    written = 0
+    for row, _ in rows:
+        if written >= limit:
+            break
+        if row.fathom_call_record_id in have or not isinstance(row.report_json, dict):
+            continue
+        if not is_sales_report(row.report_json, getattr(row, "analysis_kind", None)):
+            continue
+        try:
+            form = fill_from_call_library_report(
+                db, org_id, row.fathom_call_record_id, row.id, row.report_json,
+                deal_closed=bool(row.deal_closed),
+            )
+            if form is None:
+                db.rollback()
+                continue
+            ins = (
+                db.query(ClientCallInsight.insight_json)
+                .filter(
+                    ClientCallInsight.org_id == org_id,
+                    ClientCallInsight.fathom_call_record_id == row.fathom_call_record_id,
+                    ClientCallInsight.status == "complete",
+                )
+                .first()
+            )
+            if ins and isinstance(ins[0], dict):
+                enrich_from_call_insight(db, org_id, row.fathom_call_record_id, ins[0])
+            db.commit()
+            written += 1
+        except Exception as e:
+            db.rollback()
+            logger.warning("sales_call_form backfill skipped record=%s: %s", row.fathom_call_record_id, e)
+    return written
