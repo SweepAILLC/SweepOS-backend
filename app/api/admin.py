@@ -209,11 +209,9 @@ def _platform_sales_call_rates(
             c = sales_call_rate_counts(org_rows[lo:hi], conv[oid], ws, we, now_utc=now_utc)
             booked += c["sales_calls_booked"]
             taken += c["sales_calls_taken"]
-            # An org's closes only count in a window where it took calls: closes with no
-            # calls behind them (e.g. imported payment history) have no denominator and
-            # would push the platform rate past 100%. Same as the org view, which shows none.
-            if c["sales_calls_taken"]:
-                closed += c["closed_count"]
+            # closed_count is already capped at the org's calls taken, so no org can push
+            # the platform rate past 100%.
+            closed += c["closed_count"]
         out.append(
             {
                 "sales_calls_booked": booked,

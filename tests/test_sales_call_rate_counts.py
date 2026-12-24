@@ -50,7 +50,9 @@ def test_calls_after_now_are_not_booked_yet():
 
 def test_no_calls_means_no_rate_not_zero():
     c = sales_call_rate_counts([], {uuid.uuid4(): date(2026, 12, 3)}, T0, T1)
-    assert c["show_up_rate_pct"] is None and c["close_rate_pct"] is None and c["closed_count"] == 1
+    assert c["show_up_rate_pct"] is None and c["close_rate_pct"] is None
+    # No call taken: the payment is a conversion but not a close on a call.
+    assert c["conversions_count"] == 1 and c["closed_count"] == 0
 
 
 def test_rate_pct_rounds_to_one_decimal():
@@ -111,4 +113,23 @@ def test_platform_close_rate_cannot_exceed_100_from_closes_without_calls(monkeyp
 
     (c,) = admin._platform_sales_call_rates(db, [(T0, T1)], T1 + timedelta(days=60))
     assert (c["sales_calls_taken"], c["closed_count"]) == (1, 1)
+    assert c["close_rate_pct"] == 100.0
+
+
+def test_close_rate_is_capped_at_calls_taken():
+    """More first payments than calls taken in the window never reads above 100%."""
+    from types import SimpleNamespace
+    from app.services.kpi_integration_sync import sales_call_rate_counts
+
+    ws = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    we = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    call = SimpleNamespace(
+        id=uuid.uuid4(), event_id="e1", provider="calcom", is_sales_call=True, cancelled=False,
+        completed=True, no_show=False, start_time=datetime(2026, 3, 5, tzinfo=timezone.utc),
+    )
+    conv = {uuid.uuid4(): date(2026, 3, d) for d in range(2, 32)}  # 30 first payments
+    c = sales_call_rate_counts([call], conv, ws, we)
+    assert c["sales_calls_taken"] == 1
+    assert c["conversions_count"] == 30
+    assert c["closed_count"] == 1
     assert c["close_rate_pct"] == 100.0

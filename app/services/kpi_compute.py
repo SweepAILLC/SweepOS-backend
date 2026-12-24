@@ -393,6 +393,9 @@ _SNAPSHOT_RATE_PARTS = {
     "show_up_pct": ("calls_taken", "calls_booked"),
     "closing_rate_pct": ("closes", "calls_taken"),
 }
+# Rates whose numerator is a subset of the denominator (closes come from calls taken,
+# calls taken from calls booked): capped at 100%, matching sales_call_rate_counts.
+_SNAPSHOT_CAPPED_RATES = frozenset({"show_up_pct", "closing_rate_pct"})
 
 
 def build_kpi_snapshot(
@@ -462,6 +465,8 @@ def build_kpi_snapshot(
             num_key, den_key = _SNAPSHOT_RATE_PARTS[key]
             num = sum(float(d.get(num_key) or 0) for d in dicts)
             den = sum(float(d.get(den_key) or 0) for d in dicts)
+            if key in _SNAPSHOT_CAPPED_RATES:
+                num = min(num, den)
             # Same one-decimal rounding as the calendar engine (kpi_integration_sync.rate_pct).
             value = round(num / den * 100.0, 1) if den else None
             parts = {"numerator": num, "denominator": den} if den > 0 else None

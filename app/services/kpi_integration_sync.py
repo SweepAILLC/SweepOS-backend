@@ -275,7 +275,8 @@ def sales_call_rate_counts(
 
     - booked: unique sales calls scheduled in [window_start, min(window_end, now)), not cancelled
     - taken: those calls that were completed and not a no-show
-    - closed: clients whose first conversion (payment, sale closed, form close) falls in the window
+    - closed: clients whose first conversion (payment, sale closed, form close) falls in the window,
+      capped at calls taken (conversions_count keeps the uncapped number)
     - show-up % = taken / booked; close % = closed / taken
 
     Duplicate rows for the same calendar event count once (same key as count_sales_calls),
@@ -291,15 +292,19 @@ def sales_call_rate_counts(
     ]
     booked = _count_unique_sales_calls(in_window, lambda ci: True)
     taken = _count_unique_sales_calls(in_window, lambda ci: bool(ci.completed) and not ci.no_show)
-    closed = sum(
+    conversions = sum(
         1
         for d in conversion_dates.values()
         if window_start <= datetime.combine(d, time.min, tzinfo=timezone.utc) < window_end
     )
+    # Close rate never passes 100%: a window with more first payments than calls taken
+    # (deals closed off-calendar, late payments) counts at most one close per call taken.
+    closed = min(conversions, taken)
     return {
         "sales_calls_booked": booked,
         "sales_calls_taken": taken,
         "closed_count": closed,
+        "conversions_count": conversions,
         "show_up_rate_pct": rate_pct(taken, booked),
         "close_rate_pct": rate_pct(closed, taken),
     }

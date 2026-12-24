@@ -58,3 +58,14 @@ def test_rate_cards_sum_rows_sharing_a_date():
     ]
     snap = build_kpi_snapshot(rows, range_start=date(2026, 9, 1), range_end=date(2026, 9, 1))
     assert _card(snap, "convo_to_booking_pct").value == 20.0
+
+
+def test_close_and_show_up_cards_cap_at_100():
+    # More closes than calls taken (payments with no call behind them) and more calls
+    # taken than booked (a manual entry) never read above 100%.
+    rows = [_row(date(2026, 9, 1), calls_booked=2, calls_taken=3, closes=30)]
+    snap = build_kpi_snapshot(rows, range_start=date(2026, 9, 1), range_end=date(2026, 9, 1))
+    close = _card(snap, "closing_rate_pct")
+    assert close.value == 100.0
+    assert close.parts == {"numerator": 3, "denominator": 3}
+    assert _card(snap, "show_up_pct").value == 100.0
