@@ -343,6 +343,8 @@ class KpiSnapshotCard(BaseModel):
     tier: Optional[TierName] = None
     # Parts of a summed card, e.g. Total Leads = conversations + respondents + inbound + paid.
     breakdown: Optional[Dict[str, float]] = None
+    # Totals behind a ratio card: {"numerator": ..., "denominator": ...}.
+    parts: Optional[Dict[str, float]] = None
 
 
 class KpiSnapshotSeriesPoint(BaseModel):

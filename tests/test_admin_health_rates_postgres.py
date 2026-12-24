@@ -1,0 +1,101 @@
+"""GET /admin/health show-up and close rates against a real Postgres (migrated to head).
+
+Runs when TEST_POSTGRES_URL is set, e.g.
+    TEST_POSTGRES_URL=$DATABASE_URL pytest tests/test_admin_health_rates_postgres.py
+Everything runs in one outer transaction that is rolled back. The database may hold other
+orgs' calls, so the test checks the endpoint against the shared engine on the same data
+rather than fixed numbers.
+"""
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+PG_URL = os.environ.get("TEST_POSTGRES_URL")
+pytestmark = pytest.mark.skipif(not PG_URL, reason="TEST_POSTGRES_URL not set")
+
+
+@pytest.fixture()
+def db():
+    engine = create_engine(PG_URL)
+    conn = engine.connect()
+    outer = conn.begin()
+    session = Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
+    try:
+        yield session
+    finally:
+        session.close()
+        outer.rollback()
+        conn.close()
+        engine.dispose()
+
+
+def _org_with_calls(db, calls):
+    from app.models.client import Client
+    from app.models.client_checkin import ClientCheckIn
+    from app.models.organization import Organization
+    from app.models.user import User
+
+    org = Organization(id=uuid.uuid4(), name=f"health-test-{uuid.uuid4().hex[:6]}")
+    db.add(org)
+    db.flush()
+    user = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    client = Client(id=uuid.uuid4(), org_id=org.id, first_name="T", last_name="C", email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add_all([user, client])
+    db.flush()
+    for start, completed, no_show in calls:
+        db.add(
+            ClientCheckIn(
+                org_id=org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calcom",
+                start_time=start, attendee_email=client.email, is_sales_call=True,
+                completed=completed, no_show=no_show, cancelled=False,
+            )
+        )
+    db.flush()
+    return org, user
+
+
+def _client(db, user):
+    from app.api import admin
+    from app.api.deps import get_current_user, require_admin
+    from app.db.session import get_db
+
+    app = FastAPI()
+    app.include_router(admin.router, prefix="/admin")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
+    return TestClient(app)
+
+
+def test_health_rates_match_the_shared_engine(db):
+    from app.api import admin
+
+    now = datetime.now(timezone.utc)
+    _, user = _org_with_calls(db, [
+        (now - timedelta(days=3), True, False),
+        (now - timedelta(days=4), True, False),
+        (now - timedelta(days=5), False, True),
+    ])
+    _org_with_calls(db, [(now - timedelta(days=6), True, False)])
+
+    r = _client(db, user).get("/admin/health")
+    assert r.status_code == 200, r.text
+    body = r.json()
+
+    (expected,) = admin._platform_sales_call_rates(db, [(now - timedelta(days=30), now)], now)
+    assert expected["sales_calls_booked"] >= 4
+    assert body["show_up_rate_last_30d_pct"] == expected["show_up_rate_pct"]
+    assert body["close_rate_last_30d_pct"] == expected["close_rate_pct"]
+
+    periods = body["health_trend_periods"]
+    assert periods, "monthly trend is empty"
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    (month,) = admin._platform_sales_call_rates(db, [(month_start, now)], now)
+    assert periods[-1]["show_up_rate_pct"] == month["show_up_rate_pct"]
+    assert periods[-1]["close_rate_pct"] == month["close_rate_pct"]
