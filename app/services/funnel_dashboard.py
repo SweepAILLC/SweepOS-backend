@@ -360,7 +360,7 @@ def compute_funnel_dashboard(
     # of only the table.
     show_ads = channel != "organic"
     sc_weeks = scorecard_weeks(window_start, window_end)
-    sc_values, _sc_replaced = weekly_metric_values(
+    sc_values, sc_replaced = weekly_metric_values(
         db, org_id, sc_weeks, channel, funnel_id, scope_funnel_ids, include_ads=show_ads
     )
     summary["opt_ins"] = int(sum(v or 0 for v in sc_values["leads"]))
@@ -432,5 +432,7 @@ def compute_funnel_dashboard(
             today=now.date(),
             compare=compare,
             campaign_meta_id=campaign_meta_id,
+            # Same weeks, channel, funnel and ads flag as sc_values above: reuse it.
+            current_values=(sc_values, sc_replaced) if campaign_meta_id is None else None,
         ),
     }

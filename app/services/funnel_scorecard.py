@@ -467,6 +467,9 @@ def compute_scorecard(
     today: Optional[date] = None,
     compare: Optional[Tuple[date, date]] = None,
     campaign_meta_id: Optional[str] = None,
+    current_values: Optional[
+        Tuple[Dict[str, List[Optional[float]]], Dict[Tuple[date, str], Optional[float]]]
+    ] = None,
 ) -> Dict[str, Any]:
     """
     Every sheet metric for every week in range (the grid), plus its benchmark: the
@@ -487,9 +490,15 @@ def compute_scorecard(
     not_started = [week_not_started(wk, today) for wk in weeks]
     show_ads = channel != "organic"
 
-    current, replaced = weekly_metric_values(
-        db, org_id, weeks, channel, funnel_id, funnel_ids, include_ads=show_ads, campaign_meta_id=campaign_meta_id
-    )
+    # `current_values`: the caller already ran weekly_metric_values with these exact
+    # arguments (the dashboard does, for its graphs), so reuse it instead of redoing
+    # every query. Only valid without a campaign toggle; ignored otherwise.
+    if current_values is not None and campaign_meta_id is None:
+        current, replaced = current_values
+    else:
+        current, replaced = weekly_metric_values(
+            db, org_id, weeks, channel, funnel_id, funnel_ids, include_ads=show_ads, campaign_meta_id=campaign_meta_id
+        )
     override_sources = load_override_sources(db, org_id, funnel_id, channel, weeks[0], weeks[-1])
     overridden_weeks = {wk for (wk, _key) in replaced}
     # A column counts toward the average once it has real data: it has started

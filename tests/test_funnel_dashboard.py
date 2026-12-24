@@ -95,7 +95,7 @@ def test_utm_sources_group_and_rank_no_utm_last():
     assert rows[0] == {"source": "facebook", "opt_ins": 1, "booked": 0, "closed": 1, "cash_usd": 2000.0}
 
 
-def _run_dashboard(channel, funnel_id=None, *, facts, paid_facts=None, spend_rows=()):
+def _run_dashboard(channel, funnel_id=None, *, facts, paid_facts=None, spend_rows=(), campaign_meta_id=None):
     db = MagicMock()
     db.query.return_value.filter.return_value.all.return_value = [(funnel_id or uuid.uuid4(),)]
     calls = []
@@ -132,8 +132,9 @@ def _run_dashboard(channel, funnel_id=None, *, facts, paid_facts=None, spend_row
         fd, "_utm_sources", return_value=[]
     ), patch.object(
         fd, "compute_scorecard", return_value={"weeks": [], "benchmark_weeks": 0, "metrics": []}
-    ):
-        out = fd.compute_funnel_dashboard(db, uuid.uuid4(), WS, WE, channel, funnel_id)
+    ) as scorecard_spy:
+        out = fd.compute_funnel_dashboard(db, uuid.uuid4(), WS, WE, channel, funnel_id, campaign_meta_id=campaign_meta_id)
+    _run_dashboard.last_scorecard_kwargs = scorecard_spy.call_args.kwargs
     return out, calls
 
 
@@ -210,3 +211,12 @@ def test_summarize_vsl_watch_caps_play_rate_at_one():
 
 def test_summarize_vsl_watch_empty_is_none():
     assert fd.summarize_vsl_watch([], visitors=10) is None
+
+
+def test_dashboard_hands_its_weekly_values_to_the_scorecard():
+    out, _ = _run_dashboard("paid", facts=_facts(opt_ins={uuid.uuid4(): _at(WS)}))
+    values, replaced = _run_dashboard.last_scorecard_kwargs["current_values"]
+    assert values["leads"][0] == 1 and replaced == {}
+    # A campaign toggle narrows ad spend, so the scorecard recomputes instead.
+    _run_dashboard("paid", facts=_facts(), campaign_meta_id="123")
+    assert _run_dashboard.last_scorecard_kwargs["current_values"] is None
