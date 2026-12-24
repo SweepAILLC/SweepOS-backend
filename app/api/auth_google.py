@@ -286,32 +286,51 @@ def _accept_invite_with_google(
     return user, org.id
 
 
+GOOGLE_UNREACHABLE_DETAIL = "Couldn't reach Google. Please try again."
+
+
 async def _exchange_code(code: str) -> Dict[str, Any]:
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        token_resp = await client.post(
-            GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": _google_client_id(),
-                "client_secret": _google_client_secret(),
-                "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
-                "grant_type": "authorization_code",
-            },
-        )
-        if token_resp.status_code >= 400:
-            _logger.warning("Google token exchange failed: %s", token_resp.text)
-            raise HTTPException(status_code=400, detail="Failed to exchange Google authorization code")
-        tokens = token_resp.json()
-        access = tokens.get("access_token")
-        if not access:
-            raise HTTPException(status_code=400, detail="Google did not return an access token")
-        info_resp = await client.get(
-            GOOGLE_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access}"},
-        )
-        if info_resp.status_code >= 400:
-            raise HTTPException(status_code=400, detail="Failed to fetch Google user info")
-        return info_resp.json()
+    """Trade the authorization code for the Google profile.
+
+    Every failure, including a network error or a non-JSON reply, raises HTTPException,
+    so the callback can send the user back to the login page with a message instead of
+    answering with a bare 500.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
+            token_resp = await client.post(
+                GOOGLE_TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": _google_client_id(),
+                    "client_secret": _google_client_secret(),
+                    "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
+                    "grant_type": "authorization_code",
+                },
+            )
+            if token_resp.status_code >= 400:
+                _logger.warning("Google token exchange failed: HTTP %s", token_resp.status_code)
+                raise HTTPException(status_code=400, detail="Failed to exchange Google authorization code")
+            tokens = token_resp.json()
+            access = tokens.get("access_token") if isinstance(tokens, dict) else None
+            if not access:
+                raise HTTPException(status_code=400, detail="Google did not return an access token")
+            info_resp = await client.get(
+                GOOGLE_USERINFO_URL,
+                headers={"Authorization": f"Bearer {access}"},
+            )
+            if info_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail="Failed to fetch Google user info")
+            info = info_resp.json()
+            if not isinstance(info, dict):
+                raise HTTPException(status_code=400, detail="Failed to fetch Google user info")
+            return info
+    except httpx.HTTPError as e:
+        _logger.warning("Google OAuth request failed: %s", type(e).__name__)
+        raise HTTPException(status_code=502, detail=GOOGLE_UNREACHABLE_DETAIL) from e
+    except ValueError as e:  # non-JSON body from Google
+        _logger.warning("Google OAuth returned an unreadable response")
+        raise HTTPException(status_code=502, detail=GOOGLE_UNREACHABLE_DETAIL) from e
 
 
 @router.get("/google/start")
