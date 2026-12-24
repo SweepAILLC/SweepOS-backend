@@ -696,6 +696,24 @@ def submit_close_survey(
     db.commit()
     db.refresh(client)
 
+    # The closer's answer confirms the AI-filled form of this client's latest analyzed
+    # sales call; from now on the closer's outcome wins over the AI's read.
+    try:
+        from app.services.sales_call_form import confirm_from_close_survey
+
+        if confirm_from_close_survey(
+            db,
+            org.id,
+            client.id,
+            deal_outcome=outcome,
+            entry_day=entry_day,
+            closer_user_id=uuid.UUID(closer_user_id_str) if closer_user_id_str else None,
+        ):
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        LOG.warning("sales_call_form confirm skipped client=%s: %s", client.id, e)
+
     try:
         from app.services import discord_notify
 

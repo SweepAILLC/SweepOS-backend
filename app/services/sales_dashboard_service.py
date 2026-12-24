@@ -504,10 +504,24 @@ def build_sales_dashboard(
     for card in out["reps"]:
         card["payment_close"] = pay["by_rep"].get(card["rep_user_id"]) if card["rep_user_id"] else None
     payment_close = pay["org"]
+    match = None
     if want:
         match = next((c for c in out["reps"] if _norm_text(c["name"]).lower() == want), None)
         payment_close = match["payment_close"] if match else None
     out["payment_close"] = payment_close
+
+    # The AI-filled closer forms: outcomes, where unclosed calls stalled, recent stall points.
+    # With a closer filter they cover that closer's calls when the closer is a linked user.
+    from app.services.sales_call_form import closer_form_summary
+
+    if want and not (match and match["rep_user_id"]):
+        # The filtered closer isn't a linked user: their forms can't be told apart, so show
+        # none rather than the whole org's (same as payment_close).
+        out["closer_forms"] = closer_form_summary(db, org_id, lo, hi, closer_user_id=None, empty=True)
+    else:
+        out["closer_forms"] = closer_form_summary(
+            db, org_id, lo, hi, closer_user_id=match["rep_user_id"] if match else None
+        )
     out["window_days"] = None if window is not None else days
     out["salesperson"] = salesperson or None
     out["salespeople"] = [name for name, _ in salespeople.most_common()]

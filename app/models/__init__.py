@@ -69,6 +69,7 @@ from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
 from app.models.org_app_session import OrgAppSession
 from app.models.owner_org_notice import OwnerOrgNotice, OwnerOrgNoticeRead
 from app.models.sales_activity_event import SalesActivityEvent
+from app.models.sales_call_form import SalesCallForm
 from app.models.rep_commission_rate import RepCommissionRate
 from app.models.sales_credit_change import SalesCreditChange
 from app.models.content_angle_map import ContentAngleMap
@@ -134,6 +135,7 @@ __all__ = [
     "OwnerOrgNotice",
     "OwnerOrgNoticeRead",
     "SalesActivityEvent",
+    "SalesCallForm",
     "RepCommissionRate",
     "SalesCreditChange",
     "ContentAngleMap",
