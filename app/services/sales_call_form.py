@@ -58,6 +58,7 @@ _INSIGHT_CATEGORY_LABEL = {
 _MAX_OBJECTIONS = 5
 _SAME_CALL = timedelta(hours=12)
 _SURVEY_SLACK = timedelta(hours=36)
+_UNMATCHED_CALL = timedelta(hours=2)
 
 
 def _utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -165,7 +166,24 @@ def _is_postgres(db: Session) -> bool:
 def _waiting_survey_form(db: Session, org_id: uuid.UUID, client_id, when: Optional[datetime], ci):
     """A Close Survey form for this call that has no recording yet."""
     if not client_id:
-        return None
+        # The recording wasn't matched to a client (e.g. joined with another email): adopt a
+        # waiting form only if exactly one survey's calendar call starts within 2h of it.
+        if when is None:
+            return None
+        hits = (
+            db.query(SalesCallForm)
+            .join(ClientCheckIn, ClientCheckIn.id == SalesCallForm.check_in_id)
+            .filter(
+                SalesCallForm.org_id == org_id,
+                ClientCheckIn.org_id == org_id,
+                SalesCallForm.fathom_call_record_id.is_(None),
+                ClientCheckIn.start_time >= when - _UNMATCHED_CALL,
+                ClientCheckIn.start_time <= when + _UNMATCHED_CALL,
+            )
+            .limit(2)
+            .all()
+        )
+        return hits[0] if len(hits) == 1 else None
     q = db.query(SalesCallForm).filter(
         SalesCallForm.org_id == org_id,
         SalesCallForm.client_id == client_id,
@@ -359,13 +377,17 @@ def confirm_from_close_survey(
     sales check-in that has started (the call the survey already stamps). When that call's
     recording isn't analyzed yet, a form waits for it. From then on the closer's outcome wins."""
     now = _utc(now) or datetime.now(timezone.utc)
+    # A backdated survey is about the call on or before its entry day (a local date, so allow
+    # the rest of that day in any US timezone), never a newer one.
+    day_end = datetime.combine(entry_day + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=12)
     ci = (
         db.query(ClientCheckIn)
         .filter(
             ClientCheckIn.org_id == org_id,
             ClientCheckIn.client_id == client_id,
             ClientCheckIn.is_sales_call.is_(True),
-            ClientCheckIn.start_time <= now + timedelta(hours=1),
+            ClientCheckIn.cancelled.isnot(True),
+            ClientCheckIn.start_time <= min(now + timedelta(hours=1), day_end),
         )
         .order_by(ClientCheckIn.start_time.desc())
         .first()

@@ -306,3 +306,52 @@ def test_backfill_reaches_older_calls_on_rerun(db):
         ))
     db.flush()
     assert [backfill_sales_call_forms(db, org.id, limit=1) for _ in range(4)] == [1, 1, 1, 0]
+
+
+def test_waiting_survey_is_adopted_when_the_recording_has_no_client(db):
+    from app.models.fathom_call_record import FathomCallRecord
+    from app.models.sales_call_form import SalesCallForm
+    from app.services.sales_call_form import confirm_from_close_survey, fill_from_call_library_report
+
+    org, _, client, _, now = _seed(db)  # check-in 2 days ago (+3 min), recording linked
+    waiting = confirm_from_close_survey(db, org.id, client.id, deal_outcome="yes", entry_day=now.date())
+    # Unanalyzed? the seed's recording has no form yet, so the survey waits.
+    assert waiting.fathom_call_record_id is None
+    orphan = FathomCallRecord(
+        id=uuid.uuid4(), org_id=org.id, client_id=None,
+        fathom_recording_id=int(uuid.uuid4().int % 10**9), meeting_at=now - timedelta(days=2),
+        sentiment_status="complete",
+    )
+    db.add(orphan)
+    db.flush()
+    form = fill_from_call_library_report(db, org.id, orphan.id, None, LOST_REPORT)
+    assert form.id == waiting.id and form.client_id == client.id and form.outcome == "closed"
+    assert db.query(SalesCallForm).filter(SalesCallForm.org_id == org.id).count() == 1
+
+
+def test_survey_skips_cancelled_and_newer_calls(db):
+    from app.models.client_checkin import ClientCheckIn
+    from app.services.sales_call_form import confirm_from_close_survey
+
+    org, _, client, _, now = _seed(db)  # real call 2 days ago
+    cancelled = ClientCheckIn(
+        org_id=org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calcom",
+        start_time=now - timedelta(hours=3), attendee_email=client.email, is_sales_call=True,
+        completed=False, no_show=False, cancelled=True,
+    )
+    db.add(cancelled)
+    db.flush()
+    form = confirm_from_close_survey(db, org.id, client.id, deal_outcome="no", entry_day=now.date())
+    assert form.check_in_id != cancelled.id
+
+    later = ClientCheckIn(
+        org_id=org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calcom",
+        start_time=now - timedelta(hours=2), attendee_email=client.email, is_sales_call=True,
+        completed=True, no_show=False, cancelled=False,
+    )
+    db.add(later)
+    db.flush()
+    backdated = confirm_from_close_survey(
+        db, org.id, client.id, deal_outcome="no", entry_day=(now - timedelta(days=2)).date()
+    )
+    assert backdated.check_in_id != later.id
