@@ -100,3 +100,33 @@ def test_payment_close_window_excludes_older_calls(db):
     out = payment_close_rates(db, org.id, now - timedelta(days=7), now)
     assert out["org"] == {"closed": 1, "calls_taken": 1, "close_rate_pct": 100.0}
     assert str(rep_a.id) not in out["by_rep"]
+
+
+def test_calls_without_a_host_count_for_the_org_only(db):
+    from app.models.client import Client
+    from app.models.client_checkin import ClientCheckIn
+    from app.models.manual_payment import ManualPayment
+    from app.models.organization import Organization
+    from app.services.sales_dashboard_service import payment_close_rates
+
+    now = datetime.now(timezone.utc)
+    org = Organization(id=uuid.uuid4(), name=f"pay-close-{uuid.uuid4().hex[:6]}")
+    db.add(org)
+    db.flush()
+    client = Client(id=uuid.uuid4(), org_id=org.id, first_name="N", email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(client)
+    db.flush()
+    db.add(ClientCheckIn(
+        org_id=org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calendly",
+        start_time=now - timedelta(days=4), attendee_email=client.email,
+        is_sales_call=True, completed=True, no_show=False, cancelled=False,
+    ))
+    db.add(ManualPayment(
+        id=uuid.uuid4(), org_id=org.id, client_id=client.id, amount_cents=50000,
+        currency="usd", payment_date=now - timedelta(days=3),
+    ))
+    db.flush()
+
+    out = payment_close_rates(db, org.id, now - timedelta(days=30), None)
+    assert out["org"] == {"closed": 1, "calls_taken": 1, "close_rate_pct": 100.0}
+    assert out["by_rep"] == {}

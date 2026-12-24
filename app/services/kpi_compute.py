@@ -16,6 +16,7 @@ from app.schemas.kpi import (
     MetricThreshold,
     TierName,
     compute_rates,
+    capped_pct,
     safe_pct,
     safe_avg,
 )
@@ -307,8 +308,8 @@ def build_monthly_rollups(entries: Iterable[Any], months: int = 12) -> List[KpiM
                 avg_closing_rate_pct=_mean(close_rates),
                 outreach_reply_pct=safe_pct(sums["respondents"], sums["outreach_sent"]),
                 convo_to_booking_pct=safe_pct(sums["calls_booked"], sums["respondents"]),
-                show_up_pct=safe_pct(sums["calls_taken"], sums["calls_booked"]),
-                closing_rate_pct=safe_pct(sums["closes"], sums["calls_taken"]),
+                show_up_pct=capped_pct(sums["calls_taken"], sums["calls_booked"]),
+                closing_rate_pct=capped_pct(sums["closes"], sums["calls_taken"]),
                 avg_order_value=safe_avg(sums["revenue"], sums["closes"]),
             )
         )

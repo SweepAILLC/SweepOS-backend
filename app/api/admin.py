@@ -2522,6 +2522,10 @@ def admin_get_kpi_entries(
             return None
         return round(float(numer) / float(denom) * 100, 1)
 
+    def _capped(numer, denom):
+        # Close % and show-up % never pass 100 (same as sales_call_rate_counts).
+        return min(numer, denom) if numer is not None and denom is not None else numer
+
     return [
         {
             "entry_date": str(e.entry_date),
@@ -2530,8 +2534,8 @@ def admin_get_kpi_entries(
             "calls_taken": e.calls_taken,
             "closes": e.closes,
             "cash_collected": float(e.cash_collected) if e.cash_collected is not None else None,
-            "closing_rate_pct": _rate(e.closes, e.calls_taken),
-            "show_up_pct": _rate(e.calls_taken, e.calls_booked),
+            "closing_rate_pct": _rate(_capped(e.closes, e.calls_taken), e.calls_taken),
+            "show_up_pct": _rate(_capped(e.calls_taken, e.calls_booked), e.calls_booked),
             "convo_to_booking_pct": _rate(e.calls_booked, e.respondents),
         }
         for e in entries

@@ -15,7 +15,7 @@ from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
 from app.services.kpi_org_totals import fold_org_daily_totals
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
-from app.schemas.kpi import safe_avg, safe_pct
+from app.schemas.kpi import capped_pct, safe_avg, safe_pct
 from app.services.kpi_integration_sync import has_calendar_source
 
 
@@ -121,8 +121,8 @@ def _kpi_fields(rows: Sequence[OrgKpiDailyEntry]) -> Dict[str, Any]:
     cash = _sum_money(rows, "cash_collected")
     revenue = _sum_money(rows, "revenue")
 
-    show = safe_pct(taken, booked)
-    close = safe_pct(closes, taken)
+    show = capped_pct(taken, booked)
+    close = capped_pct(closes, taken)
     convo = safe_pct(booked, respondents)
     pitch = safe_pct(booked, pitched) if pitched > 0 else None
 

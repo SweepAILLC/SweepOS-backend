@@ -505,7 +505,7 @@ def build_sales_dashboard(
         card["payment_close"] = pay["by_rep"].get(card["rep_user_id"]) if card["rep_user_id"] else None
     payment_close = pay["org"]
     if want:
-        match = next((c for c in out["reps"] if c["name"].lower() == want), None)
+        match = next((c for c in out["reps"] if _norm_text(c["name"]).lower() == want), None)
         payment_close = match["payment_close"] if match else None
     out["payment_close"] = payment_close
     out["window_days"] = None if window is not None else days
