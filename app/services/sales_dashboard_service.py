@@ -355,6 +355,83 @@ def rep_scorecards(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return cards
 
 
+def _payment_close_entry(counts: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "closed": counts["closed_count"],
+        "calls_taken": counts["sales_calls_taken"],
+        "close_rate_pct": counts["close_rate_pct"],
+    }
+
+
+def payment_close_rates(
+    db: Session,
+    org_id: uuid.UUID,
+    lo: Optional[datetime],
+    hi: Optional[datetime],
+) -> Dict[str, Any]:
+    """Payment-based close rate for the window, for the org and per closer.
+
+    Same formula as Home / Admin Health (kpi_integration_sync.sales_call_rate_counts):
+    closes = clients whose first payment (or sale-closed / form close) falls in the window,
+    over sales calls taken, capped at 100%.
+
+    Per closer: calls taken are the sales calls they hosted (ClientCheckIn.host_user_id).
+    A close counts for the host of that client's latest call taken in the window on or
+    before the conversion day; a close with no such call counts for the org only.
+    """
+    from app.models.client_checkin import ClientCheckIn
+    from app.services.kpi_integration_sync import org_conversion_dates, sales_call_rate_counts
+
+    def _utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    now = datetime.now(timezone.utc)
+    end = min(_utc(hi), now) if hi else now
+    lo = _utc(lo) if lo else None
+    q = db.query(ClientCheckIn).filter(
+        ClientCheckIn.org_id == org_id,
+        ClientCheckIn.is_sales_call.is_(True),
+        ClientCheckIn.cancelled.is_(False),
+        ClientCheckIn.start_time < end,
+    )
+    if lo:
+        q = q.filter(ClientCheckIn.start_time >= lo)
+    checkins = q.all()
+    start = lo
+    if start is None:
+        firsts = [ci.start_time for ci in checkins if ci.start_time]
+        start = _utc(min(firsts)) if firsts else end
+    conv = org_conversion_dates(db, org_id)
+
+    org_counts = sales_call_rate_counts(checkins, conv, start, end, now_utc=now)
+
+    taken_by_client: Dict[uuid.UUID, List[Any]] = {}
+    by_host: Dict[str, List[Any]] = {}
+    for ci in checkins:
+        if ci.host_user_id:
+            by_host.setdefault(str(ci.host_user_id), []).append(ci)
+        if ci.client_id and ci.completed and not ci.no_show and ci.start_time:
+            taken_by_client.setdefault(ci.client_id, []).append(ci)
+
+    rep_conv: Dict[str, Dict[uuid.UUID, Any]] = {}
+    for cid, day in conv.items():
+        day_end = datetime.combine(day, datetime.max.time(), tzinfo=timezone.utc)
+        if not (start <= day_end and datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) < end):
+            continue
+        prior = [ci for ci in taken_by_client.get(cid, []) if _utc(ci.start_time) <= day_end]
+        if not prior:
+            continue
+        last = max(prior, key=lambda ci: _utc(ci.start_time))
+        if last.host_user_id:
+            rep_conv.setdefault(str(last.host_user_id), {})[cid] = day
+
+    by_rep = {
+        uid: _payment_close_entry(sales_call_rate_counts(rows, rep_conv.get(uid, {}), start, end, now_utc=now))
+        for uid, rows in by_host.items()
+    }
+    return {"org": _payment_close_entry(org_counts), "by_rep": by_rep}
+
+
 def build_sales_dashboard(
     db: Session,
     org_id: uuid.UUID,
@@ -420,6 +497,17 @@ def build_sales_dashboard(
     out = aggregate_sales_dashboard(calls)
     # Scorecards always cover every rep in the window, so the closer filter never hides the comparison.
     out["reps"] = rep_scorecards(all_calls)
+
+    # Close rate shown on the dashboard is payment-based (same formula as Home and Admin
+    # Health); the AI's read of each call stays in totals.closed / close_rate.
+    pay = payment_close_rates(db, org_id, lo, hi)
+    for card in out["reps"]:
+        card["payment_close"] = pay["by_rep"].get(card["rep_user_id"]) if card["rep_user_id"] else None
+    payment_close = pay["org"]
+    if want:
+        match = next((c for c in out["reps"] if _norm_text(c["name"]).lower() == want), None)
+        payment_close = match["payment_close"] if match else None
+    out["payment_close"] = payment_close
     out["window_days"] = None if window is not None else days
     out["salesperson"] = salesperson or None
     out["salespeople"] = [name for name, _ in salespeople.most_common()]

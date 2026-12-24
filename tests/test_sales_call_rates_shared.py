@@ -116,7 +116,7 @@ class TestComputeSalesCallRatesForWindow:
         assert result["close_rate_pct"] == 100.0
 
     def test_now_utc_clips_booked_taken_but_not_conversions(self):
-        """A payment made 'today' still counts toward closed_count even
+        """A payment made 'today' still counts toward conversions_count even
         though today's not-yet-happened calls are excluded from booked/taken."""
         org_id = uuid.uuid4()
         window_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -130,4 +130,6 @@ class TestComputeSalesCallRatesForWindow:
             db, org_id, window_start, window_end, now_utc=now_utc
         )
         assert result["sales_calls_booked"] == 0
-        assert result["closed_count"] == 1
+        assert result["conversions_count"] == 1
+        # Closes are capped at calls taken, and none were taken yet.
+        assert result["closed_count"] == 0

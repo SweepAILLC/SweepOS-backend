@@ -25,6 +25,7 @@ from app.schemas.kpi import (
     KpiRepPerformanceMetrics,
     KpiRepPerformanceResponse,
     KpiRepPerformanceRow,
+    capped_pct,
     safe_pct,
 )
 from app.services.org_members import user_display_name
@@ -70,8 +71,8 @@ def _metrics_from_bucket(bucket: Dict[str, int]) -> KpiRepPerformanceMetrics:
         no_shows=bucket.get("no_shows", 0),
         closes=closes,
         cash_collected_cents=bucket.get("cash_collected_cents", 0),
-        show_up_pct=safe_pct(calls_taken, calls_booked),
-        closing_rate_pct=safe_pct(closes, calls_taken),
+        show_up_pct=capped_pct(calls_taken, calls_booked),
+        closing_rate_pct=capped_pct(closes, calls_taken),
         calls_reviewed=bucket.get("calls_reviewed", 0),
         avg_call_score=(
             round(bucket["call_score_sum"] / bucket["calls_reviewed"], 1)

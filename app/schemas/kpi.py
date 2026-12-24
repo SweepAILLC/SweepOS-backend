@@ -26,6 +26,17 @@ def safe_pct(numerator: Optional[float], denominator: Optional[float]) -> Option
         return None
 
 
+def capped_pct(numerator: Optional[float], denominator: Optional[float]) -> Optional[float]:
+    """safe_pct for a rate whose numerator is a subset of its denominator (closes of calls
+    taken, calls taken of calls booked): never above 100, matching sales_call_rate_counts."""
+    if numerator is None or denominator is None:
+        return None
+    try:
+        return safe_pct(min(float(numerator), float(denominator)), denominator)
+    except (TypeError, ValueError):
+        return None
+
+
 def safe_avg(numerator: Optional[float], denominator: Optional[float]) -> Optional[float]:
     if numerator is None or denominator is None:
         return None
@@ -48,8 +59,8 @@ def compute_rates(row: Dict[str, Any]) -> Dict[str, Optional[float]]:
     return {
         "outreach_reply_pct": safe_pct(respondents, outreach),
         "convo_to_booking_pct": safe_pct(booked, respondents),
-        "show_up_pct": safe_pct(taken, booked),
-        "closing_rate_pct": safe_pct(closes, taken),
+        "show_up_pct": capped_pct(taken, booked),
+        "closing_rate_pct": capped_pct(closes, taken),
         "avg_order_value": safe_avg(
             float(revenue) if revenue is not None else None,
             float(closes) if closes is not None else None,
