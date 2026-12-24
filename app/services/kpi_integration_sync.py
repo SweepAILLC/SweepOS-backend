@@ -257,6 +257,54 @@ def org_conversion_dates(db: Session, org_id: uuid.UUID) -> Dict[uuid.UUID, date
     return conversion_dates_by_client(db, org_id, closed_calls)
 
 
+def rate_pct(numerator: float, denominator: float) -> Optional[float]:
+    """The one rounding for show-up / close rates everywhere: one decimal, None without a denominator."""
+    return round((numerator / denominator) * 100.0, 1) if denominator else None
+
+
+def sales_call_rate_counts(
+    checkins: Iterable[Any],
+    conversion_dates: Dict[uuid.UUID, date],
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    The one show-up / close-rate formula, as a pure function over rows already loaded.
+
+    - booked: unique sales calls scheduled in [window_start, min(window_end, now)), not cancelled
+    - taken: those calls that were completed and not a no-show
+    - closed: clients whose first conversion (payment, sale closed, form close) falls in the window
+    - show-up % = taken / booked; close % = closed / taken
+
+    Duplicate rows for the same calendar event count once (same key as count_sales_calls),
+    so these totals match the daily KPI fields that feed the snapshot and the Organic tiles.
+    """
+    effective_end = min(window_end, now_utc) if now_utc is not None else window_end
+    in_window = [
+        c for c in checkins
+        if getattr(c, "is_sales_call", False)
+        and not getattr(c, "cancelled", False)
+        and (st := _ensure_utc(c.start_time)) is not None
+        and window_start <= st < effective_end
+    ]
+    booked = _count_unique_sales_calls(in_window, lambda ci: True)
+    taken = _count_unique_sales_calls(in_window, lambda ci: bool(ci.completed) and not ci.no_show)
+    closed = sum(
+        1
+        for d in conversion_dates.values()
+        if window_start <= datetime.combine(d, time.min, tzinfo=timezone.utc) < window_end
+    )
+    return {
+        "sales_calls_booked": booked,
+        "sales_calls_taken": taken,
+        "closed_count": closed,
+        "show_up_rate_pct": rate_pct(taken, booked),
+        "close_rate_pct": rate_pct(closed, taken),
+    }
+
+
 def compute_sales_call_rates_for_window(
     db: Session,
     org_id: uuid.UUID,
@@ -302,8 +350,7 @@ def compute_sales_call_rates_for_window(
         now_utc = _as_utc(now_utc)
     effective_end = min(window_end, now_utc) if now_utc is not None else window_end
 
-    booked_total = 0
-    taken_total = 0
+    windowed_checkins: List[ClientCheckIn] = []
     if effective_end > window_start:
         windowed_checkins = (
             db.query(ClientCheckIn)
@@ -316,8 +363,6 @@ def compute_sales_call_rates_for_window(
             )
             .all()
         )
-        booked_total = len(windowed_checkins)
-        taken_total = sum(1 for c in windowed_checkins if bool(c.completed) and not c.no_show)
 
     # conversion_dates_by_client needs ALL org checkins, unfiltered (matching
     # refresh_kpi_live_fields_for_range's own precedent exactly), to correctly
@@ -325,24 +370,10 @@ def compute_sales_call_rates_for_window(
     # filtered to this window.
     if conversion_dates is None:
         conversion_dates = org_conversion_dates(db, org_id)
-    closed_count = sum(
-        1
-        for d in conversion_dates.values()
-        if window_start <= datetime.combine(d, time.min, tzinfo=timezone.utc) < window_end
+    counts = sales_call_rate_counts(
+        windowed_checkins, conversion_dates, window_start, window_end, now_utc=now_utc
     )
-
-    show_up_rate_pct = round((taken_total / booked_total) * 100.0, 1) if booked_total else None
-    close_rate_pct = round((closed_count / taken_total) * 100.0, 1) if taken_total else None
-
-    return {
-        "window_start": window_start,
-        "window_end": window_end,
-        "sales_calls_booked": booked_total,
-        "sales_calls_taken": taken_total,
-        "closed_count": closed_count,
-        "show_up_rate_pct": show_up_rate_pct,
-        "close_rate_pct": close_rate_pct,
-    }
+    return {"window_start": window_start, "window_end": window_end, **counts}
 
 
 @dataclass

@@ -78,6 +78,21 @@ def test_rates_use_window_totals_and_points():
     assert convo.data["daily_average"] and "average of daily rates" in convo.text and "(-13.3 pts)" in convo.text
 
 
+def test_ratio_rate_cards_pass_through_with_tier():
+    # The snapshot's current shape: rates are already window ratios and keep their tier.
+    cur = _snap(7, [
+        _card("calls_booked", 4), _card("calls_taken", 2), _card("closes", 1),
+        _card("closing_rate_pct", 50.0, "pct", "ratio", tier="strong", label="Close %"),
+        _card("convo_to_booking_pct", 7.3, "pct", "ratio", tier="okay", label="Convo → Booking %"),
+    ])
+    s = F.kpi_section(None, ORG, PERIOD, snapshot_fn=_fn(cur, _snap(0, [])))
+    by = {f.data["key"]: f for f in s.facts}
+    assert by["closing_rate_pct"].data["value"] == 50.0 and by["closing_rate_pct"].data["tier"] == "strong"
+    convo = by["convo_to_booking_pct"]
+    assert convo.data["tier"] == "okay" and not convo.data["daily_average"]
+    assert "average of daily rates" not in convo.text
+
+
 def test_rate_with_no_calls_is_dropped_not_zero():
     cur = _snap(7, [_card("calls_booked", 0), _card("calls_taken", 0), _card("closes", 0),
                     _card("closing_rate_pct", 0.0, "pct", "avg"), _card("show_up_pct", 0.0, "pct", "avg")])
