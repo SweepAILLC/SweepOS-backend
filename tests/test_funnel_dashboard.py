@@ -4,6 +4,9 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sqlalchemy import JSON, Column, MetaData, String, Table, create_engine
+from sqlalchemy.orm import Session
+
 from app.services import funnel_dashboard as fd
 from app.services.kpi_integration_sync import FunnelFacts
 
@@ -131,6 +134,8 @@ def _run_dashboard(channel, funnel_id=None, *, facts, paid_facts=None, spend_row
     ), patch.object(fd, "weekly_metric_values", side_effect=fake_weekly_values), patch.object(
         fd, "_utm_sources", return_value=[]
     ), patch.object(
+        fd, "_vsl_watch_time", return_value=None  # the shared db mock returns one-column rows
+    ), patch.object(
         fd, "compute_scorecard", return_value={"weeks": [], "benchmark_weeks": 0, "metrics": []}
     ) as scorecard_spy:
         out = fd.compute_funnel_dashboard(db, uuid.uuid4(), WS, WE, channel, funnel_id, campaign_meta_id=campaign_meta_id)
@@ -211,6 +216,38 @@ def test_summarize_vsl_watch_caps_play_rate_at_one():
 
 def test_summarize_vsl_watch_empty_is_none():
     assert fd.summarize_vsl_watch([], visitors=10) is None
+
+
+def test_summarize_vsl_watch_reads_real_query_rows():
+    """Query rows are SQLAlchemy Row objects, not tuples; skipping them hid the stat in production."""
+    engine = create_engine("sqlite://")
+    events = Table(
+        "events",
+        MetaData(),
+        Column("session_id", String),
+        Column("visitor_id", String),
+        Column("event_name", String),
+        Column("event_metadata", JSON),
+    )
+    events.create(engine)
+    with Session(engine) as db:
+        db.execute(
+            events.insert(),
+            [
+                {"session_id": "s1", "visitor_id": "v1", "event_name": "video_play",
+                 "event_metadata": {"watched_seconds": 0}},
+                {"session_id": "s1", "visitor_id": "v1", "event_name": "video_watch_heartbeat",
+                 "event_metadata": {"watched_seconds": 45.4}},
+            ],
+        )
+        rows = db.query(*events.c).all()
+    assert not isinstance(rows[0], (tuple, list))
+    assert fd.summarize_vsl_watch(rows, visitors=10) == {
+        "avg_seconds": 45.4,
+        "sessions": 1,
+        "plays": 1,
+        "play_rate": 0.1,
+    }
 
 
 def test_dashboard_hands_its_weekly_values_to_the_scorecard():

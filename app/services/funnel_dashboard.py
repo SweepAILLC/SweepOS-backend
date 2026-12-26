@@ -238,9 +238,8 @@ def summarize_vsl_watch(rows, visitors: Optional[int] = None) -> Optional[Dict[s
     best: Dict[str, float] = {}
     play_keys: set = set()
     for row in rows:
-        if not isinstance(row, (tuple, list)) or len(row) < 4:
-            continue
-        session_id, visitor_id, event_name, meta = row[0], row[1], row[2], row[3]
+        # Unpack rather than type-check: a SQLAlchemy Row is a Sequence but not a tuple or list.
+        session_id, visitor_id, event_name, meta = row
         key = session_id or visitor_id
         if not key or not isinstance(meta, dict):
             continue
