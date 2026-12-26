@@ -222,9 +222,16 @@ def test_coach_task_doc_validation_and_overrides(db, world):
     assert m2["revenue_goal_cents"] == 10_000_000 and m2["rate_overrides"] == {"closePct": 30.0}
 
 
-def test_pacing_reads_kpi_cash(db, world):
+def test_pacing_reads_kpi_cash(db, world, monkeypatch):
+    from app.api import client_roadmap as api_mod
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services import client_roadmap_view as view_mod
 
+    # Pin "today" 21 days into the month so the planned-to-date amount doesn't
+    # depend on the calendar day the suite runs.
+    pinned = START + timedelta(days=20)
+    monkeypatch.setattr(view_mod, "org_today", lambda db, org_id: pinned)
+    monkeypatch.setattr(api_mod, "org_today", lambda db, org_id: pinned)
     org, user, coach, base = _build(db, world)
     # Goal is $100k every month; ~$70k is planned 21 days in, so $90k is ahead.
     db.add(OrgKpiDailyEntry(org_id=org.id, entry_date=START + timedelta(days=3), cash_collected=90_000, calls_booked=6))
