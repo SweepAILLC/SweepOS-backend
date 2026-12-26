@@ -414,12 +414,28 @@ def test_dashboard_requires_live_or_owner(dash, monkeypatch):
     assert e.value.status_code == 409
 
 
-def test_owner_preview_sample_when_nothing_connected(dash, monkeypatch):
+def test_owner_preview_is_all_zero_when_nothing_connected(dash, monkeypatch):
     monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
     monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
     monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
     out = api.get_dashboard(start=None, end=None, days=30, db=dash, current_user=SimpleNamespace())
-    assert out.source == "sample" and len(out.series) == 30 and out.ai_usage.calls > 0
+    assert out.source == "none" and len(out.series) == 30
+    assert out.total_leads == 0 and all(p.leads == 0 for p in out.series)
+    assert all(s.count == 0 for s in out.stages)
+    assert out.conversations == out.ai_active == out.handed_off == 0 and out.lead_quality is None
+    assert out.ai_usage.calls == 0 and out.ai_usage.estimated_cost_usd == 0.0
+    assert out.end == "2026-12-01"
+
+
+def test_owner_preview_zero_series_matches_explicit_range(dash, monkeypatch):
+    monkeypatch.setattr(api.svc, "get_account", lambda db, oid: None)
+    monkeypatch.setattr(api, "_can_preview", lambda user, db: True)
+    monkeypatch.setattr(api, "get_closeloop_token", lambda db, oid: None)
+    out = api.get_dashboard(
+        start=date(2026, 11, 25), end=date(2026, 12, 1), days=90, db=dash, current_user=SimpleNamespace()
+    )
+    assert out.start == "2026-11-25" and out.end == "2026-12-01"
+    assert [p.date for p in out.series][0] == "2026-11-25" and len(out.series) == 7
 
 
 def test_closeloop_integration_shows_dashboard_without_purchase(dash, monkeypatch):

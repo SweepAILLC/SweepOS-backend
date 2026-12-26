@@ -101,7 +101,7 @@ class SweepSetterDashboardResponse(BaseModel):
     handed_off: int = 0
     ai_usage: Optional[AiUsage] = None
     # partner = this org's SWEEP Setter; closeloop = its Closeloop integration (public
-    # dashboard); sample = illustrative numbers (owner preview, nothing connected).
+    # dashboard); none = nothing connected, every number zero (owner preview).
     source: str = "partner"
 
 
@@ -216,8 +216,8 @@ def get_dashboard(
         else:
             fetch = lambda: {**fetch_stats(src, start=start, end=end), "closed": 0, "ai_usage": None}  # noqa: E731
     elif _can_preview(current_user, db):
-        # Owner preview with nothing connected: sample data.
-        return _sample_dashboard(start, days)
+        # Owner preview with nothing connected: an empty dashboard, never made-up numbers.
+        return _empty_dashboard(start, end, days)
     else:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SWEEP Setter is not live for this organization.")
 
@@ -264,43 +264,22 @@ def get_dashboard(
     )
 
 
-def _sample_dashboard(start: date, days: int) -> SweepSetterDashboardResponse:
-    """Illustrative numbers for an owner previewing an org with nothing connected."""
-    import math
-
-    series = []
-    for i in range(days):
-        v = 30 + 14 * math.sin(i / 9.0) + 8 * math.sin(i / 3.7 + 1)
-        series.append(SeriesPoint(date=(start + timedelta(days=i)).isoformat(), leads=max(0, int(round(v)))))
-    total = sum(p.leads for p in series)
-    invited = int(total * 0.12)
-    booked = int(invited * 0.35)
-    showed = int(booked * 0.6)
-    closed = int(showed * 0.38)
+def _empty_dashboard(start: date, end: date, days: int) -> SweepSetterDashboardResponse:
+    """All-zero dashboard for an owner viewing an org with nothing connected."""
     return SweepSetterDashboardResponse(
         start=start.isoformat(),
-        end=series[-1].date if series else start.isoformat(),
-        total_leads=total,
+        end=end.isoformat(),
+        total_leads=0,
         stages=[
-            Stage(key="invited", label="Invited", count=invited),
-            Stage(key="booked", label="Booked", count=booked),
-            Stage(key="showed_up", label="Showed Up", count=showed),
-            Stage(key="closed", label="Closed", count=closed),
+            Stage(key="invited", label="Invited", count=0),
+            Stage(key="booked", label="Booked", count=0),
+            Stage(key="showed_up", label="Showed Up", count=0),
+            Stage(key="closed", label="Closed", count=0),
         ],
-        series=series,
-        lead_quality=4.6,
-        ai_active=int(total * 0.4),
-        conversations=int(total * 0.55),
-        handed_off=int(total * 0.05),
-        ai_usage=AiUsage(
-            calls=total * 6,
-            input_tokens=total * 6 * 2100,
-            output_tokens=total * 6 * 90,
-            cache_write_tokens=total * 6 * 300,
-            cache_read_tokens=total * 6 * 1800,
-            estimated_cost_usd=round(total * 6 * 0.0021, 2),
-        ),
-        source="sample",
+        series=[SeriesPoint(date=(start + timedelta(days=i)).isoformat(), leads=0) for i in range(days)],
+        lead_quality=None,
+        ai_usage=AiUsage(estimated_cost_usd=0.0),
+        source="none",
     )
 
 
