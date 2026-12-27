@@ -8,6 +8,7 @@ tracking-status dot.
 """
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from collections import defaultdict
@@ -267,12 +268,25 @@ def is_video_tracking_event_name(event_name: Optional[str]) -> bool:
     return VIDEO_EVENT_SUFFIX_RE.search(event_name.strip()) is not None
 
 
+def _positive_seconds(value: Any) -> Optional[float]:
+    """A finite, positive number of seconds, else None (duration is null until the player loads it)."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def summarize_vsl_watch(rows, visitors: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Aggregate avg watch time + play rate from video-snippet event rows.
 
     rows: (session_id, visitor_id, event_name, event_metadata)
+
+    video_seconds is the length of the video those sessions watched (their average
+    length when the scope covers several videos), or None when no event reported it.
     """
     best: Dict[str, float] = {}
+    lengths: Dict[str, float] = {}
     play_keys: set = set()
     for row in rows:
         # Unpack rather than type-check: a SQLAlchemy Row is a Sequence but not a tuple or list.
@@ -284,8 +298,14 @@ def summarize_vsl_watch(rows, visitors: Optional[int] = None) -> Optional[Dict[s
             seconds = float(meta.get("watched_seconds") or 0)
         except (TypeError, ValueError):
             continue
+        length = _positive_seconds(meta.get("duration"))
         if seconds > best.get(key, 0.0):
             best[key] = seconds
+            # Keep the length of the video the longest watch belongs to.
+            if length:
+                lengths[key] = length
+        elif length:
+            lengths.setdefault(key, length)
         name = str(event_name or "")
         if name.lower().endswith("_play"):
             play_keys.add(key)
@@ -297,8 +317,11 @@ def summarize_vsl_watch(rows, visitors: Optional[int] = None) -> Optional[Dict[s
     if visitors and visitors > 0:
         play_rate = round(min(plays / float(visitors), 1.0), 4)
     avg = round(sum(best.values()) / len(best), 1) if best else 0.0
+    watched_lengths = [lengths[key] for key in best if key in lengths]
+    video_seconds = round(sum(watched_lengths) / len(watched_lengths), 1) if watched_lengths else None
     return {
         "avg_seconds": avg,
+        "video_seconds": video_seconds,
         "sessions": sessions,
         "plays": plays,
         "play_rate": play_rate,

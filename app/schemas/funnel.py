@@ -339,6 +339,7 @@ class FunnelDashboardTracking(BaseModel):
 
 class FunnelDashboardVslWatch(BaseModel):
     avg_seconds: float
+    video_seconds: Optional[float] = None  # length of the watched video (average if several)
     sessions: int
     plays: int = 0
     play_rate: Optional[float] = None  # fraction 0–1; unique plays / visitors
