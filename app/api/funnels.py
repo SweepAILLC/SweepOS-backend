@@ -270,6 +270,28 @@ def list_funnel_ad_spend(
     ]
 
 
+@router.get("/ad-spend/total")
+def get_funnel_ad_spend_total(
+    start: str = Query(..., description="YYYY-MM-DD inclusive"),
+    end: str = Query(..., description="YYYY-MM-DD inclusive"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Total ad spend across all paid funnels for the range, with scorecard overrides
+    applied: the figure the "All paid funnels" view shows. Home's blended ROAS divides
+    cash collected by it.
+    """
+    from app.services.funnel_dashboard import total_paid_ad_spend
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    window_start, window_end = _parse_ymd(start, "start"), _parse_ymd(end, "end")
+    if window_end < window_start:
+        raise HTTPException(status_code=400, detail="end must be on or after start")
+    spend = total_paid_ad_spend(db, org_id, window_start, window_end)
+    return {"start": window_start.isoformat(), "end": window_end.isoformat(), "spend_usd": spend}
+
+
 @router.put("/ad-spend", response_model=Optional[FunnelAdSpendRead])
 def put_funnel_ad_spend(
     body: FunnelAdSpendIn,
