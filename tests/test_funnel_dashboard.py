@@ -301,3 +301,28 @@ def test_total_paid_ad_spend_is_zero_when_spend_starts_after_window():
     with patch.object(fd, "weekly_metric_values") as wmv:
         assert fd.total_paid_ad_spend(db, uuid.uuid4(), WS, WE) == 0.0
     wmv.assert_not_called()
+
+
+def test_total_paid_ad_spend_caps_far_future_end():
+    db = _spend_db(date(2026, 9, 7), None, [])
+    with patch.object(fd, "weekly_metric_values", return_value=({"ad_spend": []}, {})) as wmv:
+        fd.total_paid_ad_spend(db, uuid.uuid4(), WS, date(9999, 12, 31))
+    weeks = wmv.call_args.args[2]
+    assert weeks[-1] <= date.today() + timedelta(days=366)
+
+
+def test_ad_spend_total_endpoint_uses_selected_org_and_rejects_reversed_range():
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import funnels as api
+
+    home_org, selected_org = uuid.uuid4(), uuid.uuid4()
+    user = SimpleNamespace(org_id=home_org, selected_org_id=selected_org)
+    with patch.object(fd, "total_paid_ad_spend", return_value=12.5) as total:
+        out = api.get_funnel_ad_spend_total(start="2026-09-01", end="2026-09-21", db=MagicMock(), current_user=user)
+    assert out == {"start": "2026-09-01", "end": "2026-09-21", "spend_usd": 12.5}
+    assert total.call_args.args[1] == selected_org
+    with pytest.raises(HTTPException) as exc:
+        api.get_funnel_ad_spend_total(start="2026-09-21", end="2026-09-01", db=MagicMock(), current_user=user)
+    assert exc.value.status_code == 400

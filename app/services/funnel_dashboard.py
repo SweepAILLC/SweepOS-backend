@@ -134,6 +134,8 @@ def total_paid_ad_spend(db: Session, org_id: uuid.UUID, window_start: date, wind
     if not earliest:
         return 0.0
     window_start = max(window_start, min(earliest))
+    # Spend is never logged years ahead; a far-future end would only loop over empty weeks.
+    window_end = min(window_end, date.today() + timedelta(days=366))
     if window_end < window_start:
         return 0.0
     weeks = scorecard_weeks(window_start, window_end)
