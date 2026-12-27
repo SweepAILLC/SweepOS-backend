@@ -4,9 +4,11 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import JSON, Column, MetaData, String, Table, create_engine
 from sqlalchemy.orm import Session
 
+from app.schemas.funnel import FunnelDashboardVslWatch
 from app.services import funnel_dashboard as fd
 from app.services.kpi_integration_sync import FunnelFacts
 
@@ -214,6 +216,42 @@ def test_summarize_vsl_watch_caps_play_rate_at_one():
     assert out["play_rate"] == 1.0
 
 
+def test_summarize_vsl_watch_reports_video_length():
+    rows = [
+        # Length is null until the player has loaded it.
+        ("s1", "v1", "video_play", {"watched_seconds": 0, "duration": None}),
+        ("s1", "v1", "video_watch_heartbeat", {"watched_seconds": 60, "duration": 300.0}),
+        ("s2", "v2", "video_watch_heartbeat", {"watched_seconds": 30, "duration": 300.0}),
+    ]
+    out = fd.summarize_vsl_watch(rows)
+    assert (out["avg_seconds"], out["video_seconds"]) == (45.0, 300.0)
+
+
+def test_vsl_watch_response_schema_keeps_every_field():
+    """The endpoint's response model drops fields it does not declare."""
+    rows = [("s1", "v1", "video_play", {"watched_seconds": 60, "duration": 300})]
+    out = fd.summarize_vsl_watch(rows, visitors=2)
+    assert FunnelDashboardVslWatch(**out).model_dump() == out
+
+
+def test_summarize_vsl_watch_length_follows_the_longest_watch():
+    rows = [
+        ("s1", "v1", "video_play", {"watched_seconds": 5, "duration": 60}),
+        ("s1", "v1", "video_watch_heartbeat", {"watched_seconds": 90, "duration": 300}),
+        ("s1", "v1", "video_pause", {"watched_seconds": 10, "duration": 60}),
+        # Watched nothing, so its length must not count.
+        ("s2", "v2", "video_play", {"watched_seconds": 0, "duration": 1000}),
+    ]
+    assert fd.summarize_vsl_watch(rows)["video_seconds"] == 300.0
+
+
+@pytest.mark.parametrize("bad", [None, 0, -5, "abc", "nan", "inf", {}])
+def test_summarize_vsl_watch_ignores_unusable_length(bad):
+    rows = [("s1", "v1", "video_watch_heartbeat", {"watched_seconds": 20, "duration": bad})]
+    out = fd.summarize_vsl_watch(rows)
+    assert (out["avg_seconds"], out["video_seconds"]) == (20.0, None)
+
+
 def test_summarize_vsl_watch_empty_is_none():
     assert fd.summarize_vsl_watch([], visitors=10) is None
 
@@ -244,6 +282,7 @@ def test_summarize_vsl_watch_reads_real_query_rows():
     assert not isinstance(rows[0], (tuple, list))
     assert fd.summarize_vsl_watch(rows, visitors=10) == {
         "avg_seconds": 45.4,
+        "video_seconds": None,
         "sessions": 1,
         "plays": 1,
         "play_rate": 0.1,
