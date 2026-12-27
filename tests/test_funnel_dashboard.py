@@ -257,3 +257,72 @@ def test_dashboard_hands_its_weekly_values_to_the_scorecard():
     # A campaign toggle narrows ad spend, so the scorecard recomputes instead.
     _run_dashboard("paid", facts=_facts(), campaign_meta_id="123")
     assert _run_dashboard.last_scorecard_kwargs["current_values"] is None
+
+
+def _spend_db(earliest_spend, earliest_override, funnel_ids):
+    """MagicMock session: two min() scalars (spend row, ad_spend override), then the org's funnel ids."""
+    db = MagicMock()
+    db.query.return_value.filter.return_value.scalar.side_effect = [earliest_spend, earliest_override]
+    db.query.return_value.filter.return_value.all.return_value = [(f,) for f in funnel_ids]
+    return db
+
+
+def test_total_paid_ad_spend_uses_paid_override_applied_weeks():
+    org, f1 = uuid.uuid4(), uuid.uuid4()
+    db = _spend_db(date(2026, 8, 31), None, [f1])
+    values = {"ad_spend": [100.0, None, 250.5]}
+    with patch.object(fd, "weekly_metric_values", return_value=(values, {})) as wmv:
+        assert fd.total_paid_ad_spend(db, org, WS, WE) == 350.5
+    args, kwargs = wmv.call_args
+    assert args[1] == org
+    assert args[2] == [date(2026, 9, 7), date(2026, 9, 14), date(2026, 9, 21)]  # Mondays in the window
+    assert args[3] == "paid" and args[4] is None and args[5] == {f1}
+    assert kwargs["include_ads"] is True
+
+
+def test_total_paid_ad_spend_clamps_all_time_to_first_spend():
+    org = uuid.uuid4()
+    db = _spend_db(date(2026, 9, 14), date(2026, 9, 7), [])
+    with patch.object(fd, "weekly_metric_values", return_value=({"ad_spend": [1.0, 2.0]}, {})) as wmv:
+        assert fd.total_paid_ad_spend(db, org, date(2000, 1, 1), WE) == 3.0
+    # The earlier of the two (the override's week) is where counting starts.
+    assert wmv.call_args.args[2] == [date(2026, 9, 7), date(2026, 9, 14), date(2026, 9, 21)]
+
+
+def test_total_paid_ad_spend_is_zero_without_any_spend():
+    db = _spend_db(None, None, [])
+    with patch.object(fd, "weekly_metric_values") as wmv:
+        assert fd.total_paid_ad_spend(db, uuid.uuid4(), WS, WE) == 0.0
+    wmv.assert_not_called()
+
+
+def test_total_paid_ad_spend_is_zero_when_spend_starts_after_window():
+    db = _spend_db(date(2026, 10, 5), None, [])
+    with patch.object(fd, "weekly_metric_values") as wmv:
+        assert fd.total_paid_ad_spend(db, uuid.uuid4(), WS, WE) == 0.0
+    wmv.assert_not_called()
+
+
+def test_total_paid_ad_spend_caps_far_future_end():
+    db = _spend_db(date(2026, 9, 7), None, [])
+    with patch.object(fd, "weekly_metric_values", return_value=({"ad_spend": []}, {})) as wmv:
+        fd.total_paid_ad_spend(db, uuid.uuid4(), WS, date(9999, 12, 31))
+    weeks = wmv.call_args.args[2]
+    assert weeks[-1] <= date.today() + timedelta(days=366)
+
+
+def test_ad_spend_total_endpoint_uses_selected_org_and_rejects_reversed_range():
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import funnels as api
+
+    home_org, selected_org = uuid.uuid4(), uuid.uuid4()
+    user = SimpleNamespace(org_id=home_org, selected_org_id=selected_org)
+    with patch.object(fd, "total_paid_ad_spend", return_value=12.5) as total:
+        out = api.get_funnel_ad_spend_total(start="2026-09-01", end="2026-09-21", db=MagicMock(), current_user=user)
+    assert out == {"start": "2026-09-01", "end": "2026-09-21", "spend_usd": 12.5}
+    assert total.call_args.args[1] == selected_org
+    with pytest.raises(HTTPException) as exc:
+        api.get_funnel_ad_spend_total(start="2026-09-21", end="2026-09-01", db=MagicMock(), current_user=user)
+    assert exc.value.status_code == 400

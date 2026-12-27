@@ -109,6 +109,43 @@ def list_ad_spend(
     return q.order_by(FunnelAdSpend.week_start.asc()).all()
 
 
+def total_paid_ad_spend(db: Session, org_id: uuid.UUID, window_start: date, window_end: date) -> float:
+    """
+    Ad spend across every paid funnel for the window, in USD: the same override-applied
+    weekly values as the "All paid funnels" scorecard and its money row
+    (compute_funnel_dashboard with channel "paid"), so a hand-edited or agent-set
+    ad_spend cell counts here too. Weeks count when their Monday is in the window
+    (scorecard_weeks), matching the Funnels page.
+    """
+    from app.models.funnel_scorecard_override import FunnelScorecardOverride
+
+    # Spend only exists from the first logged spend row or ad_spend override on, so an
+    # "All time" window (start 2000-01-01) doesn't compute decades of empty weeks.
+    earliest = [
+        d
+        for d in (
+            db.query(func.min(FunnelAdSpend.week_start)).filter(FunnelAdSpend.org_id == org_id).scalar(),
+            db.query(func.min(FunnelScorecardOverride.week_start))
+            .filter(FunnelScorecardOverride.org_id == org_id, FunnelScorecardOverride.metric_key == "ad_spend")
+            .scalar(),
+        )
+        if d is not None
+    ]
+    if not earliest:
+        return 0.0
+    window_start = max(window_start, min(earliest))
+    # Spend is never logged years ahead; a far-future end would only loop over empty weeks.
+    window_end = min(window_end, date.today() + timedelta(days=366))
+    if window_end < window_start:
+        return 0.0
+    weeks = scorecard_weeks(window_start, window_end)
+    if not weeks:
+        return 0.0
+    org_funnel_ids = {fid for (fid,) in db.query(Funnel.id).filter(Funnel.org_id == org_id).all()}
+    values, _ = weekly_metric_values(db, org_id, weeks, "paid", None, org_funnel_ids, include_ads=True)
+    return round(sum(v or 0 for v in values["ad_spend"]), 2)
+
+
 def _ratio(n: float, d: float, digits: int = 2) -> Optional[float]:
     """Zero denominators render as "—" on the UI, never 0 or infinity."""
     return round(n / d, digits) if d else None
