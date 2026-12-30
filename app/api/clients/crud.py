@@ -13,7 +13,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import and_, desc, func, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.concurrency import run_in_threadpool
@@ -73,7 +73,7 @@ from app.services.call_insight_service import (
     refresh_latest_call_insight_background,
 )
 from app.services.client_delete_service import purge_client_dependencies
-from app.services.client_merge_service import LINKS_META, after_merge, merge_into
+from app.services.client_merge_service import CREDIT_META, LINKS_META, after_merge, lost_to_another_change, merge_into
 
 def list_clients(
     lifecycle_state: Optional[LifecycleState] = Query(None),
@@ -350,11 +350,13 @@ def update_client(
         if "meta" in update_data:
             # The browser sends back the whole meta it loaded, which can predate a conversation
             # link. Link records are only changed by linking.
+            link_keys = (LINKS_META, CREDIT_META)
             new_meta = update_data.pop("meta")
             if new_meta:
-                new_meta = {k: v for k, v in new_meta.items() if k != LINKS_META}
-            links = client.meta.get(LINKS_META) if isinstance(client.meta, dict) else None
-            client.meta = {**(new_meta or {}), LINKS_META: links} if links else new_meta
+                new_meta = {k: v for k, v in new_meta.items() if k not in link_keys}
+            current_meta = client.meta if isinstance(client.meta, dict) else {}
+            links = {k: current_meta[k] for k in link_keys if current_meta.get(k)}
+            client.meta = {**(new_meta or {}), **links} if links else new_meta
             flag_modified(client, "meta")
 
         # Apply remaining scalar updates
@@ -517,28 +519,27 @@ def merge_clients(
     if len(body.client_ids) < 2:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least 2 client IDs required to merge")
 
-    # Load all clients, same org only
-    clients = db.query(Client).filter(
-        Client.id.in_(body.client_ids),
-        Client.org_id == org_id,
-    ).order_by(Client.id).populate_existing().with_for_update().all()
-    # Locked in id order, like linking a conversation, so the two take turns.
-    clients.sort(key=lambda c: (c.created_at is None, c.created_at))
-
-    if len(clients) < 2:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Fewer than 2 clients found for the given IDs in this organization",
-        )
-
-    keep = clients[0]
     try:
+        # Same org only. Locked in id order, like linking a conversation, so the two take turns.
+        clients = db.query(Client).filter(
+            Client.id.in_(body.client_ids),
+            Client.org_id == org_id,
+        ).order_by(Client.id).populate_existing().with_for_update().all()
+        clients.sort(key=lambda c: (c.created_at is None, c.created_at))
+        if len(clients) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Fewer than 2 clients found for the given IDs in this organization",
+            )
+        keep = clients[0]
         merge_into(db, org_id, keep, clients[1:])
         db.commit()
         db.refresh(keep)
-    except IntegrityError as e:
+    except DBAPIError as e:
+        if not lost_to_another_change(e):
+            raise
         db.rollback()
-        LOG.exception("merge_clients integrity error org=%s ids=%s", org_id, body.client_ids)
+        LOG.exception("merge_clients conflict org=%s ids=%s", org_id, body.client_ids)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Could not merge clients due to conflicting related records. Try again or contact support.",

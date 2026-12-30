@@ -11,6 +11,7 @@ from typing import List, Optional
 from uuid import UUID
 
 from sqlalchemy import Text, cast
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -68,16 +69,20 @@ MOVED_MODELS = (
 )
 
 
-# Client.meta key: conversations a person linked to the card, and how the card was before, as
-# {thread id: {"handle": bool, "setter_before": user id or None, "setter_given": user id or None,
-# "booked_before": bool}}. handle: the link filled in the Instagram handle. setter_given: the
-# credit the conversation last put on the card; absent when it never changed the credit.
-# Undoing a link restores only that.
+# Client.meta key: conversations a person linked to the card, as {thread id: {"handle": bool,
+# "stage": lifecycle state or None}}. handle: the link filled in the Instagram handle. stage:
+# the card's stage when it was linked, None before booking. Undoing a link restores only that.
 LINKS_META = "instagram_links"
+# Client.meta key: the setter credit those conversations gave, newest last, as
+# [[thread id, user id or None], ...]. The first entry has no thread: the setter from before.
+CREDIT_META = "instagram_credit"
 
 
 # Client.meta keys that belong to the card's current stage (see client_automation).
 LIFECYCLE_KEYS = ("lifecycle_manual_at", "lifecycle_manual_stage", "lifecycle_terminal_at")
+FOLLOW_UP_KEYS = ("follow_up_due_at", "follow_up_anchor_at")
+# Stages with a follow-up window; the others ignore those keys.
+FOLLOW_UP_STAGES = (LifecycleState.COLD_LEAD, LifecycleState.ENGAGED, LifecycleState.NO_SHOW)
 
 # On meta.prospect, set by funnel capture for a form that was started but not submitted.
 OPT_IN_PENDING_KEY = "opt_in_pending"
@@ -142,14 +147,36 @@ def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
         meta["prospect"] = prospect
     for c in to_remove:
         other = _meta(c)
-        for key in ("ghl_contact_id", "follow_up_due_at"):
-            if other.get(key) and not meta.get(key):
-                meta[key] = other[key]
+        if other.get("ghl_contact_id") and not meta.get("ghl_contact_id"):
+            meta["ghl_contact_id"] = other["ghl_contact_id"]
         if isinstance(other.get("post_sales"), dict):
             meta["post_sales"] = {**other["post_sales"], **(meta.get("post_sales") or {})}
     if meta:
         keep.meta = meta
         flag_modified(keep, "meta")
+
+
+def _follow_up_source(best: Client, cards: List[Client]) -> Client:
+    """The card whose follow-up window the combined card keeps: the latest one among the cards
+    in the stage it takes. A later date set on another card counts when those have none."""
+    from app.services.client_automation import get_follow_up_due_at
+
+    if best.lifecycle_state not in FOLLOW_UP_STAGES:
+        return best
+
+    def due(c: Client) -> datetime:
+        return get_follow_up_due_at(c) or datetime.min
+
+    source = max((c for c in cards if c.lifecycle_state == best.lifecycle_state), key=due)
+    if not _meta(source).get("follow_up_due_at"):
+        source = max([source] + [c for c in cards if _meta(c).get("follow_up_due_at")], key=due)
+    return source
+
+
+def lost_to_another_change(error: DBAPIError) -> bool:
+    """The write collided with another change to the same cards (a deadlock or a conflicting
+    row), so trying again can work. Anything else is a real failure."""
+    return isinstance(error, IntegrityError) or getattr(error.orig, "pgcode", None) == "40P01"
 
 
 def _move_setter_claims(db: Session, org_id: UUID, keep_id: UUID, remove_ids: List[UUID]) -> None:
@@ -173,18 +200,24 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
         reconcile_call_insights_for_client_merge,
         refresh_insight_summary_from_latest_stored_insight,
     )
+    from app.services.client_automation import get_follow_up_due_at
     from app.services.client_delete_service import purge_client_dependencies
 
     keep_id = keep.id
     remove_ids = [c.id for c in to_remove]
 
-    kept_booked = not is_pre_booking(keep)
+    kept_stage = None if is_pre_booking(keep) else keep.lifecycle_state.value
     best = max([keep] + to_remove, key=lambda c: STATE_PRIORITY.get(c.lifecycle_state, 0))
+    # The stage comes with its timing: a recent move by hand stays protected from automation,
+    # and an old follow-up date does not expire a newer stage.
+    window = _follow_up_source(best, [keep] + to_remove)
+    window_ends = get_follow_up_due_at(window)
+    timing = {k: v for k, v in _meta(best).items() if k in LIFECYCLE_KEYS}
+    timing.update({k: v for k, v in _meta(window).items() if k in FOLLOW_UP_KEYS})
+    rest = {k: v for k, v in _meta(keep).items() if k not in LIFECYCLE_KEYS + FOLLOW_UP_KEYS}
+    if keep.meta or timing:
+        keep.meta = {**rest, **timing}
     keep.lifecycle_state = best.lifecycle_state
-    if best is not keep:
-        # The stage comes with its timing: a recent move by hand stays protected from automation.
-        timing = {k: v for k, v in _meta(best).items() if k in LIFECYCLE_KEYS}
-        keep.meta = {**{k: v for k, v in _meta(keep).items() if k not in LIFECYCLE_KEYS}, **timing}
     if best is not keep and best.lifecycle_state == LifecycleState.NO_CLOSE and _meta(best).get("no_close"):
         keep.meta = {**_meta(keep), "no_close": _meta(best)["no_close"]}
 
@@ -193,17 +226,10 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     for c in to_remove:
         takes_handle = _blank(keep.instagram) and not _blank(c.instagram)
         for thread_id, filled in (_meta(c).get(LINKS_META) or {}).items():
-            record = {
+            links[thread_id] = {
                 "handle": bool(takes_handle and filled.get("handle")),
-                "booked_before": kept_booked or bool(filled.get("booked_before")),
+                "stage": kept_stage or filled.get("stage"),
             }
-            if keep.setter_user_id:
-                record["setter_before"] = str(keep.setter_user_id)
-            else:
-                record["setter_before"] = filled.get("setter_before")
-                if "setter_given" in filled:
-                    record["setter_given"] = filled["setter_given"]
-            links[thread_id] = record
         for field in ("first_name", "last_name", "phone", "instagram", "stripe_customer_id"):
             if not _blank(getattr(c, field)) and _blank(getattr(keep, field)):
                 setattr(keep, field, getattr(c, field))
@@ -211,6 +237,11 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
             keep.dialed_at = c.dialed_at
         if keep.setter_user_id is None:
             keep.setter_user_id = c.setter_user_id
+            if c.setter_user_id is not None:
+                # The credit comes with how the card got it.
+                keep.meta = {k: v for k, v in _meta(keep).items() if k != CREDIT_META}
+                if _meta(c).get(CREDIT_META):
+                    keep.meta = {**keep.meta, CREDIT_META: _meta(c)[CREDIT_META]}
         if not keep.offer_enrollment and c.offer_enrollment:
             keep.offer_enrollment = c.offer_enrollment
         if not keep.lead_priority_override and c.lead_priority_override:
@@ -225,6 +256,11 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     if links:
         keep.meta = {**_meta(keep), LINKS_META: links}
         flag_modified(keep, "meta")
+
+    # Without a date of its own the window counts from the card's age, now that of the oldest card.
+    merged_ends = get_follow_up_due_at(keep)
+    if keep.lifecycle_state in FOLLOW_UP_STAGES and window_ends and merged_ends and merged_ends < window_ends:
+        keep.meta = {**_meta(keep), "follow_up_due_at": window_ends.isoformat() + "Z"}
 
     # Every address is kept; the kept card's own primary email stays the primary one.
     all_emails = keep.get_all_emails_normalized()

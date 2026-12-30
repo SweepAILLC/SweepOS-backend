@@ -21,7 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select, true
 from sqlalchemy.dialects.postgresql import array
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
@@ -37,6 +37,7 @@ from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
 from app.services import instagram_dm_assignment as assignment
 from app.services import instagram_dm_link as linking
+from app.services.client_merge_service import lost_to_another_change
 from app.services.org_user_context import user_can_manage_org_integrations
 
 logger = logging.getLogger(__name__)
@@ -673,6 +674,21 @@ def send_message(
     return _message(event)
 
 
+@contextmanager
+def _card_conflicts(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID):
+    """Turn a change that lost to another change on the same card into a 409."""
+    try:
+        yield
+    except linking.LinkError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except DBAPIError as e:
+        if not lost_to_another_change(e):
+            raise
+        db.rollback()
+        logger.exception("instagram_dm card change: conflict org=%s thread=%s", org_id, thread_id)
+        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
+
+
 @router.put("/threads/{thread_id}/stage", response_model=ThreadSummary)
 def set_thread_stage(
     thread_id: uuid.UUID,
@@ -684,7 +700,8 @@ def set_thread_stage(
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     try:
-        pipeline.set_stage(db, org_id, conv, body.stage)
+        with _card_conflicts(db, org_id, thread_id):
+            pipeline.set_stage(db, org_id, conv, body.stage)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     db.refresh(conv)
@@ -708,14 +725,15 @@ def set_thread_assignee(
     conv = _get_conv(db, org_id, thread_id)
     actor_id = current_user.id if isinstance(current_user.id, uuid.UUID) else uuid.UUID(str(current_user.id))
     try:
-        assignment.assign(
-            db,
-            org_id,
-            conv,
-            body.user_id,
-            actor_id=actor_id,
-            is_admin=user_can_manage_org_integrations(current_user, db),
-        )
+        with _card_conflicts(db, org_id, thread_id):
+            assignment.assign(
+                db,
+                org_id,
+                conv,
+                body.user_id,
+                actor_id=actor_id,
+                is_admin=user_can_manage_org_integrations(current_user, db),
+            )
     except assignment.AssignmentError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
     db.refresh(conv)
@@ -754,22 +772,6 @@ def set_thread_read(
     conv.read_at = datetime.now(timezone.utc) if body.read else None
     db.commit()
     return _thread_summary(db, org_id, conv)
-
-
-@contextmanager
-def _card_conflicts(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID):
-    """Turn a change that lost to another change on the same card into a 409."""
-    try:
-        yield
-    except linking.LinkError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
-    except (IntegrityError, OperationalError) as e:
-        # 40P01: deadlock with another change to the same card. Anything else operational is an outage.
-        if isinstance(e, OperationalError) and getattr(e.orig, "pgcode", None) != "40P01":
-            raise
-        db.rollback()
-        logger.exception("instagram_dm card change: conflict org=%s thread=%s", org_id, thread_id)
-        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
 
 
 @router.put("/threads/{thread_id}/lead", response_model=LeadResponse)

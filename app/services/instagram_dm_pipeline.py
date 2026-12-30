@@ -90,28 +90,22 @@ def made_from_chat(client: Client, conv: InstagramConversation) -> bool:
 
 
 def _find_or_create_client(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Client:
-    if conv.client_id:
-        client = (
-            db.query(Client)
-            .filter(Client.id == conv.client_id, Client.org_id == org_id)
-            .populate_existing()
-            .with_for_update()
-            .first()
-        )
-        if client:
-            return client
-    handle = _handle(conv.participant_username)
-    if handle:
-        client = (
-            db.query(Client)
+    """The thread's card, held for a change: the one it is on, else one with the same handle,
+    else a new one. Raises LinkError when the thread moves to another card meanwhile."""
+    from app.services.instagram_dm_link import lock_cards
+
+    handle, same_handle = _handle(conv.participant_username), None
+    if handle and not conv.client_id:
+        same_handle = (
+            db.query(Client.id)
             .filter(Client.org_id == org_id, func.lower(func.ltrim(func.trim(Client.instagram), "@")) == handle)
             .order_by(Client.created_at)
-            .populate_existing()
-            .with_for_update()
-            .first()
+            .limit(1)
+            .scalar()
         )
-        if client:
-            return client
+    client = lock_cards(db, org_id, conv, same_handle).get(conv.client_id or same_handle)
+    if client:
+        return client
     client = Client(
         org_id=org_id,
         first_name=conv.participant_username or "Instagram lead",
@@ -134,6 +128,9 @@ def set_stage(db: Session, org_id: uuid.UUID, conv: InstagramConversation, stage
         raise ValueError("Turn Lead on for this conversation before giving it a pipeline stage.")
     new_state = STAGE_TO_STATE[stage]
     client = _find_or_create_client(db, org_id, conv)
+    if not conv.is_lead:
+        # Turned off by someone else while this waited for the card.
+        raise ValueError("Turn Lead on for this conversation before giving it a pipeline stage.")
     prev = stage_for_state(client.lifecycle_state)
     prev_value = getattr(client.lifecycle_state, "value", client.lifecycle_state)
     entered_dead = new_state == LifecycleState.DEAD and prev_value != LifecycleState.DEAD.value
@@ -143,8 +140,9 @@ def set_stage(db: Session, org_id: uuid.UUID, conv: InstagramConversation, stage
     from app.services.instagram_dm_link import record_credit
 
     # An unowned thread says nothing about credit, so it must not clear the card's setter.
+    previous = client.setter_user_id
     if conv.assigned_rep_user_id is not None and sync_setter(client, conv.assigned_rep_user_id):
-        record_credit(client, conv)
+        record_credit(client, conv, previous)
     apply_manual_lifecycle_change(client, new_state)
     conv.client_id = client.id
     if entered_dead:

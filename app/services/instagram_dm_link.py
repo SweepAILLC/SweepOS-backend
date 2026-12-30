@@ -15,10 +15,10 @@ from sqlalchemy import and_, case, func, literal, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import Client
+from app.models.client import Client, LifecycleState
 from app.models.instagram_conversation import InstagramConversation
 from app.models.user import User
-from app.services.client_merge_service import LINKS_META, after_merge, merge_into
+from app.services.client_merge_service import CREDIT_META, LINKS_META, after_merge, merge_into
 from app.services.instagram_dm_assignment import is_pre_booking
 from app.services.instagram_dm_pipeline import _handle, made_from_chat
 
@@ -28,6 +28,8 @@ MAX_RESULTS = 8
 # Shorter names and handles match too many people to be worth suggesting.
 MIN_NAME_CHARS = 5
 MIN_EMAIL_CHARS = 6
+# Past the first booking, but waiting to book again.
+LAPSED_STATES = (LifecycleState.NO_SHOW.value, LifecycleState.DEAD.value)
 
 
 class LinkError(Exception):
@@ -120,16 +122,23 @@ def threads_like_client(client: Client):
 MOVED = "This conversation was moved to another card in the meantime. Nothing was changed."
 
 
-def _links(client: Client) -> dict:
+def _meta(client: Client, key: str, empty):
     meta = client.meta if isinstance(client.meta, dict) else {}
-    return dict(meta.get(LINKS_META) or {})
+    return type(empty)(meta.get(key) or empty)
 
 
-def _set_links(client: Client, links: dict) -> None:
+def _links(client: Client) -> dict:
+    return _meta(client, LINKS_META, {})
+
+
+def _set(client: Client, links: dict, credit: list) -> None:
     meta = dict(client.meta) if isinstance(client.meta, dict) else {}
     meta.pop(LINKS_META, None)
+    meta.pop(CREDIT_META, None)
     if links:
         meta[LINKS_META] = links
+        if len(credit) > 1:
+            meta[CREDIT_META] = credit
     client.meta = meta
     flag_modified(client, "meta")
 
@@ -139,56 +148,74 @@ def is_linked_by_hand(client: Client) -> bool:
     return bool(_links(client))
 
 
-def record_credit(client: Client, conv: InstagramConversation) -> None:
-    """Note that this linked conversation just changed the card's setter, so unlinking can undo it."""
-    links = _links(client)
-    if str(conv.id) in links:
-        given = str(client.setter_user_id) if client.setter_user_id else None
-        _set_links(client, {**links, str(conv.id): {**links[str(conv.id)], "setter_given": given}})
+def _text(user_id: Optional[uuid.UUID]) -> Optional[str]:
+    return str(user_id) if user_id else None
+
+
+def record_credit(client: Client, conv: InstagramConversation, previous: Optional[uuid.UUID]) -> None:
+    """Note that this linked conversation just changed the card's setter from previous, so
+    unlinking can undo it."""
+    links, thread = _links(client), str(conv.id)
+    if thread not in links:
+        return
+    credit = _meta(client, CREDIT_META, [])
+    if not credit or credit[-1][1] != _text(previous):
+        # Someone else set the setter since: that is what undoing goes back to.
+        credit = [[None, _text(previous)]]
+    credit = [c for c in credit if c[0] != thread] + [[thread, _text(client.setter_user_id)]]
+    _set(client, links, credit)
+
+
+def _credit_can_go(client: Client, stage: Optional[str]) -> bool:
+    """A lead that booked while the conversation was linked keeps its setter. stage is the
+    card's stage when it was linked, None before booking."""
+    if is_pre_booking(client):
+        return True
+    if stage in LAPSED_STATES:
+        return client.lifecycle_state.value in LAPSED_STATES
+    return stage is not None
 
 
 def undo_link(db: Session, client: Client, conv: InstagramConversation) -> None:
     """Put the card back to how it was before this conversation was linked, and nothing else."""
-    links = _links(client)
-    filled = links.pop(str(conv.id), None)
+    links, thread = _links(client), str(conv.id)
+    filled = links.pop(thread, None)
     if filled is None:
         return
     if filled.get("handle") and _handle(client.instagram) == _handle(conv.participant_username):
         client.instagram = None
-    if "setter_given" in filled:
-        given, before = filled["setter_given"], filled.get("setter_before")
-        # Conversations linked later saw this credit as the original one.
-        links = {
-            t: {**r, "setter_before": before} if given and r.get("setter_before") == given else r
-            for t, r in links.items()
-        }
-        # Credit this conversation gave goes back to whoever had it. A lead that booked while
-        # the conversation was linked keeps its setter.
-        current = str(client.setter_user_id) if client.setter_user_id else None
-        if current == given and (is_pre_booking(client) or filled.get("booked_before")):
-            user = db.query(User.id).filter(User.id == uuid.UUID(before)).first() if before else None
-            client.setter_user_id = user.id if user else None
-            if user is None:
-                # Another conversation on the card may still have an owner to credit.
-                other = (
-                    db.query(InstagramConversation.id, InstagramConversation.assigned_rep_user_id)
-                    .filter(
-                        InstagramConversation.org_id == client.org_id,
-                        InstagramConversation.client_id == client.id,
-                        InstagramConversation.id != conv.id,
-                        InstagramConversation.assigned_rep_user_id.isnot(None),
-                    )
-                    .order_by(InstagramConversation.id)
-                    .first()
-                )
-                if other:
-                    client.setter_user_id = other.assigned_rep_user_id
-                    if str(other.id) in links:
-                        links[str(other.id)] = {
-                            **links[str(other.id)], "setter_before": None,
-                            "setter_given": str(other.assigned_rep_user_id),
-                        }
-    _set_links(client, links)
+    credit = _meta(client, CREDIT_META, [])
+    gives_credit = bool(credit) and credit[-1] == [thread, _text(client.setter_user_id)]
+    credit = [c for c in credit if c[0] != thread]
+    _set(client, links, credit)
+    if not gives_credit or not _credit_can_go(client, filled.get("stage")):
+        return
+    # Back to the credit from before, skipping people whose account is gone.
+    previous = client.setter_user_id
+    client.setter_user_id = None
+    while credit:
+        user_id = credit[-1][1]
+        if user_id is None or db.query(User.id).filter(User.id == uuid.UUID(user_id)).first():
+            client.setter_user_id = uuid.UUID(user_id) if user_id else None
+            break
+        credit.pop()
+    _set(client, links, credit)
+    if client.setter_user_id is None and previous is not None:
+        # Another conversation on the card may still have an owner to credit.
+        other = (
+            db.query(InstagramConversation)
+            .filter(
+                InstagramConversation.org_id == client.org_id,
+                InstagramConversation.client_id == client.id,
+                InstagramConversation.id != conv.id,
+                InstagramConversation.assigned_rep_user_id.isnot(None),
+            )
+            .order_by(InstagramConversation.id)
+            .first()
+        )
+        if other:
+            client.setter_user_id = other.assigned_rep_user_id
+            record_credit(client, other, None)
 
 
 def lock_cards(
@@ -245,31 +272,27 @@ def link(
         if thread not in _links(current):
             # Not linked by hand: the chat made this card, or found it by handle.
             made = made_from_chat(current, conv)
-            record = {"handle": made, "setter_before": None, "booked_before": False}
-            setter = current.setter_user_id
-            if setter and (made or setter == conv.assigned_rep_user_id):
-                record["setter_given"] = str(setter)
-            _set_links(current, {**_links(current), thread: record})
+            setter, credit = _text(current.setter_user_id), _meta(current, CREDIT_META, [])
+            known = bool(credit) and credit[-1][1] == setter
+            if setter and not known and (made or current.setter_user_id == conv.assigned_rep_user_id):
+                credit = [[None, None], [thread, setter]]
+            _set(current, {**_links(current), thread: {"handle": made, "stage": None}}, credit)
         merge_into(db, org_id, client, [current])
-        filled = dict(_links(client)[thread])
     else:
         if current is not None:
             undo_link(db, current, conv)
-        filled = {
-            "handle": False,
-            "setter_before": str(client.setter_user_id) if client.setter_user_id else None,
-            "booked_before": not is_pre_booking(client),
-        }
+        stage = None if is_pre_booking(client) else client.lifecycle_state.value
+        _set(client, {**_links(client), thread: {"handle": False, "stage": stage}}, _meta(client, CREDIT_META, []))
     conv.client_id = client.id
     handle = _handle(conv.participant_username)
     if handle and not _handle(client.instagram):
         client.instagram = handle
-        filled["handle"] = True
+        links = _links(client)
+        _set(client, {**links, thread: {**links[thread], "handle": True}}, _meta(client, CREDIT_META, []))
     # The conversation's owner gets setter credit only where nobody has it yet.
     if client.setter_user_id is None and conv.assigned_rep_user_id is not None:
         client.setter_user_id = conv.assigned_rep_user_id
-        filled.update(setter_before=None, setter_given=str(conv.assigned_rep_user_id))
-    _set_links(client, {**_links(client), thread: filled})
+        record_credit(client, conv, None)
     db.commit()
     if merged:
         after_merge(db, org_id, client)

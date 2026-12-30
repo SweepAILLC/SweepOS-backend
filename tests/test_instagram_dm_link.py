@@ -2,13 +2,14 @@
 import threading
 import time
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import OperationalError
 
 from app.api.clients.crud import merge_clients, update_client
+from app.api.deps import get_current_user
 from app.models.client import Client, LifecycleState
 from app.models.client_checkin import ClientCheckIn
 from app.models.fathom_call_record import FathomCallRecord
@@ -634,6 +635,9 @@ def test_unlinking_one_of_two_conversations_keeps_the_shared_setter(db):
 def test_a_deadlock_is_a_conflict_and_an_outage_is_not(db, monkeypatch):
     org = _org(db)
     c, t = _thread(db, org)
+    actor = SimpleNamespace(org_id=org.id, selected_org_id=org.id, id=uuid.uuid4())
+    c.app.dependency_overrides[get_current_user] = lambda: actor
+    monkeypatch.setattr("app.api.instagram_inbox.user_can_manage_org_integrations", lambda *a: True)
     monkeypatch.setattr(db, "rollback", lambda: None)
 
     def fail(code):
@@ -645,6 +649,10 @@ def test_a_deadlock_is_a_conflict_and_an_outage_is_not(db, monkeypatch):
         ("instagram_dm_link.link", lambda: _put(c, t["id"], uuid.uuid4())),
         ("instagram_dm_pipeline.set_lead",
          lambda: c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False})),
+        ("instagram_dm_pipeline.set_stage",
+         lambda: c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"})),
+        ("instagram_dm_assignment.assign",
+         lambda: c.put(f"/inbox/threads/{t['id']}/assignee", json={"user_id": None})),
     ):
         monkeypatch.setattr(f"app.services.{target}", fail("40P01"))
         assert call().status_code == 409
@@ -654,55 +662,223 @@ def test_a_deadlock_is_a_conflict_and_an_outage_is_not(db, monkeypatch):
 
 
 @pg
-def test_lead_off_waits_for_a_link_to_the_same_card():
-    """Two real sessions, committed; the test removes only the rows it created."""
+def test_credit_follows_the_other_conversation_when_both_change_owner(db):
+    org = _org(db)
+    a, d, e = _user(db, org), _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    _, other = _thread(db, org, sender=LEAD_2, mid="o1", text="second account")
+    first, second = (_convs(db, org).filter_by(id=uuid.UUID(x["id"])).one() for x in (t, other))
+    for unlink_first, left, leftover in ((other, t, d.id), (t, other, e.id)):
+        first.assigned_rep_user_id, second.assigned_rep_user_id = a.id, None
+        card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.ENGAGED)
+        for thread in (t, other):
+            _put(c, thread["id"], card.id)
+        assign(db, org.id, first, d.id, actor_id=a.id, is_admin=True)
+        assign(db, org.id, second, e.id, actor_id=a.id, is_admin=True)
+        _put(c, unlink_first["id"], None)
+        db.refresh(card)
+        assert card.setter_user_id == leftover
+        _put(c, left["id"], None)
+        db.refresh(card)
+        assert card.setter_user_id is None and "instagram_credit" not in card.meta
+
+
+@pg
+def test_a_setter_picked_by_hand_is_what_undo_returns_to(db):
+    org = _org(db)
+    a, b, picked = _user(db, org), _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": a.id})
+    card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.ENGAGED)
+    _put(c, t["id"], card.id)
+    card.setter_user_id = picked.id
+    db.commit()
+    assign(db, org.id, _convs(db, org).one(), b.id, actor_id=a.id, is_admin=True)
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == picked.id
+
+
+@pg
+@pytest.mark.parametrize("lapsed", [LifecycleState.NO_SHOW, LifecycleState.DEAD])
+def test_a_lapsed_lead_that_books_again_while_linked_keeps_its_setter(db, lapsed):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    for books, setter in ((False, None), (True, owner.id)):
+        card = _card(db, org, first_name="Dana", lifecycle_state=lapsed)
+        _put(c, t["id"], card.id)
+        db.refresh(card)
+        assert card.setter_user_id == owner.id
+        if books:
+            c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"})
+        _put(c, t["id"], None)
+        db.refresh(card)
+        assert card.setter_user_id == setter
+
+
+@pg
+@pytest.mark.parametrize("stage", [LifecycleState.ENGAGED, LifecycleState.NO_SHOW])
+@pytest.mark.parametrize("kept_stage", ["cold_lead", "same"])
+@pytest.mark.parametrize("kept_due", [40, None])
+@pytest.mark.parametrize("active", [True, False])
+def test_an_old_follow_up_date_does_not_expire_the_combined_card(db, stage, kept_stage, kept_due, active):
+    from app.services.client_automation import update_expired_follow_ups
+
+    org = _org(db)
+    now = datetime.utcnow()
+    keep = _card(
+        db, org, first_name="Dana", created_at=now - timedelta(days=90),
+        lifecycle_state=stage if kept_stage == "same" else LifecycleState.COLD_LEAD,
+        meta={"follow_up_due_at": (now - timedelta(days=kept_due)).isoformat() + "Z"} if kept_due else None,
+    )
+    fresh = _card(
+        db, org, first_name="Dana", lifecycle_state=stage, last_activity_at=now - timedelta(days=1) if active else None
+    )
+    _board_merge(db, org, keep, fresh)
+    db.refresh(keep)
+    assert keep.lifecycle_state == stage and update_expired_follow_ups(db, keep) is False
+
+
+@pg
+def test_a_later_follow_up_date_on_the_other_card_is_kept(db):
+    org = _org(db)
+    now = datetime.utcnow()
+    later = (now + timedelta(days=30)).isoformat() + "Z"
+    keep = _card(db, org, first_name="Dana", created_at=now - timedelta(days=9), lifecycle_state=LifecycleState.ENGAGED)
+    other = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.COLD_LEAD, meta={"follow_up_due_at": later})
+    _board_merge(db, org, keep, other)
+    db.refresh(keep)
+    assert keep.meta["follow_up_due_at"] == later
+
+
+@pytest.fixture
+def two_sessions():
+    """Two real sessions on one org with cards A and B (same handle), a chat on A and one on no
+    card. Everything is committed; only the rows created here are removed."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
     from app.models.organization import Organization
-    from app.services.instagram_dm_link import link
-    from app.services.instagram_dm_pipeline import set_lead
 
     engine = create_engine(PG_URL)
-    org_id, card_id = uuid.uuid4(), uuid.uuid4()
-    chat, second = uuid.uuid4(), uuid.uuid4()
+    ids = SimpleNamespace(org=uuid.uuid4(), a=uuid.uuid4(), b=uuid.uuid4(), chat=uuid.uuid4(), second=uuid.uuid4())
     with Session(engine) as setup:
-        setup.add(Organization(id=org_id, name=f"race-{org_id.hex[:6]}", timezone="UTC"))
+        setup.add(Organization(id=ids.org, name=f"race-{ids.org.hex[:6]}", timezone="UTC"))
         setup.flush()
-        setup.add(Client(id=card_id, org_id=org_id, first_name="dana_s", instagram="dana_s"))
+        setup.add(Client(id=ids.a, org_id=ids.org, first_name="dana_s", instagram="dana_s"))
+        setup.add(Client(id=ids.b, org_id=ids.org, first_name="Dana", last_name="Smith"))
         setup.flush()
-        for i, linked in ((chat, card_id), (second, None)):
+        for i, linked in ((ids.chat, ids.a), (ids.second, None)):
             setup.add(InstagramConversation(
-                id=i, org_id=org_id, client_id=linked, ig_thread_id=i.hex, participant_username="dana_s",
+                id=i, org_id=ids.org, client_id=linked, ig_thread_id=i.hex, participant_username="dana_s",
                 is_lead=True,
             ))
         setup.commit()
-    linker, toggler = Session(engine), Session(engine)
-    result = {}
-    real_commit = linker.commit
-    try:
-        linker.commit = linker.flush  # hold the locks until the other request is waiting
-        link(linker, org_id, linker.get(InstagramConversation, second), card_id)
+    one, two = Session(engine), Session(engine)
 
-        def lead_off():
-            result["change"] = set_lead(toggler, org_id, toggler.get(InstagramConversation, chat), False)
+    def race(first, second):
+        """Run first and hold its locks until second is waiting. Returns what second raised or returned."""
+        out, commit = {}, one.commit
+        one.commit = one.flush
+        first(one)
 
-        worker = threading.Thread(target=lead_off)
+        def run():
+            try:
+                out["got"] = second(two)
+            except Exception as e:
+                out["got"] = e
+
+        worker = threading.Thread(target=run)
         worker.start()
         time.sleep(0.5)
-        assert worker.is_alive()
-        real_commit()
+        waited = worker.is_alive()
+        commit()
         worker.join(timeout=10)
-        assert not worker.is_alive()
-        assert result["change"].card_kept_reason == "it was linked by hand"
-        with Session(engine) as check:
-            assert check.get(InstagramConversation, second).client_id == card_id
+        assert waited and not worker.is_alive()
+        two.rollback()
+        return out["got"]
+
+    try:
+        yield SimpleNamespace(ids=ids, race=race, check=lambda: Session(engine))
     finally:
-        linker.close()
-        toggler.close()
+        one.close()
+        two.close()
         with Session(engine) as own_rows:
-            own_rows.query(InstagramConversation).filter_by(org_id=org_id).delete()
-            own_rows.query(Client).filter_by(org_id=org_id).delete()
-            own_rows.query(Organization).filter_by(id=org_id).delete()
+            own_rows.query(InstagramConversation).filter_by(org_id=ids.org).delete()
+            own_rows.query(Client).filter_by(org_id=ids.org).delete()
+            own_rows.query(Organization).filter_by(id=ids.org).delete()
             own_rows.commit()
         engine.dispose()
+
+
+@pg
+def test_lead_off_waits_for_a_link_to_the_same_card(two_sessions):
+    from app.services.instagram_dm_link import link
+    from app.services.instagram_dm_pipeline import set_lead
+
+    r, ids = two_sessions, two_sessions.ids
+    change = r.race(
+        lambda s: link(s, ids.org, s.get(InstagramConversation, ids.second), ids.a),
+        lambda s: set_lead(s, ids.org, s.get(InstagramConversation, ids.chat), False),
+    )
+    assert change.card_kept_reason == "it was linked by hand"
+    with r.check() as s:
+        assert s.get(InstagramConversation, ids.second).client_id == ids.a
+
+
+@pg
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("change", ["stage", "assign", "link"])
+def test_a_change_that_waited_for_a_moved_conversation_is_refused(two_sessions, change, combine):
+    from app.services.instagram_dm_link import LinkError, link
+    from app.services.instagram_dm_pipeline import set_stage
+
+    r, ids = two_sessions, two_sessions.ids
+    changes = {
+        "stage": lambda s, conv: set_stage(s, ids.org, conv, "booked"),
+        "assign": lambda s, conv: assign(s, ids.org, conv, None, actor_id=uuid.uuid4(), is_admin=True),
+        "link": lambda s, conv: link(s, ids.org, conv, ids.b),
+    }
+    got = r.race(
+        lambda s: link(s, ids.org, s.get(InstagramConversation, ids.chat), ids.b, merge_card_id=ids.a if combine else None),
+        lambda s: changes[change](s, s.get(InstagramConversation, ids.chat)),
+    )
+    assert isinstance(got, LinkError) and got.status_code == 409
+    with r.check() as s:
+        cards = {c.id: c for c in s.query(Client).filter_by(org_id=ids.org)}
+        assert set(cards) == ({ids.b} if combine else {ids.a, ids.b})
+        assert all(c.lifecycle_state != LifecycleState.BOOKED for c in cards.values())
+        assert s.get(InstagramConversation, ids.chat).client_id == ids.b
+
+
+@pg
+def test_board_merge_waits_for_a_link(two_sessions):
+    from app.services.instagram_dm_link import link
+
+    r, ids = two_sessions, two_sessions.ids
+    user = SimpleNamespace(id=uuid.uuid4(), org_id=ids.org, selected_org_id=ids.org)
+    r.race(
+        lambda s: link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b),
+        lambda s: merge_clients(MergeClientsRequest(client_ids=[ids.a, ids.b]), s, user),
+    )
+    with r.check() as s:
+        card = s.query(Client).filter_by(org_id=ids.org).one()
+        assert {x.client_id for x in s.query(InstagramConversation).filter_by(org_id=ids.org)} == {card.id}
+        assert str(ids.second) in card.meta["instagram_links"]
+
+
+@pg
+def test_a_profile_save_does_not_change_the_credit_record(db):
+    org = _org(db)
+    first, owner = _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    card = _card(db, org, first_name="Dana", setter_user_id=first.id, lifecycle_state=LifecycleState.ENGAGED)
+    _put(c, t["id"], card.id)
+    assign(db, org.id, _convs(db, org).one(), owner.id, actor_id=first.id, is_admin=True)
+    user = SimpleNamespace(org_id=org.id, selected_org_id=org.id, id=None)
+    update_client(str(card.id), ClientUpdate(meta={"a": 1, "instagram_credit": [[None, None]]}), db=db, current_user=user)
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == first.id and card.meta == {"a": 1}
