@@ -20,7 +20,7 @@ from app.models.instagram_conversation import InstagramConversation
 from app.models.user import User
 from app.services.client_merge_service import LINKS_META, after_merge, merge_into
 from app.services.instagram_dm_assignment import is_pre_booking
-from app.services.instagram_dm_pipeline import _handle
+from app.services.instagram_dm_pipeline import _handle, made_from_chat
 
 logger = logging.getLogger(__name__)
 
@@ -139,25 +139,59 @@ def is_linked_by_hand(client: Client) -> bool:
     return bool(_links(client))
 
 
+def record_credit(client: Client, conv: InstagramConversation) -> None:
+    """Note that this linked conversation just changed the card's setter, so unlinking can undo it."""
+    links = _links(client)
+    if str(conv.id) in links:
+        given = str(client.setter_user_id) if client.setter_user_id else None
+        _set_links(client, {**links, str(conv.id): {**links[str(conv.id)], "setter_given": given}})
+
+
 def undo_link(db: Session, client: Client, conv: InstagramConversation) -> None:
     """Put the card back to how it was before this conversation was linked, and nothing else."""
     links = _links(client)
     filled = links.pop(str(conv.id), None)
     if filled is None:
         return
-    _set_links(client, links)
     if filled.get("handle") and _handle(client.instagram) == _handle(conv.participant_username):
         client.instagram = None
-    # Credit the conversation gave goes back to whoever had it. A lead that booked while the
-    # conversation was linked keeps its setter.
-    given = client.setter_user_id == conv.assigned_rep_user_id
-    if given and (is_pre_booking(client) or filled.get("booked_before")):
-        before = filled.get("setter_before")
-        user = db.query(User.id).filter(User.id == uuid.UUID(before)).first() if before else None
-        client.setter_user_id = user.id if user else None
+    if "setter_given" in filled:
+        given, before = filled["setter_given"], filled.get("setter_before")
+        # Conversations linked later saw this credit as the original one.
+        links = {
+            t: {**r, "setter_before": before} if given and r.get("setter_before") == given else r
+            for t, r in links.items()
+        }
+        # Credit this conversation gave goes back to whoever had it. A lead that booked while
+        # the conversation was linked keeps its setter.
+        current = str(client.setter_user_id) if client.setter_user_id else None
+        if current == given and (is_pre_booking(client) or filled.get("booked_before")):
+            user = db.query(User.id).filter(User.id == uuid.UUID(before)).first() if before else None
+            client.setter_user_id = user.id if user else None
+            if user is None:
+                # Another conversation on the card may still have an owner to credit.
+                other = (
+                    db.query(InstagramConversation.id, InstagramConversation.assigned_rep_user_id)
+                    .filter(
+                        InstagramConversation.org_id == client.org_id,
+                        InstagramConversation.client_id == client.id,
+                        InstagramConversation.id != conv.id,
+                        InstagramConversation.assigned_rep_user_id.isnot(None),
+                    )
+                    .order_by(InstagramConversation.id)
+                    .first()
+                )
+                if other:
+                    client.setter_user_id = other.assigned_rep_user_id
+                    if str(other.id) in links:
+                        links[str(other.id)] = {
+                            **links[str(other.id)], "setter_before": None,
+                            "setter_given": str(other.assigned_rep_user_id),
+                        }
+    _set_links(client, links)
 
 
-def _lock(
+def lock_cards(
     db: Session, org_id: uuid.UUID, conv: InstagramConversation, target: Optional[uuid.UUID] = None
 ) -> Dict[uuid.UUID, Client]:
     """Hold the cards involved, then the conversation, and read them again. Always cards first,
@@ -190,7 +224,7 @@ def link(
     """Put the conversation on an existing card. merge_card_id is the card it is on now, as
     the person saw it when they chose to combine: that card is folded into the new one and
     deleted. Without it, the old card stays. Returns True when two cards were combined. Commits."""
-    cards = _lock(db, org_id, conv, client_id)
+    cards = lock_cards(db, org_id, conv, client_id)
     if merge_card_id is not None and conv.client_id != merge_card_id:
         raise LinkError(409, MOVED)
     if merge_card_id == client_id:
@@ -209,9 +243,13 @@ def link(
     thread = str(conv.id)
     if merged:
         if thread not in _links(current):
-            # Not linked by hand: the card was made from the chat, so all of this came from it.
-            made = {"handle": True, "setter_before": None, "booked_before": False}
-            _set_links(current, {**_links(current), thread: made})
+            # Not linked by hand: the chat made this card, or found it by handle.
+            made = made_from_chat(current, conv)
+            record = {"handle": made, "setter_before": None, "booked_before": False}
+            setter = current.setter_user_id
+            if setter and (made or setter == conv.assigned_rep_user_id):
+                record["setter_given"] = str(setter)
+            _set_links(current, {**_links(current), thread: record})
         merge_into(db, org_id, client, [current])
         filled = dict(_links(client)[thread])
     else:
@@ -230,7 +268,7 @@ def link(
     # The conversation's owner gets setter credit only where nobody has it yet.
     if client.setter_user_id is None and conv.assigned_rep_user_id is not None:
         client.setter_user_id = conv.assigned_rep_user_id
-        filled.update(setter_before=None, booked_before=not is_pre_booking(client))
+        filled.update(setter_before=None, setter_given=str(conv.assigned_rep_user_id))
     _set_links(client, {**_links(client), thread: filled})
     db.commit()
     if merged:
@@ -242,7 +280,7 @@ def link(
 def unlink(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> None:
     """Take the conversation off its card. The card stays, minus what linking put on it, so the
     next stage change does not find the same card by handle again. Commits."""
-    client = _lock(db, org_id, conv).get(conv.client_id)
+    client = lock_cards(db, org_id, conv).get(conv.client_id)
     conv.client_id = None
     if client is not None:
         undo_link(db, client, conv)

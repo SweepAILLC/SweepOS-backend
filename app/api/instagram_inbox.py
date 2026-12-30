@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -755,6 +756,22 @@ def set_thread_read(
     return _thread_summary(db, org_id, conv)
 
 
+@contextmanager
+def _card_conflicts(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID):
+    """Turn a change that lost to another change on the same card into a 409."""
+    try:
+        yield
+    except linking.LinkError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except (IntegrityError, OperationalError) as e:
+        # 40P01: deadlock with another change to the same card. Anything else operational is an outage.
+        if isinstance(e, OperationalError) and getattr(e.orig, "pgcode", None) != "40P01":
+            raise
+        db.rollback()
+        logger.exception("instagram_dm card change: conflict org=%s thread=%s", org_id, thread_id)
+        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
+
+
 @router.put("/threads/{thread_id}/lead", response_model=LeadResponse)
 def set_thread_lead(
     thread_id: uuid.UUID,
@@ -766,7 +783,8 @@ def set_thread_lead(
     from stats and automatic KPIs; a card with payments, calls or a client is only unlinked."""
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
-    change = pipeline.set_lead(db, org_id, conv, body.is_lead)
+    with _card_conflicts(db, org_id, thread_id):
+        change = pipeline.set_lead(db, org_id, conv, body.is_lead)
     db.refresh(conv)
     return LeadResponse(
         thread=_thread_summary(db, org_id, conv),
@@ -847,20 +865,11 @@ def set_thread_client(
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     merged = False
-    try:
+    with _card_conflicts(db, org_id, thread_id):
         if body.client_id is None:
             linking.unlink(db, org_id, conv)
         else:
             merged = linking.link(db, org_id, conv, body.client_id, merge_card_id=body.merge_card_id)
-    except linking.LinkError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
-    except (IntegrityError, OperationalError) as e:
-        # 40P01: deadlock with another change to the same card. Anything else operational is an outage.
-        if isinstance(e, OperationalError) and getattr(e.orig, "pgcode", None) != "40P01":
-            raise
-        db.rollback()
-        logger.exception("instagram_dm link: conflict org=%s thread=%s", org_id, thread_id)
-        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
     db.refresh(conv)
     return LinkResponse(thread=_thread_summary(db, org_id, conv), cards_merged=merged)
 

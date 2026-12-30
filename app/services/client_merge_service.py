@@ -32,6 +32,8 @@ from app.models.stripe_subscription import StripeSubscription
 from app.models.stripe_treasury_transaction import StripeTreasuryTransaction
 from app.models.whop_payment import WhopPayment
 
+from app.services.instagram_dm_assignment import is_pre_booking
+
 LOG = logging.getLogger(__name__)
 
 # The merged card takes the furthest stage any of the cards reached.
@@ -67,10 +69,15 @@ MOVED_MODELS = (
 
 
 # Client.meta key: conversations a person linked to the card, and how the card was before, as
-# {thread id: {"handle": bool, "setter_before": user id or None, "booked_before": bool}}.
-# handle: the link filled in the Instagram handle. Undoing a link restores only that.
+# {thread id: {"handle": bool, "setter_before": user id or None, "setter_given": user id or None,
+# "booked_before": bool}}. handle: the link filled in the Instagram handle. setter_given: the
+# credit the conversation last put on the card; absent when it never changed the credit.
+# Undoing a link restores only that.
 LINKS_META = "instagram_links"
 
+
+# Client.meta keys that belong to the card's current stage (see client_automation).
+LIFECYCLE_KEYS = ("lifecycle_manual_at", "lifecycle_manual_stage", "lifecycle_terminal_at")
 
 # On meta.prospect, set by funnel capture for a form that was started but not submitted.
 OPT_IN_PENDING_KEY = "opt_in_pending"
@@ -171,8 +178,13 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     keep_id = keep.id
     remove_ids = [c.id for c in to_remove]
 
+    kept_booked = not is_pre_booking(keep)
     best = max([keep] + to_remove, key=lambda c: STATE_PRIORITY.get(c.lifecycle_state, 0))
     keep.lifecycle_state = best.lifecycle_state
+    if best is not keep:
+        # The stage comes with its timing: a recent move by hand stays protected from automation.
+        timing = {k: v for k, v in _meta(best).items() if k in LIFECYCLE_KEYS}
+        keep.meta = {**{k: v for k, v in _meta(keep).items() if k not in LIFECYCLE_KEYS}, **timing}
     if best is not keep and best.lifecycle_state == LifecycleState.NO_CLOSE and _meta(best).get("no_close"):
         keep.meta = {**_meta(keep), "no_close": _meta(best)["no_close"]}
 
@@ -181,11 +193,17 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     for c in to_remove:
         takes_handle = _blank(keep.instagram) and not _blank(c.instagram)
         for thread_id, filled in (_meta(c).get(LINKS_META) or {}).items():
-            links[thread_id] = {
+            record = {
                 "handle": bool(takes_handle and filled.get("handle")),
-                "setter_before": str(keep.setter_user_id) if keep.setter_user_id else filled.get("setter_before"),
-                "booked_before": bool(filled.get("booked_before")),
+                "booked_before": kept_booked or bool(filled.get("booked_before")),
             }
+            if keep.setter_user_id:
+                record["setter_before"] = str(keep.setter_user_id)
+            else:
+                record["setter_before"] = filled.get("setter_before")
+                if "setter_given" in filled:
+                    record["setter_given"] = filled["setter_given"]
+            links[thread_id] = record
         for field in ("first_name", "last_name", "phone", "instagram", "stripe_customer_id"):
             if not _blank(getattr(c, field)) and _blank(getattr(keep, field)):
                 setattr(keep, field, getattr(c, field))

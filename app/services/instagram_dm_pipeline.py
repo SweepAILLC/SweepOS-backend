@@ -75,9 +75,29 @@ def _handle(username: Optional[str]) -> Optional[str]:
     return h or None
 
 
+# Client.meta key on a card created from a conversation: that conversation's id.
+CHAT_CARD_META = "instagram_card_thread"
+
+
+def made_from_chat(client: Client, conv: InstagramConversation) -> bool:
+    """The chat created this card, rather than finding it by handle. Cards from before the
+    mark existed are recognized by their name, which was the handle."""
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    if meta.get(CHAT_CARD_META):
+        return meta[CHAT_CARD_META] == str(conv.id)
+    came_by_form = client.source_funnel_id or client.opted_in_at or meta.get("prospect") or meta.get("ghl_contact_id")
+    return not came_by_form and _handle(client.first_name) in {"instagram lead", _handle(conv.participant_username)}
+
+
 def _find_or_create_client(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Client:
     if conv.client_id:
-        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+        client = (
+            db.query(Client)
+            .filter(Client.id == conv.client_id, Client.org_id == org_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
         if client:
             return client
     handle = _handle(conv.participant_username)
@@ -86,6 +106,8 @@ def _find_or_create_client(db: Session, org_id: uuid.UUID, conv: InstagramConver
             db.query(Client)
             .filter(Client.org_id == org_id, func.lower(func.ltrim(func.trim(Client.instagram), "@")) == handle)
             .order_by(Client.created_at)
+            .populate_existing()
+            .with_for_update()
             .first()
         )
         if client:
@@ -95,6 +117,7 @@ def _find_or_create_client(db: Session, org_id: uuid.UUID, conv: InstagramConver
         first_name=conv.participant_username or "Instagram lead",
         instagram=conv.participant_username,
         source_channel="paid" if conv.source_type == "ad" else "organic",
+        meta={CHAT_CARD_META: str(conv.id)},
     )
     db.add(client)
     db.flush()
@@ -117,10 +140,11 @@ def set_stage(db: Session, org_id: uuid.UUID, conv: InstagramConversation, stage
     # Owner-at-booking: stamp setter credit from the current owner before the card can
     # leave the pre-booking columns, so a move to Booked freezes it on this owner.
     from app.services.instagram_dm_assignment import sync_setter
+    from app.services.instagram_dm_link import record_credit
 
     # An unowned thread says nothing about credit, so it must not clear the card's setter.
-    if conv.assigned_rep_user_id is not None:
-        sync_setter(client, conv.assigned_rep_user_id)
+    if conv.assigned_rep_user_id is not None and sync_setter(client, conv.assigned_rep_user_id):
+        record_credit(client, conv)
     apply_manual_lifecycle_change(client, new_state)
     conv.client_id = client.id
     if entered_dead:
@@ -236,9 +260,10 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
     card holds more than the chat (a client, payments, calls, contact details, a form, a
     link made by hand); then it is only unlinked."""
     from app.services.client_delete_service import purge_client_dependencies
-    from app.services.instagram_dm_link import undo_link
+    from app.services.instagram_dm_link import lock_cards, undo_link
 
     change = LeadChange()
+    cards = {} if is_lead else lock_cards(db, org_id, conv)
     conv.is_lead = bool(is_lead)
     if not is_lead:
         from app.services.dm_sales_signal_service import forget_thread
@@ -246,7 +271,7 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
         # Friends and family: their messages stop counting toward DM themes and stall points.
         forget_thread(db, conv)
     if not is_lead and conv.client_id:
-        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+        client = cards.get(conv.client_id)
         conv.client_id = None
         if client is not None:
             reason = _card_history(db, org_id, client, conv)

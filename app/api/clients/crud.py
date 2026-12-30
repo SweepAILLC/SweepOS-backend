@@ -521,7 +521,9 @@ def merge_clients(
     clients = db.query(Client).filter(
         Client.id.in_(body.client_ids),
         Client.org_id == org_id,
-    ).order_by(Client.created_at.asc()).all()
+    ).order_by(Client.id).populate_existing().with_for_update().all()
+    # Locked in id order, like linking a conversation, so the two take turns.
+    clients.sort(key=lambda c: (c.created_at is None, c.created_at))
 
     if len(clients) < 2:
         raise HTTPException(

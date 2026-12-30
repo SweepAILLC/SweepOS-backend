@@ -96,12 +96,22 @@ def assign(
     )
     if target is not None and not is_org_member(db, org_id, target):
         raise AssignmentError(422, "That person is not a member of this organization.")
+    from app.services.instagram_dm_link import record_credit
+
     prev = conv.assigned_rep_user_id
-    conv.assigned_rep_user_id = target
+    client = None
     if conv.client_id:
-        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
-        if client is not None:
-            sync_setter(client, target)
+        # Card before conversation, the same order linking locks them in.
+        client = (
+            db.query(Client)
+            .filter(Client.id == conv.client_id, Client.org_id == org_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+    conv.assigned_rep_user_id = target
+    if client is not None and sync_setter(client, target):
+        record_credit(client, conv)
     db.commit()
     logger.info("instagram_dm assign org=%s thread=%s %s -> %s", org_id, conv.id, prev, target)
     return conv

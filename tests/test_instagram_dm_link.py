@@ -1,7 +1,12 @@
 """Linking an Instagram conversation to a lead or client already on the Pipeline."""
+import threading
+import time
 import uuid
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
+
+import pytest
+from sqlalchemy.exc import OperationalError
 
 from app.api.clients.crud import merge_clients, update_client
 from app.models.client import Client, LifecycleState
@@ -17,8 +22,9 @@ from app.models.sales_call_form import SalesCallForm
 from app.models.sales_credit_change import SalesCreditChange
 from app.models.user import User
 from app.schemas.client import ClientUpdate, MergeClientsRequest
+from app.services.instagram_dm_assignment import assign
 from app.services.kpi_integration_sync import paid_leads_by_day
-from tests.test_instagram_dm_ingest import _encryption_key, _org, db, pg  # noqa: F401
+from tests.test_instagram_dm_ingest import PG_URL, _encryption_key, _org, db, pg  # noqa: F401
 from tests.test_instagram_dm_send_tags import LEAD_2, _client, _set_username, _thread
 
 
@@ -525,3 +531,178 @@ def test_client_threads_says_when_there_are_more(db, monkeypatch):
         _put(c, thread["id"], card.id)
         body = c.get(f"/inbox/clients/{card.id}/threads").json()
         assert len(body["linked"]) == 1 and body["more_linked"] is more
+
+
+@pg
+def test_wrong_link_credit_is_undone_after_the_conversation_changes_owner(db):
+    org = _org(db)
+    a, b = _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    for new_owner in (b.id, None):
+        _convs(db, org).update({"assigned_rep_user_id": a.id})
+        card = _card(db, org, first_name="Dana")
+        _put(c, t["id"], card.id)
+        _convs(db, org).update({"assigned_rep_user_id": new_owner})
+        db.expire_all()
+        assert card.setter_user_id == a.id
+        _put(c, t["id"], None)
+        db.refresh(card)
+        assert card.setter_user_id is None
+
+
+@pg
+def test_reassigning_a_linked_conversation_is_undone_too(db):
+    org = _org(db)
+    first, a, b = _user(db, org), _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    card = _card(db, org, first_name="Dana", setter_user_id=first.id, lifecycle_state=LifecycleState.ENGAGED)
+    _put(c, t["id"], card.id)
+    conv = _convs(db, org).one()
+    for target in (a.id, b.id, None):
+        assign(db, org.id, conv, target, actor_id=first.id, is_admin=True)
+        assert card.setter_user_id == target
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == first.id
+
+
+@pg
+def test_combining_into_a_booked_card_can_give_the_credit_back(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    old = c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"]
+    booked = _card(db, org, first_name="Dana")
+    assert _put(c, t["id"], booked.id, merge_card_id=old).status_code == 200
+    db.expire_all()
+    assert booked.setter_user_id == owner.id
+    _put(c, t["id"], None)
+    db.refresh(booked)
+    assert booked.setter_user_id is None
+
+
+@pg
+def test_combined_stage_keeps_its_protection_from_automation(db):
+    from app.services.client_automation import apply_automatic_lifecycle_for_client
+
+    org = _org(db)
+    c, t = _thread(db, org)
+    old = c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"}).json()["client_id"]
+    card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.ENGAGED)
+    _put(c, t["id"], card.id, merge_card_id=old)
+    db.expire_all()
+    apply_automatic_lifecycle_for_client(db, card)
+    assert card.lifecycle_state == LifecycleState.BOOKED and card.meta["lifecycle_manual_stage"] == "booked"
+
+
+@pg
+def test_combining_a_card_found_by_handle_keeps_the_handle_they_gave(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    form = _card(db, org, first_name="Dana", instagram="@dana_s", lifecycle_state=LifecycleState.COLD_LEAD,
+                 meta={"prospect": {"source": "Form"}})
+    got = c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()
+    assert got["client_id"] == str(form.id)
+    card = _card(db, org, first_name="Dana", email="d@example.com")
+    _put(c, t["id"], card.id, merge_card_id=str(form.id))
+    _put(c, t["id"], None)
+    db.expire_all()
+    assert card.instagram == "@dana_s"
+
+
+@pg
+def test_unlinking_one_of_two_conversations_keeps_the_shared_setter(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _, other = _thread(db, org, sender=LEAD_2, mid="o1", text="second account")
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.ENGAGED)
+    for thread in (t, other):
+        _put(c, thread["id"], card.id)
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == owner.id
+    _put(c, other["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id is None and "instagram_links" not in (card.meta or {})
+
+
+@pg
+def test_a_deadlock_is_a_conflict_and_an_outage_is_not(db, monkeypatch):
+    org = _org(db)
+    c, t = _thread(db, org)
+    monkeypatch.setattr(db, "rollback", lambda: None)
+
+    def fail(code):
+        def raises(*a, **k):
+            raise OperationalError("x", {}, type("E", (Exception,), {"pgcode": code})())
+        return raises
+
+    for target, call in (
+        ("instagram_dm_link.link", lambda: _put(c, t["id"], uuid.uuid4())),
+        ("instagram_dm_pipeline.set_lead",
+         lambda: c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False})),
+    ):
+        monkeypatch.setattr(f"app.services.{target}", fail("40P01"))
+        assert call().status_code == 409
+        monkeypatch.setattr(f"app.services.{target}", fail("57P01"))
+        with pytest.raises(OperationalError):
+            call()
+
+
+@pg
+def test_lead_off_waits_for_a_link_to_the_same_card():
+    """Two real sessions, committed; the test removes only the rows it created."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models.organization import Organization
+    from app.services.instagram_dm_link import link
+    from app.services.instagram_dm_pipeline import set_lead
+
+    engine = create_engine(PG_URL)
+    org_id, card_id = uuid.uuid4(), uuid.uuid4()
+    chat, second = uuid.uuid4(), uuid.uuid4()
+    with Session(engine) as setup:
+        setup.add(Organization(id=org_id, name=f"race-{org_id.hex[:6]}", timezone="UTC"))
+        setup.flush()
+        setup.add(Client(id=card_id, org_id=org_id, first_name="dana_s", instagram="dana_s"))
+        setup.flush()
+        for i, linked in ((chat, card_id), (second, None)):
+            setup.add(InstagramConversation(
+                id=i, org_id=org_id, client_id=linked, ig_thread_id=i.hex, participant_username="dana_s",
+                is_lead=True,
+            ))
+        setup.commit()
+    linker, toggler = Session(engine), Session(engine)
+    result = {}
+    real_commit = linker.commit
+    try:
+        linker.commit = linker.flush  # hold the locks until the other request is waiting
+        link(linker, org_id, linker.get(InstagramConversation, second), card_id)
+
+        def lead_off():
+            result["change"] = set_lead(toggler, org_id, toggler.get(InstagramConversation, chat), False)
+
+        worker = threading.Thread(target=lead_off)
+        worker.start()
+        time.sleep(0.5)
+        assert worker.is_alive()
+        real_commit()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert result["change"].card_kept_reason == "it was linked by hand"
+        with Session(engine) as check:
+            assert check.get(InstagramConversation, second).client_id == card_id
+    finally:
+        linker.close()
+        toggler.close()
+        with Session(engine) as own_rows:
+            own_rows.query(InstagramConversation).filter_by(org_id=org_id).delete()
+            own_rows.query(Client).filter_by(org_id=org_id).delete()
+            own_rows.query(Organization).filter_by(id=org_id).delete()
+            own_rows.commit()
+        engine.dispose()
