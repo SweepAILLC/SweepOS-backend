@@ -975,13 +975,19 @@ def get_public_kpi_reps(token: str, db: Session = Depends(get_db)):
     from app.services.closeloop_client import get_closeloop_token
 
     closeloop = get_closeloop_token(db, bench.org_id) is not None
+    from app.services.auto_eod import auto_tracked_since
+    from app.services.kpi_org_totals import INSTAGRAM_OWNED_FIELDS
+
+    since = auto_tracked_since(db, bench.org_id)
+    auto = {"auto_tracked_fields": list(INSTAGRAM_OWNED_FIELDS) if since else [], "auto_tracked_since": since}
     if sales:
         return KpiRepOptionsResponse(
             reps=[m for m in members if uuid.UUID(str(m.id)) in sales],
             require_rep=True,
             closeloop_connected=closeloop,
+            **auto,
         )
-    return KpiRepOptionsResponse(reps=members, closeloop_connected=closeloop)
+    return KpiRepOptionsResponse(reps=members, closeloop_connected=closeloop, **auto)
 
 
 def _sales_rep_ids(db: Session, org_id: uuid.UUID) -> set:

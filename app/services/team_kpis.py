@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.team_kpi import TEAM_ROLES
@@ -93,6 +94,8 @@ DEFAULT_SETTINGS: Dict[str, object] = {
     "reminder_channels": ["discord"],
     "digest_enabled": False,
     "digest_local_time": "09:00",  # Mondays
+    # 11:59pm Discord report of the day's Instagram DM numbers (app.services.auto_eod).
+    "auto_eod_enabled": True,
 }
 
 
@@ -237,6 +240,8 @@ SETTER_VIEW_METRICS = [
     ("booked", "Booked", "int", "calls_booked_activity"),
     ("convo_to_book_rate", "Convo→Book %", "pct", "convo_to_booking_pct"),
 ]
+# Setter metrics built from DM counts. Booked is not one: calendar sync credits it per host.
+DM_SETTER_METRICS = {"outreach_sent", "respondents", "reply_rate", "convo_to_book_rate"}
 CLOSER_VIEW_METRICS = [
     ("calls_taken", "Calls taken", "int", "calls_taken"),
     ("show_up_rate", "Show %", "pct", "show_up_pct"),
@@ -267,6 +272,81 @@ def _content_counts(notes: List[Dict[str, object]]) -> List[Dict[str, object]]:
         counts[key] = counts.get(key, 0) + 1
         labels.setdefault(key, str(raw).strip())
     return [{"content_type": labels[k], "count": c} for k, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def _dm_counted_since(db: Session, org_id: uuid.UUID, start: date, end: date) -> Optional[date]:
+    """First day in the range whose DMs Instagram counted for the whole account, or None.
+
+    Those counts are not split per setter, so the DM numbers of a setter who logged none of
+    their own on such days are unknown, not zero. Read from the counted days themselves,
+    so the answer for past days stays the same after the report is turned off or Instagram is
+    disconnected; today's setting only covers quiet days, which have no row.
+    """
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services.auto_eod import auto_tracked_since
+    from app.services.kpi_org_totals import DM_SOURCE_INSTAGRAM
+
+    first = (
+        db.query(func.min(OrgKpiDailyEntry.entry_date))
+        .filter(
+            OrgKpiDailyEntry.org_id == org_id,
+            OrgKpiDailyEntry.rep_user_id.is_(None),
+            OrgKpiDailyEntry.dm_source == DM_SOURCE_INSTAGRAM,
+            OrgKpiDailyEntry.entry_date >= start,
+            OrgKpiDailyEntry.entry_date <= end,
+        )
+        .scalar()
+    )
+    since = auto_tracked_since(db, org_id)
+    days = [d for d in (first, max(since, start) if since and since <= end else None) if d]
+    return min(days) if days else None
+
+
+def _dm_partial_members(
+    db: Session, org_id: uuid.UUID, members: List[Dict[str, object]], counted_since: Optional[date], end: date
+) -> set:
+    """Members whose own DM numbers leave out work Instagram counted for the account.
+
+    A setter who kept logging DMs by hand next to Instagram's count keeps their zeros and
+    trends: they logged DM numbers in every EOD they sent for a counted day, and on at least
+    half of the counted days (weekends off still pass). Everyone else is partial, such as a
+    setter whose form left the DM fields out for some of the period.
+    """
+    if counted_since is None:
+        return set()
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services.kpi_org_totals import DM_SOURCE_INSTAGRAM
+
+    ids = {m["user_id"] for m in members}
+    rows = (
+        db.query(
+            OrgKpiDailyEntry.rep_user_id,
+            OrgKpiDailyEntry.entry_date,
+            OrgKpiDailyEntry.dm_source,
+            OrgKpiDailyEntry.submitted_at,
+            OrgKpiDailyEntry.outreach_sent,
+            OrgKpiDailyEntry.respondents,
+        )
+        .filter(
+            OrgKpiDailyEntry.org_id == org_id,
+            or_(OrgKpiDailyEntry.rep_user_id.is_(None), OrgKpiDailyEntry.rep_user_id.in_(ids)),
+            OrgKpiDailyEntry.entry_date >= counted_since,
+            OrgKpiDailyEntry.entry_date <= end,
+        )
+        .all()
+    )
+    counted = {r.entry_date for r in rows if r.rep_user_id is None and r.dm_source == DM_SOURCE_INSTAGRAM}
+    logged: Dict[uuid.UUID, set] = {}
+    left_out = set()
+    for r in rows:
+        if r.rep_user_id is None or r.entry_date not in counted:
+            continue
+        if r.outreach_sent is not None or r.respondents is not None:
+            logged.setdefault(r.rep_user_id, set()).add(r.entry_date)
+        elif r.submitted_at is not None:
+            left_out.add(r.rep_user_id)
+    complete = {uid for uid, days in logged.items() if uid not in left_out and 2 * len(days) >= len(counted)}
+    return ids - complete
 
 
 def compute_team_overview(
@@ -301,6 +381,7 @@ def compute_team_overview(
     base: Dict[str, object] = {
         "period": period, "period_start": start, "period_end": end, "today": today,
         "pace": round(pace, 3), "required_weekdays": weekdays, "members": [],
+        "dm_counted_since": None,
     }
 
     # Only sales reps are on the Team view (marketing reps owe no EOD and have no sales activity).
@@ -318,6 +399,11 @@ def compute_team_overview(
     else:
         prev_start = period_bounds(period, start - timedelta(days=1))[0]
         prev_end = min(prev_start + elapsed, start - timedelta(days=1))
+    counted_since = _dm_counted_since(db, org_id, start, cur_end)
+    prev_counted_since = _dm_counted_since(db, org_id, prev_start, prev_end)
+    dm_partial = _dm_partial_members(db, org_id, members, counted_since, cur_end)
+    prev_dm_partial = _dm_partial_members(db, org_id, members, prev_counted_since, prev_end)
+    base["dm_counted_since"] = counted_since if dm_partial else None
     perf = build_rep_performance(db, org_id, range_start=start, range_end=cur_end)
     prev_perf = build_rep_performance(db, org_id, range_start=prev_start, range_end=prev_end)
     perf_by_rep = {row.rep_user_id: row for row in perf.reps}
@@ -374,6 +460,13 @@ def compute_team_overview(
                     # No activity in a period is a real zero for counts.
                     value = 0.0 if value is None else value
                     previous = 0.0 if previous is None else previous
+                if key in DM_SETTER_METRICS:
+                    # Numbers logged by hand stay, without a trend against fully logged days.
+                    if uid in dm_partial:
+                        # A rate would divide all their calendar bookings by only some replies.
+                        value = None if key == "convo_to_book_rate" else value or None
+                    if uid in dm_partial or uid in prev_dm_partial:
+                        previous = None
                 row: Dict[str, object] = {
                     "key": key,
                     "label": label,
@@ -416,7 +509,7 @@ def validate_settings_patch(patch: Dict[str, object]) -> Dict[str, object]:
             if not isinstance(value, list) or not value or not all(isinstance(d, int) and 0 <= d <= 6 for d in value):
                 raise ValueError("eod_required_weekdays must be a non-empty list of 0–6 (Mon=0)")
             clean[key] = sorted(set(value))
-        elif key in ("reminder_enabled", "digest_enabled"):
+        elif key in ("reminder_enabled", "digest_enabled", "auto_eod_enabled"):
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             clean[key] = value

@@ -108,14 +108,23 @@ class TeamSettings(BaseModel):
     reminder_channels: List[str]
     digest_enabled: bool
     digest_local_time: str
+    auto_eod_enabled: bool
     timezone: str
+    # Read-only: whether the automatic EOD report has what it needs to go out.
+    auto_eod_instagram_connected: bool = False
+    auto_eod_closeloop_connected: bool = False
+    auto_eod_channel_name: Optional[str] = None
 
 
 def _settings_response(db: Session, org_id: uuid.UUID) -> TeamSettings:
     from app.models.organization import Organization
 
     tz = db.query(Organization.timezone).filter(Organization.id == org_id).scalar() or "UTC"
-    return TeamSettings(**team_kpis.get_team_settings(db, org_id), timezone=tz)
+    from app.services.auto_eod import settings_status
+
+    return TeamSettings(
+        **team_kpis.get_team_settings(db, org_id), timezone=tz, **settings_status(db, org_id)
+    )
 
 
 @router.get("/settings", response_model=TeamSettings)
@@ -132,7 +141,7 @@ def put_team_kpi_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_or_owner),
 ):
-    """Partial update. Reminders and the digest send to the real team, so both default off."""
+    """Partial update. Reminders and the digest message the team, so they default off; the automatic EOD report defaults on."""
     org_id = _org_id(current_user)
     body = {k: v for k, v in body.items() if k != "timezone"}  # org timezone is edited on the org, not here
     try:

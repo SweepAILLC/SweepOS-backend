@@ -78,6 +78,22 @@ def test_callback_connects_the_page_with_instagram_and_subscribes_it(db, fake_me
 
 
 @pg
+def test_reconnecting_a_page_clears_the_expiry_of_the_rejected_token(db, fake_meta):
+    from datetime import datetime
+
+    from app.services import auto_eod
+
+    org = _org(db, None)
+    _callback(db, org)
+    api._get_dm_token(db, org.id).expires_at = datetime(2026, 1, 1)  # Meta stopped accepting it
+    db.commit()
+    assert auto_eod.auto_tracked_since(db, org.id) is None
+    _callback(db, org)
+    assert api._get_dm_token(db, org.id).expires_at is None
+    assert auto_eod.auto_tracked_since(db, org.id) is not None
+
+
+@pg
 def test_failed_subscription_is_visible_and_resubscribe_fixes_it(db, fake_meta):
     org = _org(db, None)
     fake_meta.state["subscribe_ok"] = False

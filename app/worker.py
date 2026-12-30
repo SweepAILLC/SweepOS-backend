@@ -184,6 +184,7 @@ def _dispatcher_loop() -> None:
         getattr(settings, "INSTAGRAM_DM_KPI_SYNC_INTERVAL_SEC", 600) or 600
     )
     last_matrix_refresh_check = 0.0
+    last_auto_eod_check = 0.0
     last_sweep_setter_refresh = 0.0
     closeloop_sync_check_interval = float(
         getattr(settings, "CLOSELOOP_SYNC_CHECK_INTERVAL_SEC", 900) or 900
@@ -525,6 +526,13 @@ def _dispatcher_loop() -> None:
                     except Exception:
                         LOG.exception("instagram dm kpi sync enqueue failed")
                     last_instagram_dm_kpi_sync = now
+                if now - last_auto_eod_check >= 30:
+                    # 11:59pm org-local Instagram DM report to Discord. Off the email tick:
+                    # it calls Meta and Discord.
+                    from app.services.auto_eod import send_due_reports_job
+
+                    _run_catchup_async("auto eod", send_due_reports_job)
+                    last_auto_eod_check = now
                 if now - last_sweep_setter_refresh >= 120:
                     # Off the email tick: Closeloop calls can take seconds. Own session,
                     # advisory lock inside refresh so a second worker replica skips.

@@ -79,7 +79,7 @@ def test_overview_month_compares_previous_span_without_targets():
     db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.scalar.return_value = datetime(2026, 8, 1, tzinfo=timezone.utc)
     with patch.object(tk, "list_team_members", return_value=members), patch.object(
         tk, "get_team_settings", return_value=dict(tk.DEFAULT_SETTINGS)
-    ), patch(
+    ), patch.object(tk, "_dm_counted_since", return_value=None), patch(
         "app.services.kpi_rep_performance.build_rep_performance", side_effect=fake_perf
     ):
         out = tk.compute_team_overview(db, uuid.uuid4(), "month", date(2026, 9, 16), today=date(2026, 9, 16))
