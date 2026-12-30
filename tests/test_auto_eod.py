@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.models.client import Client
+from app.models.client_checkin import ClientCheckIn
 from app.models.discord_channel_mapping import DiscordChannelMapping
 from app.models.instagram_conversation import InstagramConversation
 from app.models.oauth_token import OAuthProvider, OAuthToken
@@ -110,6 +112,112 @@ def test_a_failed_refresh_still_sends(db, world, monkeypatch):
     # The fixture's commit is a flush, so a real rollback would also drop the test org.
     monkeypatch.setattr(db, "rollback", lambda: None)
     assert A.send_for_org(db, world.org.id, DAY) == "sent"
+    assert world.sent[0][1]["description"] == A.INCOMPLETE
+
+
+@pg
+def test_revoked_or_expired_access_is_reported_and_gives_the_form_fields_back(db, world, monkeypatch):
+    from app.services.instagram_login_client import InstagramLoginError
+
+    def revoked(*_a, **_k):
+        try:
+            raise InstagramLoginError("x", raw={"error": {"code": 190}}, status_code=400)
+        except InstagramLoginError as e:
+            raise instagram_dm_reconcile.ReconcileError("x", status_code=502) from e
+
+    monkeypatch.setattr(instagram_dm_reconcile, "reconcile_org", revoked)
+    monkeypatch.setattr(db, "rollback", lambda: None)
+    assert A.send_for_org(db, world.org.id, DAY) == "sent"
+    assert world.sent[0][1]["description"] == A.RECONNECT
+
+    assert A.settings_status(db, world.org.id) == {
+        "auto_eod_instagram_connected": True, "auto_eod_closeloop_connected": False, "auto_eod_channel_name": "eod",
+    }
+    db.query(OAuthToken).filter(OAuthToken.org_id == world.org.id).update({"expires_at": datetime(2026, 1, 1)})
+    db.commit()
+    assert A.auto_tracked_since(db, world.org.id) is None
+    assert A.settings_status(db, world.org.id)["auto_eod_instagram_connected"] is False
+    assert A.send_for_org(db, world.org.id, DAY - timedelta(days=1)) == "sent"
+    assert world.sent[1][1]["description"] == A.RECONNECT
+
+
+@pg
+def test_booking_and_pitch_on_a_thread_with_no_message_that_day_are_kept(db, world):
+    """The regular sync counts them; the 11:59pm refresh must not overwrite them with 0."""
+    org_id = world.org.id
+    at = int(datetime(2026, 12, 14, 12, 0, tzinfo=NY).timestamp() * 1000)
+    ingest(db, org_id, IG, _msg("m9", "hey", sender="990000000000902", ts=at))
+    lead = Client(org_id=org_id, first_name="Lead")
+    db.add(lead)
+    db.flush()
+    db.query(InstagramConversation).filter(InstagramConversation.org_id == org_id).update(
+        {"client_id": lead.id, "pitched_at": datetime(2026, 12, 15, 15, 0, tzinfo=NY)}
+    )
+    db.add(ClientCheckIn(
+        org_id=org_id, provider="calcom", client_id=lead.id, event_id="b1", is_sales_call=True,
+        start_time=datetime(2026, 12, 18, 18, 0), attendee_email="x@example.test",
+        raw_event_data='{"createdAt": "2026-12-15T17:00:00Z"}',
+    ))
+    db.commit()
+    assert A.send_for_org(db, org_id, DAY) == "sent"
+    fields = dict(world.sent[0][1]["fields"])
+    assert fields["Bookings from DMs"] == "1" and fields["Calls pitched"] == "1"
+    row = db.query(OrgKpiDailyEntry).filter(
+        OrgKpiDailyEntry.org_id == org_id, OrgKpiDailyEntry.entry_date == DAY
+    ).one()
+    assert row.inbound_bookings == 1 and row.calls_pitched == 1
+
+
+@pg
+def test_one_failing_org_does_not_stop_the_next(db, world, monkeypatch):
+    second = _org(db, ig_account="17841400000000077")
+    db.query(Organization).filter(Organization.id == second.id).update({"timezone": "America/New_York"})
+    db.add(DiscordChannelMapping(org_id=second.id, event_type="eod_form", channel_id="2", channel_name="x"))
+    db.commit()
+    seen = []
+
+    def send(_db, org_id, _day):
+        if org_id not in (world.org.id, second.id):
+            return "skipped"
+        seen.append(org_id)
+        if len(seen) == 1:
+            raise RuntimeError("boom")
+        return "sent"
+
+    monkeypatch.setattr(A, "send_for_org", send)
+    monkeypatch.setattr(db, "rollback", lambda: None)
+    assert A.send_due_reports(db, now=NIGHT) == {"synced": 1, "failed": 1}
+    assert set(seen) == {world.org.id, second.id}
+
+
+@pytest.mark.parametrize("reason,again", [
+    ("network error: timed out", True), ("HTTP 429", True), ("HTTP 502", True),
+    ("HTTP 404", False), ("no channel", False), (None, False),
+])
+def test_which_failures_are_retried(reason, again):
+    assert A._worth_retrying(reason) is again
+
+
+@pg
+def test_team_view_shows_uncounted_setter_dms_as_unknown_not_zero(db, world):
+    from app.models.user import User
+
+    rep = User(id=uuid.uuid4(), org_id=world.org.id, email=f"{uuid.uuid4().hex}@example.test",
+               hashed_password="x")
+    db.add(rep)
+    db.commit()
+    team_kpis.set_team_role(db, world.org.id, rep.id, "sales")
+
+    def outreach(today):
+        res = team_kpis.compute_team_overview(db, world.org.id, "month", today, today=today)
+        cells = {c["key"]: c for m in res["members"] if m["user_id"] == rep.id for c in m["setter_metrics"]}
+        return res["dm_counted_since"], cells["outreach_sent"]["value"], cells["outreach_sent"]["previous"]
+
+    assert outreach(date(2026, 12, 9)) == (None, 0.0, 0.0)
+    assert outreach(DAY) == (date(2026, 12, 10), None, None)
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=DAY, rep_user_id=rep.id, outreach_sent=4))
+    db.commit()
+    assert outreach(DAY) == (date(2026, 12, 10), 4.0, None)
 
 
 @pg

@@ -303,6 +303,7 @@ def compute_team_overview(
     base: Dict[str, object] = {
         "period": period, "period_start": start, "period_end": end, "today": today,
         "pace": round(pace, 3), "required_weekdays": weekdays, "members": [],
+        "dm_counted_since": None,
     }
 
     # Only sales reps are on the Team view (marketing reps owe no EOD and have no sales activity).
@@ -314,6 +315,13 @@ def compute_team_overview(
     # prior period (Sep 1–26 vs Aug 1–26), so ▲▼ compares like with like.
     cur_end = min(end, today)
     elapsed = cur_end - start
+    # Instagram DMs are counted for the account, not per setter, and the EOD form no longer
+    # asks for them: a setter's missing DM number is unknown here, not a zero.
+    from app.services.auto_eod import auto_tracked_since
+
+    since = auto_tracked_since(db, org_id)
+    dm_unsplit = since is not None and cur_end >= since
+    base["dm_counted_since"] = since if dm_unsplit else None
     if period == "range":
         prev_end = start - timedelta(days=1)
         prev_start = prev_end - elapsed
@@ -376,6 +384,9 @@ def compute_team_overview(
                     # No activity in a period is a real zero for counts.
                     value = 0.0 if value is None else value
                     previous = 0.0 if previous is None else previous
+                if dm_unsplit and defs is SETTER_VIEW_METRICS:
+                    # Numbers logged by hand stay, without a trend against fully logged days.
+                    value, previous = value or None, None
                 row: Dict[str, object] = {
                     "key": key,
                     "label": label,
