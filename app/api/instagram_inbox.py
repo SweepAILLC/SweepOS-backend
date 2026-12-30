@@ -788,8 +788,9 @@ class LinkCandidate(BaseModel):
 class LinkRequest(BaseModel):
     # The lead or client to put the conversation on; null takes it off its card.
     client_id: Optional[uuid.UUID] = None
-    # Fold the card the conversation is on now into client_id, instead of leaving it behind.
-    merge_current_card: bool = False
+    # The card the conversation is on now, to fold into client_id and delete. Refused with 409
+    # when the conversation has since moved, so only the card the person confirmed is removed.
+    merge_card_id: Optional[uuid.UUID] = None
 
 
 class LinkResponse(BaseModel):
@@ -799,13 +800,15 @@ class LinkResponse(BaseModel):
 
 class ClientThreadsResponse(BaseModel):
     linked: List[ThreadSummary]
+    # The card has more conversations than are listed.
+    more_linked: bool = False
     # Conversations that look like this person, offered while none is linked.
     suggestions: List[ThreadSummary]
     # The org has Instagram conversations at all.
     has_conversations: bool
 
 
-# A person rarely has more than one conversation; more than this is not shown on their card.
+# A person rarely has more than one conversation; past this, the newest are listed.
 MAX_CLIENT_THREADS = 20
 MAX_THREAD_SUGGESTIONS = 5
 
@@ -848,7 +851,7 @@ def set_thread_client(
         linking.unlink(db, org_id, conv)
     else:
         try:
-            merged = linking.link(db, org_id, conv, body.client_id, merge_current=body.merge_current_card)
+            merged = linking.link(db, org_id, conv, body.client_id, merge_card_id=body.merge_card_id)
         except linking.LinkError as e:
             raise HTTPException(status_code=e.status_code, detail=e.detail)
         except IntegrityError:
@@ -875,11 +878,16 @@ def client_threads(
         _threads_query(db, org_id)
         .filter(InstagramConversation.client_id == client.id)
         .order_by(newest, InstagramConversation.id)
-        .limit(MAX_CLIENT_THREADS)
+        .limit(MAX_CLIENT_THREADS + 1)
         .all()
     )
     if rows:
-        return ClientThreadsResponse(linked=_summaries(db, org_id, rows), suggestions=[], has_conversations=True)
+        return ClientThreadsResponse(
+            linked=_summaries(db, org_id, rows[:MAX_CLIENT_THREADS]),
+            more_linked=len(rows) > MAX_CLIENT_THREADS,
+            suggestions=[],
+            has_conversations=True,
+        )
     alike = linking.threads_like_client(client)
     suggested = []
     if alike is not None:

@@ -189,9 +189,11 @@ _LEAD_STATES = {
 def _card_history(db: Session, org_id: uuid.UUID, client: Client) -> Optional[str]:
     """Why the card must not be deleted, or None when it is a bare lead card."""
     from app.models.client_checkin import ClientCheckIn
+    from app.models.fathom_call_record import FathomCallRecord
     from app.models.manual_payment import ManualPayment
     from app.models.stripe_payment import StripePayment
     from app.models.whop_payment import WhopPayment
+    from app.services.instagram_dm_link import is_linked_by_hand
 
     state = getattr(client.lifecycle_state, "value", client.lifecycle_state)
     if state not in _LEAD_STATES:
@@ -201,13 +203,27 @@ def _card_history(db: Session, org_id: uuid.UUID, client: Client) -> Optional[st
             return "they have payments"
     if db.query(ClientCheckIn.id).filter(ClientCheckIn.org_id == org_id, ClientCheckIn.client_id == client.id).first():
         return "they have calls on the calendar"
+    if db.query(FathomCallRecord.id).filter(
+        FathomCallRecord.org_id == org_id, FathomCallRecord.client_id == client.id
+    ).first():
+        return "they have recorded calls"
+    if is_linked_by_hand(client):
+        return "it was linked by hand"
+    # Not made from the chat alone: a form, a booking, an import or a person filled it in.
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    if client.source_funnel_id or client.opted_in_at or meta.get("prospect") or meta.get("ghl_contact_id"):
+        return "they came in through a form"
+    if client.get_all_emails_normalized() or (client.phone or "").strip():
+        return "it has their contact details"
     return None
 
 
 def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lead: bool) -> LeadChange:
     """Turn the lead toggle on or off. Off removes the thread's pipeline card, unless the
-    card holds real history (a client, payments or calls); then it is only unlinked."""
+    card holds more than the chat (a client, payments, calls, contact details, a form, a
+    link made by hand); then it is only unlinked."""
     from app.services.client_delete_service import purge_client_dependencies
+    from app.services.instagram_dm_link import undo_link
 
     change = LeadChange()
     conv.is_lead = bool(is_lead)
@@ -223,6 +239,7 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
             reason = _card_history(db, org_id, client)
             if reason:
                 change.card_kept_reason = reason
+                undo_link(client, conv)
             else:
                 # Other threads tagged onto the same card lose the link, not their history.
                 db.query(InstagramConversation).filter(

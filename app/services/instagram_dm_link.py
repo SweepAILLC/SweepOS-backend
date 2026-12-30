@@ -17,7 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.models.client import Client
 from app.models.instagram_conversation import InstagramConversation
-from app.services.client_merge_service import after_merge, merge_into
+from app.services.client_merge_service import LINKS_META, after_merge, merge_into
 from app.services.instagram_dm_assignment import is_pre_booking
 from app.services.instagram_dm_pipeline import _handle
 
@@ -27,8 +27,6 @@ MAX_RESULTS = 8
 # Shorter names and handles match too many people to be worth suggesting.
 MIN_NAME_CHARS = 5
 MIN_EMAIL_CHARS = 6
-# Client.meta key: the conversation whose handle was copied onto the card by linking.
-HANDLE_FROM_THREAD = "instagram_from_thread"
 
 
 class LinkError(Exception):
@@ -118,31 +116,102 @@ def threads_like_client(client: Client):
     return or_(*checks), case(*[(c, i) for i, c in enumerate(checks)], else_=len(checks))
 
 
+def _links(client: Client) -> dict:
+    meta = client.meta if isinstance(client.meta, dict) else {}
+    return dict(meta.get(LINKS_META) or {})
+
+
+def _set_links(client: Client, links: dict) -> None:
+    meta = dict(client.meta) if isinstance(client.meta, dict) else {}
+    meta.pop(LINKS_META, None)
+    if links:
+        meta[LINKS_META] = links
+    client.meta = meta
+    flag_modified(client, "meta")
+
+
+def is_linked_by_hand(client: Client) -> bool:
+    """A person put a conversation on this card, so the card did not come from the chat."""
+    return bool(_links(client))
+
+
+def undo_link(client: Client, conv: InstagramConversation) -> None:
+    """Remove from the card what linking this conversation put on it, and nothing else."""
+    links = _links(client)
+    filled = links.pop(str(conv.id), None)
+    if filled is None:
+        return
+    _set_links(client, links)
+    if filled.get("handle") and _handle(client.instagram) == _handle(conv.participant_username):
+        client.instagram = None
+    # Credit follows the conversation's owner until the lead books, then it stays.
+    if filled.get("setter") and is_pre_booking(client) and client.setter_user_id == conv.assigned_rep_user_id:
+        client.setter_user_id = None
+
+
+def _lock(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> None:
+    """Hold the conversation and read it again, so two people moving it take turns."""
+    db.query(InstagramConversation).filter(
+        InstagramConversation.id == conv.id, InstagramConversation.org_id == org_id
+    ).populate_existing().with_for_update().one()
+
+
 def link(
-    db: Session, org_id: uuid.UUID, conv: InstagramConversation, client_id: uuid.UUID, *, merge_current: bool = False
+    db: Session,
+    org_id: uuid.UUID,
+    conv: InstagramConversation,
+    client_id: uuid.UUID,
+    *,
+    merge_card_id: Optional[uuid.UUID] = None,
 ) -> bool:
-    """Put the conversation on an existing card. With merge_current, the card it was on is
-    folded into the new one (that card is deleted); otherwise that card stays as it is.
-    Returns True when two cards were combined. Commits."""
-    client = db.query(Client).filter(Client.id == client_id, Client.org_id == org_id).first()
+    """Put the conversation on an existing card. merge_card_id is the card it is on now, as
+    the person saw it when they chose to combine: that card is folded into the new one and
+    deleted. Without it, the old card stays. Returns True when two cards were combined. Commits."""
+    _lock(db, org_id, conv)
+    if merge_card_id is not None and conv.client_id != merge_card_id:
+        raise LinkError(409, "This conversation was moved to another card in the meantime. Nothing was changed.")
+    if merge_card_id == client_id:
+        raise LinkError(409, "This conversation is already on that card.")
+    wanted = {client_id} | ({conv.client_id} if conv.client_id else set())
+    cards = {
+        c.id: c
+        for c in db.query(Client)
+        .filter(Client.id.in_(wanted), Client.org_id == org_id)
+        .order_by(Client.id)
+        .populate_existing()
+        .with_for_update()
+    }
+    client = cards.get(client_id)
     if client is None:
         raise LinkError(404, "That lead or client no longer exists.")
-    current = None
-    if conv.client_id and conv.client_id != client.id:
-        current = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
-    merged = bool(merge_current and current is not None)
-    if merged:
-        merge_into(db, org_id, client, [current])
-    conv.client_id = client.id
     conv.is_lead = True
+    if conv.client_id == client.id:
+        db.commit()
+        return False
+    current = cards.get(conv.client_id)
+    if merge_card_id is not None and current is None:
+        raise LinkError(404, "The card to combine no longer exists.")
+    merged = merge_card_id is not None
+    had_handle, had_setter = bool(_handle(client.instagram)), client.setter_user_id is not None
+    # What the old card got from this conversation; a card made from the chat got all of it.
+    before = {"handle": True, "setter": True}
+    if merged:
+        before = _links(current).get(str(conv.id), before)
+        merge_into(db, org_id, client, [current])
+    elif current is not None:
+        undo_link(current, conv)
+    conv.client_id = client.id
     handle = _handle(conv.participant_username)
     if handle and not _handle(client.instagram):
         client.instagram = handle
-        client.meta = {**(client.meta if isinstance(client.meta, dict) else {}), HANDLE_FROM_THREAD: str(conv.id)}
-        flag_modified(client, "meta")
     # The conversation's owner gets setter credit only where nobody has it yet.
     if client.setter_user_id is None and conv.assigned_rep_user_id is not None:
         client.setter_user_id = conv.assigned_rep_user_id
+    filled = {
+        "handle": bool(handle) and not had_handle and bool(before.get("handle")),
+        "setter": not had_setter and bool(before.get("setter")),
+    }
+    _set_links(client, {**_links(client), str(conv.id): filled})
     db.commit()
     if merged:
         after_merge(db, org_id, client)
@@ -153,19 +222,12 @@ def link(
 def unlink(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> None:
     """Take the conversation off its card. The card stays, minus what linking put on it, so the
     next stage change does not find the same card by handle again. Commits."""
+    _lock(db, org_id, conv)
     client = None
     if conv.client_id:
         client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
     conv.client_id = None
     if client is not None:
-        meta = dict(client.meta) if isinstance(client.meta, dict) else {}
-        if meta.pop(HANDLE_FROM_THREAD, None) == str(conv.id):
-            if _handle(client.instagram) == _handle(conv.participant_username):
-                client.instagram = None
-            client.meta = meta
-            flag_modified(client, "meta")
-            # Credit follows the conversation's owner until the lead books.
-            if is_pre_booking(client) and client.setter_user_id == conv.assigned_rep_user_id:
-                client.setter_user_id = None
+        undo_link(client, conv)
     db.commit()
     logger.info("instagram_dm unlink org=%s thread=%s", org_id, conv.id)

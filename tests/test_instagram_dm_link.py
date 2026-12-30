@@ -1,11 +1,16 @@
 """Linking an Instagram conversation to a lead or client already on the Pipeline."""
 import uuid
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 from app.api.clients.crud import merge_clients
 from app.models.client import Client, LifecycleState
+from app.models.client_checkin import ClientCheckIn
+from app.models.fathom_call_record import FathomCallRecord
+from app.models.funnel import Funnel
 from app.models.instagram_conversation import InstagramConversation
 from app.models.manual_payment import ManualPayment
+from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.user import User
 from app.schemas.client import MergeClientsRequest
 from tests.test_instagram_dm_ingest import _encryption_key, _org, db, pg  # noqa: F401
@@ -147,7 +152,7 @@ def test_combining_moves_everything_to_the_chosen_card(db):
     db.commit()
     # The chosen card is newer than the conversation's own; it is still the one kept.
     real = _card(db, org, first_name="Dana", last_name="Smith", email="z@example.com", notes="Booked by form")
-    r = _put(c, t["id"], real.id, merge_current_card=True)
+    r = _put(c, t["id"], real.id, merge_card_id=str(old_id))
     assert r.status_code == 200, r.text
     assert r.json()["cards_merged"] is True and r.json()["thread"]["client_id"] == str(real.id)
     db.expire_all()
@@ -211,4 +216,156 @@ def test_other_orgs_cards_and_threads_are_out_of_reach(db):
     assert theirs.get(f"/inbox/threads/{t['id']}/link-candidates").status_code == 404
     assert _put(theirs, t["id"], foreign.id).status_code == 404
     got = theirs.get(f"/inbox/clients/{foreign.id}/threads").json()
-    assert got == {"linked": [], "suggestions": [], "has_conversations": False}
+    assert got == {"linked": [], "more_linked": False, "suggestions": [], "has_conversations": False}
+
+
+@pg
+def test_combining_keeps_how_the_lead_came_in(db):
+    org = _org(db)
+    rep = _user(db, org)
+    c, t = _thread(db, org)
+    funnel = Funnel(org_id=org.id, name="Ads funnel")
+    db.add(funnel)
+    db.commit()
+    opted = datetime(2026, 1, 5, 12, tzinfo=timezone.utc)
+    old = _card(
+        db, org, first_name="Dana", source_channel="paid", source_funnel_id=funnel.id, opted_in_at=opted,
+        created_at=datetime(2026, 1, 5, 12), lifecycle_state=LifecycleState.ENGAGED,
+        meta={"prospect": {"utm": {"utm_source": "ig"}, "quiz_answers": {"goal": "scale"}, "source": "Ad"},
+              "ghl_contact_id": "g1", "post_sales": {"closer_name": "Kim", "lead_source": "Ad"}},
+    )
+    _put(c, t["id"], old.id)
+    entry = OrgKpiDailyEntry(org_id=org.id, entry_date=date(2026, 1, 6), rep_user_id=rep.id,
+                             setter_booked_client_ids=[str(old.id)])
+    db.add(entry)
+    real = _card(db, org, first_name="Dana", last_name="Smith", source_channel="organic",
+                 meta={"prospect": {"source": "Calendar", "quiz_answers": {"budget": "5k"}},
+                       "post_sales": {"closer_name": "Lee"}})
+    r = _put(c, t["id"], real.id, merge_card_id=str(old.id))
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    assert (real.source_channel, real.source_funnel_id, real.opted_in_at) == ("paid", funnel.id, opted)
+    assert real.created_at == datetime(2026, 1, 5, 12)
+    assert real.meta["prospect"] == {
+        "utm": {"utm_source": "ig"}, "quiz_answers": {"goal": "scale", "budget": "5k"}, "source": "Ad",
+    }
+    assert real.meta["ghl_contact_id"] == "g1"
+    assert real.meta["post_sales"] == {"closer_name": "Lee", "lead_source": "Ad"}
+    assert entry.setter_booked_client_ids == [str(real.id)]
+
+
+@pg
+def test_combining_a_paid_chat_card_keeps_the_day_it_came_in(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    ad = _card(db, org, first_name="ad lead", source_channel="paid", created_at=datetime(2026, 2, 3, 9),
+               lifecycle_state=LifecycleState.COLD_LEAD)
+    _put(c, t["id"], ad.id)
+    real = _card(db, org, first_name="Dana", source_channel="organic", created_at=datetime(2026, 1, 1))
+    assert _put(c, t["id"], real.id, merge_card_id=str(ad.id)).json()["cards_merged"]
+    db.expire_all()
+    assert real.source_channel == "paid" and real.created_at == datetime(2026, 1, 1)
+    assert real.opted_in_at == datetime(2026, 2, 3, 9, tzinfo=timezone.utc)
+
+
+@pg
+def test_combining_moves_calls(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    old = _card(db, org, first_name="Dana")
+    _put(c, t["id"], old.id)
+    now = datetime(2026, 1, 1)
+    db.add_all([
+        FathomCallRecord(org_id=org.id, client_id=old.id, fathom_recording_id=987654321012),
+        ClientCheckIn(org_id=org.id, client_id=old.id, event_id=uuid.uuid4().hex, provider="calcom",
+                      start_time=now, title="Call", attendee_email="a@example.com"),
+    ])
+    db.commit()
+    real = _card(db, org, first_name="Dana", last_name="Smith")
+    assert _put(c, t["id"], real.id, merge_card_id=str(old.id)).status_code == 200
+    db.expire_all()
+    for model in (FathomCallRecord, ClientCheckIn):
+        assert [x.client_id for x in db.query(model).filter(model.org_id == org.id)] == [real.id]
+
+
+@pg
+def test_combine_is_refused_when_the_conversation_moved(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    seen, now_on, target = (_card(db, org, first_name=n) for n in ("Ana", "Carl", "Bea"))
+    _put(c, t["id"], seen.id)
+    _put(c, t["id"], now_on.id)
+    r = _put(c, t["id"], target.id, merge_card_id=str(seen.id))
+    assert r.status_code == 409, r.text
+    db.expire_all()
+    assert _convs(db, org).one().client_id == now_on.id
+    assert db.query(Client).filter(Client.org_id == org.id).count() == 3
+    assert _put(c, t["id"], now_on.id, merge_card_id=str(now_on.id)).status_code == 409
+
+
+@pg
+def test_moving_clears_what_the_wrong_link_put_on_the_first_card(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    wrong, right = (_card(db, org, first_name=n, lifecycle_state=LifecycleState.ENGAGED) for n in ("Ana", "Dana"))
+    _put(c, t["id"], wrong.id)
+    _put(c, t["id"], right.id)
+    db.expire_all()
+    assert (wrong.instagram, wrong.setter_user_id) == (None, None)
+    assert (right.instagram, right.setter_user_id) == ("dana_s", owner.id)
+
+
+@pg
+def test_unlink_undoes_setter_credit_and_handle_separately(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    engaged = LifecycleState.ENGAGED
+    had_handle = _card(db, org, first_name="A", instagram="dana_s", lifecycle_state=engaged)
+    had_credit = _card(db, org, first_name="B", setter_user_id=owner.id, lifecycle_state=engaged)
+    for card in (had_handle, had_credit):
+        _put(c, t["id"], card.id)
+        _put(c, t["id"], None)
+    db.expire_all()
+    assert (had_handle.instagram, had_handle.setter_user_id) == ("dana_s", None)
+    assert (had_credit.instagram, had_credit.setter_user_id) == (None, owner.id)
+
+
+@pg
+def test_unlink_after_combining_takes_the_handle_back(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    old_id = c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"]
+    real = _card(db, org, first_name="Dana", last_name="Smith")
+    _put(c, t["id"], real.id, merge_card_id=old_id)
+    db.refresh(real)
+    assert real.instagram == "dana_s"
+    _put(c, t["id"], None)
+    db.refresh(real)
+    assert real.instagram is None
+
+
+@pg
+def test_lead_off_never_deletes_a_card_the_chat_did_not_make(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    linked = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.COLD_LEAD)
+    _put(c, t["id"], linked.id)
+    body = c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False}).json()
+    assert not body["card_removed"] and body["card_kept_reason"] == "it was linked by hand"
+    db.refresh(linked)
+    assert linked.instagram is None
+    # Found by handle rather than linked: contact details are enough to keep it.
+    linked.instagram, linked.email = "dana_s", "dana@example.com"
+    db.commit()
+    c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": True})
+    assert c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"] == str(linked.id)
+    body = c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False}).json()
+    assert body["card_kept_reason"] == "it has their contact details"
