@@ -73,7 +73,7 @@ from app.services.call_insight_service import (
     refresh_latest_call_insight_background,
 )
 from app.services.client_delete_service import purge_client_dependencies
-from app.services.client_merge_service import CREDIT_META, LINKS_META, after_merge, lost_to_another_change, merge_into
+from app.services.client_merge_service import after_merge, lost_to_another_change, merge_into
 
 def list_clients(
     lifecycle_state: Optional[LifecycleState] = Query(None),
@@ -280,14 +280,10 @@ def update_client(
 ):
     client_uuid = parse_client_uuid(client_id)
     org_id = scope_org_id(current_user)
-    query = db.query(Client).filter(
+    client = db.query(Client).filter(
         Client.id == client_uuid,
         Client.org_id == org_id
-    )
-    if client_update.model_fields_set & {"meta", "lifecycle_state"}:
-        # Both rewrite meta. Held, so a conversation linked at the same moment is not dropped from it.
-        query = query.populate_existing().with_for_update()
-    client = query.first()
+    ).first()
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")
 
@@ -352,15 +348,9 @@ def update_client(
             except (TypeError, ValueError):
                 contract_delta_usd = None
         if "meta" in update_data:
-            # The browser sends back the whole meta it loaded, which can predate a conversation
-            # link. Link records are only changed by linking.
-            link_keys = (LINKS_META, CREDIT_META)
-            new_meta = update_data.pop("meta")
-            if new_meta:
-                new_meta = {k: v for k, v in new_meta.items() if k not in link_keys}
-            current_meta = client.meta if isinstance(client.meta, dict) else {}
-            links = {k: current_meta[k] for k in link_keys if current_meta.get(k)}
-            client.meta = {**(new_meta or {}), **links} if links else new_meta
+            # The browser sends back the whole meta it loaded. Link records in it are ignored
+            # (see _keep_link_records).
+            client.meta = update_data.pop("meta")
             flag_modified(client, "meta")
 
         # Apply remaining scalar updates

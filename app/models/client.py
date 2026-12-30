@@ -119,8 +119,13 @@ LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
 # Client.meta key: conversations a person linked to the card, as {thread id: {"handle": bool,
 # "stage": lifecycle state or None, "booked": True}}. handle: the link filled in the Instagram
 # handle. stage: the card's stage when it was linked, None before booking. booked: only set once
-# the lead booked, paid or had its sales call while the conversation was on the card. Undoing a link restores only what the link changed.
+# the lead booked, paid or had its sales call while the conversation was on the card.
+# Undoing a link restores only what the link changed.
 LINKS_META = "instagram_links"
+# Client.meta key: the setter credit those conversations gave, newest last, as
+# [[thread id, user id or None], ...]. The first entry has no thread: the setter from before.
+CREDIT_META = "instagram_credit"
+LINK_KEYS = (LINKS_META, CREDIT_META)
 
 
 class Client(Base):
@@ -305,22 +310,40 @@ def find_client_by_phone(db: Session, org_id: uuid.UUID, phone: str) -> Optional
 _EARNED_STATES = (LifecycleState.BOOKED, LifecycleState.ACTIVE, LifecycleState.NO_CLOSE)
 
 
+def changes_link_records(client: Client) -> None:
+    """Call before changing the link records in meta, holding the card. Any other change to meta
+    keeps the records that are in the database."""
+    client._link_records_changed = True
+
+
 @event.listens_for(Client, "before_update")
-def _note_booking_on_links(mapper, connection, client: Client) -> None:
-    """A lead that books, pays or has its call while a conversation is linked keeps the setter it
-    earned, even if it lapses again later. Noted here because many places move cards between stages."""
+def _keep_link_records(mapper, connection, client: Client) -> None:
+    """Many places rewrite all of meta, some from a card they read a while ago, so the link
+    records are taken from the row unless linking itself changed them. A lead that books, pays or
+    has its call while a conversation is linked is noted on the link: its setter stays earned,
+    even if the lead lapses again later."""
     state = inspect(client)
-    change = state.attrs.lifecycle_state.history
-    if not change.added or change.added[0] not in _EARNED_STATES:
+    stage = state.attrs.lifecycle_state.history.added
+    earned = bool(stage) and stage[0] in _EARNED_STATES
+    writes_meta = state.attrs.meta.history.has_changes()
+    ours = client.__dict__.pop("_link_records_changed", False)
+    if not earned and (ours or not writes_meta):
         return
-    # Long jobs hold cards they read a while ago, so ask the row itself. This update locks it anyway.
+    # key_share: the same lock this update takes, so it blocks nothing the update would not.
     table = Client.__table__
     row = connection.execute(
-        select(table.c.lifecycle_state, table.c.meta).where(table.c.id == client.id).with_for_update()
+        select(table.c.lifecycle_state, table.c.meta)
+        .where(table.c.id == client.id)
+        .with_for_update(key_share=True)
     ).first()
-    if row is None or row.lifecycle_state == change.added[0]:
+    if row is None:
         return
-    meta = client.meta if state.attrs.meta.history.has_changes() else row.meta
-    links = meta.get(LINKS_META) if isinstance(meta, dict) else None
-    if links:
-        client.meta = {**meta, LINKS_META: {t: {**link, "booked": True} for t, link in links.items()}}
+    saved = row.meta if isinstance(row.meta, dict) else {}
+    current = client.meta if isinstance(client.meta, dict) else {}
+    meta = current if writes_meta else saved
+    records = {k: v for k, v in (current if ours else saved).items() if k in LINK_KEYS}
+    links = records.get(LINKS_META)
+    if earned and links and row.lifecycle_state != stage[0]:
+        records[LINKS_META] = {t: {**link, "booked": True} for t, link in links.items()}
+    if records != {k: v for k, v in current.items() if k in LINK_KEYS}:
+        client.meta = {**{k: v for k, v in meta.items() if k not in LINK_KEYS}, **records}

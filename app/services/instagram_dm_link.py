@@ -15,10 +15,15 @@ from sqlalchemy import and_, case, func, literal, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import Client
+from app.models.client import CREDIT_META, LINKS_META, Client, LifecycleState, changes_link_records
+from app.models.client_checkin import ClientCheckIn
 from app.models.instagram_conversation import InstagramConversation
+from app.models.manual_payment import ManualPayment
+from app.models.stripe_payment import StripePayment
 from app.models.user import User
-from app.services.client_merge_service import CREDIT_META, LINKS_META, after_merge, merge_into
+from app.models.whop_payment import WhopPayment
+from app.services.checkin_sync import is_calendar_placeholder_email, not_calendar_placeholder
+from app.services.client_merge_service import after_merge, merge_into
 from app.services.instagram_dm_assignment import is_pre_booking
 from app.services.instagram_dm_pipeline import _handle, made_from_chat
 
@@ -84,7 +89,7 @@ def find_clients(
     )
     match = case((same_handle, "instagram"), (same_email, "email"), (same_name, "name"), else_=None)
     rank = case((same_handle, 0), (same_email, 1), (same_name, 2), else_=3)
-    query = db.query(Client, match).filter(Client.org_id == org_id)
+    query = db.query(Client, match).filter(Client.org_id == org_id, not_calendar_placeholder())
     if conv.client_id:
         query = query.filter(Client.id != conv.client_id)
     q = " ".join((q or "").split())
@@ -130,6 +135,7 @@ def _links(client: Client) -> dict:
 
 
 def _set(client: Client, links: dict, credit: list) -> None:
+    changes_link_records(client)
     meta = dict(client.meta) if isinstance(client.meta, dict) else {}
     meta.pop(LINKS_META, None)
     meta.pop(CREDIT_META, None)
@@ -162,6 +168,24 @@ def record_credit(client: Client, conv: InstagramConversation, previous: Optiona
         credit = [[None, _text(previous)]]
     credit = [c for c in credit if c[0] != thread] + [[thread, _text(client.setter_user_id)]]
     _set(client, links, credit)
+
+
+def _has_booked(db: Session, client: Client) -> bool:
+    """Whether the lead got as far as booking. A Dead card may never have, so that takes a sales
+    call or a payment."""
+    if is_pre_booking(client):
+        return False
+    if client.lifecycle_state != LifecycleState.DEAD:
+        return True
+    call = db.query(ClientCheckIn.id).filter(
+        ClientCheckIn.org_id == client.org_id,
+        ClientCheckIn.client_id == client.id,
+        ClientCheckIn.is_sales_call.is_(True),
+    )
+    return call.first() is not None or any(
+        db.query(model.id).filter(model.org_id == client.org_id, model.client_id == client.id).first()
+        for model in (ManualPayment, StripePayment, WhopPayment)
+    )
 
 
 def _credit_can_go(client: Client, filled: dict) -> bool:
@@ -254,7 +278,7 @@ def link(
     if merge_card_id == client_id:
         raise LinkError(409, "This conversation is already on that card.")
     client = cards.get(client_id)
-    if client is None:
+    if client is None or is_calendar_placeholder_email(client.email):
         raise LinkError(404, "That lead or client no longer exists.")
     conv.is_lead = True
     if conv.client_id == client.id:
@@ -274,7 +298,7 @@ def link(
             if setter and not known and (made or current.setter_user_id == conv.assigned_rep_user_id):
                 credit = [[None, None], [thread, setter]]
             record = {"handle": made, "stage": None}
-            if not is_pre_booking(current):
+            if _has_booked(db, current):
                 # The lead booked out of this chat, so its setter stays earned.
                 record["booked"] = True
             _set(current, {**_links(current), thread: record}, credit)

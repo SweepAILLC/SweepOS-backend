@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import LINKS_META, Client, LifecycleState
+from app.models.client import CREDIT_META, LINKS_META, Client, LifecycleState, changes_link_records
 from app.models.client_checkin import ClientCheckIn
 from app.models.event import Event
 from app.models.fathom_call_record import FathomCallRecord
@@ -67,11 +67,6 @@ MOVED_MODELS = (
     SalesCallForm,
     SalesCreditChange,
 )
-
-
-# Client.meta key: the setter credit those conversations gave, newest last, as
-# [[thread id, user id or None], ...]. The first entry has no thread: the setter from before.
-CREDIT_META = "instagram_credit"
 
 
 # Client.meta keys that belong to the card's current stage (see client_automation).
@@ -237,6 +232,7 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
             keep.setter_user_id = c.setter_user_id
             if c.setter_user_id is not None:
                 # The credit comes with how the card got it.
+                changes_link_records(keep)
                 keep.meta = {k: v for k, v in _meta(keep).items() if k != CREDIT_META}
                 if _meta(c).get(CREDIT_META):
                     keep.meta = {**keep.meta, CREDIT_META: _meta(c)[CREDIT_META]}
@@ -252,6 +248,7 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
             keep.notes = (keep.notes or "").rstrip() + "\n" + c.notes.strip() if keep.notes else c.notes.strip()
 
     if links:
+        changes_link_records(keep)
         keep.meta = {**_meta(keep), LINKS_META: links}
         flag_modified(keep, "meta")
 

@@ -959,7 +959,7 @@ def test_a_long_job_that_books_a_card_keeps_newer_meta(two_sessions, unlinked):
 
 @pg
 @pytest.mark.parametrize("change", [{"meta": {"a": 1}}, {"lifecycle_state": "engaged"}])
-def test_a_profile_save_waits_for_a_link(two_sessions, change):
+def test_a_profile_save_keeps_a_link_made_meanwhile(two_sessions, change):
     from app.services.instagram_dm_link import link
 
     r, ids = two_sessions, two_sessions.ids
@@ -1015,3 +1015,87 @@ def test_a_conversation_deleted_meanwhile_is_not_found(db):
     with pytest.raises(LinkError) as e:
         link(db, org.id, gone, card.id)
     assert e.value.status_code == 404 and conv.client_id is None
+
+
+@pg
+@pytest.mark.parametrize("had_call", [False, True])
+def test_combining_a_dead_chat_card_keeps_the_setter_only_if_the_lead_had_booked(db, had_call):
+    from app.models.client_checkin import ClientCheckIn
+
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    made = uuid.UUID(c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"])
+    db.get(Client, made).lifecycle_state = LifecycleState.DEAD
+    if had_call:
+        db.add(ClientCheckIn(
+            org_id=org.id, client_id=made, event_id="e1", provider="calcom", is_sales_call=True,
+            start_time=datetime.now(timezone.utc), attendee_email="d@example.com",
+        ))
+    db.commit()
+    card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.BOOKED)
+    c.put(f"/inbox/threads/{t['id']}/client", json={"client_id": str(card.id), "merge_card_id": str(made)})
+    db.refresh(card)
+    assert card.setter_user_id == owner.id
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == (owner.id if had_call else None)
+
+
+@pg
+@pytest.mark.parametrize("unlinked", [False, True])
+def test_a_long_job_that_rewrites_meta_keeps_the_newest_link_records(two_sessions, unlinked):
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.services.instagram_dm_link import link, undo_link
+
+    ids = two_sessions.ids
+    if unlinked:
+        with two_sessions.check() as s:
+            link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b)
+    with two_sessions.check() as job:
+        card = job.get(Client, ids.b)
+        meta = dict(card.meta or {})
+        with two_sessions.check() as s:
+            conv = s.get(InstagramConversation, ids.second)
+            if unlinked:
+                undo_link(s, s.get(Client, ids.b), conv)
+                conv.client_id = None
+                s.commit()
+            else:
+                link(s, ids.org, conv, ids.b)
+        card.lifecycle_state = LifecycleState.ENGAGED
+        card.meta = {**meta, "follow_up_due_at": "2027-01-01T00:00:00Z"}
+        flag_modified(card, "meta")
+        job.commit()
+    with two_sessions.check() as s:
+        meta = s.get(Client, ids.b).meta
+        assert meta["follow_up_due_at"] == "2027-01-01T00:00:00Z"
+        assert ("instagram_links" in meta) is not unlinked
+
+
+@pg
+def test_booking_a_card_does_not_hold_up_rows_that_point_at_it(two_sessions):
+    from sqlalchemy import text
+
+    from app.services.instagram_dm_link import link
+
+    ids = two_sessions.ids
+    with two_sessions.check() as s:
+        link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b)
+    with two_sessions.check() as job, two_sessions.check() as other:
+        job.get(Client, ids.b).lifecycle_state = LifecycleState.BOOKED
+        job.flush()
+        other.execute(text("set local lock_timeout = '500ms'"))
+        # What the foreign key check of an inserted payment or call takes.
+        other.execute(text("select 1 from clients where id = :i for key share"), {"i": ids.b})
+
+
+@pg
+def test_the_calendar_placeholder_is_never_offered_or_linked(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    row = _card(db, org, first_name="Calendar", last_name="Events", email=f"calendar-events-{org.id}@internal.sweep.local")
+    assert _candidates(c, t["id"], q="calendar") == []
+    assert c.put(f"/inbox/threads/{t['id']}/client", json={"client_id": str(row.id)}).status_code == 404
