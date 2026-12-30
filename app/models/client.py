@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, event, func, inspect
+from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, event, func, inspect, select
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
@@ -119,7 +119,7 @@ LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
 # Client.meta key: conversations a person linked to the card, as {thread id: {"handle": bool,
 # "stage": lifecycle state or None, "booked": True}}. handle: the link filled in the Instagram
 # handle. stage: the card's stage when it was linked, None before booking. booked: only set once
-# the lead booked or paid while linked. Undoing a link restores only what the link changed.
+# the lead booked, paid or had its sales call while the conversation was on the card. Undoing a link restores only what the link changed.
 LINKS_META = "instagram_links"
 
 
@@ -301,15 +301,26 @@ def find_client_by_phone(db: Session, org_id: uuid.UUID, phone: str) -> Optional
     return None
 
 
+# Entering one of these means the lead booked, paid, or had its sales call.
+_EARNED_STATES = (LifecycleState.BOOKED, LifecycleState.ACTIVE, LifecycleState.NO_CLOSE)
+
+
 @event.listens_for(Client, "before_update")
 def _note_booking_on_links(mapper, connection, client: Client) -> None:
-    """A lead that books or pays while a conversation is linked keeps the setter it earned, even
-    if it lapses again later. Noted here because many places move cards between stages."""
-    change = inspect(client).attrs.lifecycle_state.history
-    if not change.added or change.added[0] not in (LifecycleState.BOOKED, LifecycleState.ACTIVE):
+    """A lead that books, pays or has its call while a conversation is linked keeps the setter it
+    earned, even if it lapses again later. Noted here because many places move cards between stages."""
+    state = inspect(client)
+    change = state.attrs.lifecycle_state.history
+    if not change.added or change.added[0] not in _EARNED_STATES:
         return
-    if change.deleted and change.deleted[0] == change.added[0]:
+    # Long jobs hold cards they read a while ago, so ask the row itself. This update locks it anyway.
+    table = Client.__table__
+    row = connection.execute(
+        select(table.c.lifecycle_state, table.c.meta).where(table.c.id == client.id).with_for_update()
+    ).first()
+    if row is None or row.lifecycle_state == change.added[0]:
         return
-    links = client.meta.get(LINKS_META) if isinstance(client.meta, dict) else None
+    meta = client.meta if state.attrs.meta.history.has_changes() else row.meta
+    links = meta.get(LINKS_META) if isinstance(meta, dict) else None
     if links:
-        client.meta = {**client.meta, LINKS_META: {t: {**link, "booked": True} for t, link in links.items()}}
+        client.meta = {**meta, LINKS_META: {t: {**link, "booked": True} for t, link in links.items()}}

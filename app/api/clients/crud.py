@@ -284,8 +284,8 @@ def update_client(
         Client.id == client_uuid,
         Client.org_id == org_id
     )
-    if "meta" in client_update.model_fields_set:
-        # Held, so a conversation linked at the same moment is not dropped from meta.
+    if client_update.model_fields_set & {"meta", "lifecycle_state"}:
+        # Both rewrite meta. Held, so a conversation linked at the same moment is not dropped from it.
         query = query.populate_existing().with_for_update()
     client = query.first()
     if not client:

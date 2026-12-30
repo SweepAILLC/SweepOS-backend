@@ -273,7 +273,11 @@ def link(
             known = bool(credit) and credit[-1][1] == setter
             if setter and not known and (made or current.setter_user_id == conv.assigned_rep_user_id):
                 credit = [[None, None], [thread, setter]]
-            _set(current, {**_links(current), thread: {"handle": made, "stage": None}}, credit)
+            record = {"handle": made, "stage": None}
+            if not is_pre_booking(current):
+                # The lead booked out of this chat, so its setter stays earned.
+                record["booked"] = True
+            _set(current, {**_links(current), thread: record}, credit)
         merge_into(db, org_id, client, [current])
     else:
         if current is not None:

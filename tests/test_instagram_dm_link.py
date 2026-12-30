@@ -704,6 +704,7 @@ def test_a_setter_picked_by_hand_is_what_undo_returns_to(db):
 @pytest.mark.parametrize("then, kept", [
     ([], False),
     ([LifecycleState.DEAD], False),
+    ([LifecycleState.DEAD, LifecycleState.NO_CLOSE], True),
     ([LifecycleState.BOOKED], True),
     ([LifecycleState.ACTIVE], True),
     ([LifecycleState.BOOKED, LifecycleState.NO_SHOW], True),
@@ -909,7 +910,56 @@ def test_a_profile_save_does_not_change_the_credit_record(db):
 
 
 @pg
-def test_a_profile_save_waits_for_a_link(two_sessions):
+@pytest.mark.parametrize("chat", [LifecycleState.BOOKED, LifecycleState.NO_SHOW])
+@pytest.mark.parametrize("card_stage", [LifecycleState.BOOKED, LifecycleState.ACTIVE, LifecycleState.NO_CLOSE])
+def test_combining_a_chat_card_that_booked_keeps_its_setter_after_unlinking(db, chat, card_stage):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    made = uuid.UUID(c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"}).json()["client_id"])
+    db.get(Client, made).lifecycle_state = chat
+    db.commit()
+    card = _card(db, org, first_name="Dana", lifecycle_state=card_stage)
+    c.put(f"/inbox/threads/{t['id']}/client", json={"client_id": str(card.id), "merge_card_id": str(made)})
+    db.refresh(card)
+    assert card.setter_user_id == owner.id and db.query(Client).filter_by(id=made).count() == 0
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == owner.id
+
+
+@pg
+@pytest.mark.parametrize("unlinked", [False, True])
+def test_a_long_job_that_books_a_card_keeps_newer_meta(two_sessions, unlinked):
+    from app.services.instagram_dm_link import link, undo_link
+
+    ids = two_sessions.ids
+    if unlinked:
+        with two_sessions.check() as s:
+            link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b)
+    with two_sessions.check() as job:
+        card = job.get(Client, ids.b)
+        with two_sessions.check() as s:
+            conv = s.get(InstagramConversation, ids.second)
+            if unlinked:
+                undo_link(s, s.get(Client, ids.b), conv)
+                conv.client_id = None
+                s.commit()
+            else:
+                link(s, ids.org, conv, ids.b)
+        card.lifecycle_state = LifecycleState.BOOKED
+        job.commit()
+        card.lifecycle_state = LifecycleState.BOOKED  # expired after the commit, and no change
+        job.commit()
+    with two_sessions.check() as s:
+        links = (s.get(Client, ids.b).meta or {}).get("instagram_links")
+        assert links is None if unlinked else links[str(ids.second)]["booked"] is True
+
+
+@pg
+@pytest.mark.parametrize("change", [{"meta": {"a": 1}}, {"lifecycle_state": "engaged"}])
+def test_a_profile_save_waits_for_a_link(two_sessions, change):
     from app.services.instagram_dm_link import link
 
     r, ids = two_sessions, two_sessions.ids
@@ -917,12 +967,13 @@ def test_a_profile_save_waits_for_a_link(two_sessions):
 
     def save(s):
         s.get(Client, ids.b)  # already read, as in a longer request
-        update_client(str(ids.b), ClientUpdate(meta={"a": 1}), db=s, current_user=user)
+        update_client(str(ids.b), ClientUpdate(**change), db=s, current_user=user)
 
     r.race(lambda s: link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b), save)
     with r.check() as s:
         meta = s.get(Client, ids.b).meta
-        assert meta["a"] == 1 and str(ids.second) in meta["instagram_links"]
+        assert str(ids.second) in meta["instagram_links"]
+        assert meta.get("a") == change.get("meta", {}).get("a")
 
 
 @pg
