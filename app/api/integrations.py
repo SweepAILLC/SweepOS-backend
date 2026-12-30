@@ -3638,6 +3638,107 @@ def get_calendar_last_updated(
     return {"last_updated": latest.isoformat().replace("+00:00", "Z"), "last_updated_ms": ms}
 
 
+def _serialize_calendar_row(ci: ClientCheckIn, now: datetime) -> Dict[str, Any]:
+    """One calendar row as the Calendar tab and Home bookings read it."""
+    from app.services.checkin_sync import is_calendar_placeholder_email
+
+    client_name = None
+    attendee_email = ci.attendee_email
+    if ci.client:
+        if is_calendar_placeholder_email(ci.client.email):
+            client_name = (ci.attendee_name or ci.title or "Calendar event").strip() or "Calendar event"
+            attendee_email = None
+        else:
+            client_name = (
+                f"{ci.client.first_name or ''} {ci.client.last_name or ''}".strip() or ci.client.email
+            )
+    calcom_uid = _calcom_uid_from_raw(getattr(ci, "raw_event_data", None))
+    return {
+        "id": str(ci.id),
+        "provider": ci.provider,
+        "event_id": ci.event_id,
+        "event_uri": ci.event_uri,
+        "client_id": str(ci.client_id),
+        "client_name": client_name,
+        "title": ci.title,
+        "start_time": ci.start_time.isoformat() if ci.start_time else None,
+        "end_time": ci.end_time.isoformat() if ci.end_time else None,
+        "location": ci.location,
+        "meeting_url": ci.meeting_url,
+        "attendee_email": attendee_email,
+        "attendee_name": ci.attendee_name,
+        "completed": ci.completed,
+        "cancelled": ci.cancelled,
+        "no_show": getattr(ci, "no_show", False),
+        "is_sales_call": getattr(ci, "is_sales_call", False),
+        "sale_closed": getattr(ci, "sale_closed", None),
+        "display_status": _calendar_row_display_status(ci, now),
+        "calcom_uid": calcom_uid,
+    }
+
+
+# Longest range one request may ask for: a month view is at most 42 days.
+CALENDAR_EVENTS_MAX_DAYS = 62
+CALENDAR_EVENTS_MAX_ROWS = 2000
+
+
+@router.get("/calendar/events")
+def get_calendar_events(
+    start: str = Query(..., description="ISO datetime; rows ending on or after this instant."),
+    end: str = Query(..., description="ISO datetime; rows starting before this instant."),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Every booking that overlaps [start, end), for the Calendar tab's week, month and list views.
+
+    Reads `client_check_ins` (Cal.com, Calendly, GHL and manual) in one joined query, so the
+    tab, Home and the client drawer all show the same rows.
+    """
+    from datetime import timezone
+    from sqlalchemy.orm import joinedload
+    from app.services.calendar_booking_time import effective_end_sql_expression, parse_utc_instant
+
+    try:
+        start_dt = parse_utc_instant(start)
+        end_dt = parse_utc_instant(end)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="start and end must be ISO-8601 datetimes.",
+        )
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end must be after start.")
+    if end_dt - start_dt > timedelta(days=CALENDAR_EVENTS_MAX_DAYS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Range may span at most {CALENDAR_EVENTS_MAX_DAYS} days.",
+        )
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    rows = (
+        db.query(ClientCheckIn)
+        .options(joinedload(ClientCheckIn.client))
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.provider.in_(["calcom", "calendly", "ghl", "manual"]),
+            ClientCheckIn.start_time < end_dt,
+            effective_end_sql_expression() >= start_dt,
+        )
+        .order_by(ClientCheckIn.start_time.asc())
+        .limit(CALENDAR_EVENTS_MAX_ROWS + 1)
+        .all()
+    )
+    truncated = len(rows) > CALENDAR_EVENTS_MAX_ROWS
+    now = datetime.now(timezone.utc)
+    return {
+        "server_time": now.isoformat(),
+        "start": start_dt.isoformat(),
+        "end": end_dt.isoformat(),
+        "truncated": truncated,
+        "events": [_serialize_calendar_row(ci, now) for ci in rows[:CALENDAR_EVENTS_MAX_ROWS]],
+    }
+
+
 @router.get("/calendar/synced-bookings")
 def get_calendar_synced_bookings(
     upcoming_limit: int = Query(100, ge=1, le=500),
@@ -3665,7 +3766,6 @@ def get_calendar_synced_bookings(
     from sqlalchemy.orm import joinedload
     from datetime import timezone
     from app.services.calendar_booking_time import effective_end_sql_expression, parse_utc_instant
-    from app.services.checkin_sync import is_calendar_placeholder_email
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
     now = datetime.now(timezone.utc)
@@ -3719,45 +3819,10 @@ def get_calendar_synced_bookings(
             )
     past_rows = past_q.order_by(ClientCheckIn.start_time.desc()).limit(past_limit).all()
 
-    def serialize(ci: ClientCheckIn) -> Dict[str, Any]:
-        client_name = None
-        attendee_email = ci.attendee_email
-        if ci.client:
-            if is_calendar_placeholder_email(ci.client.email):
-                client_name = (ci.attendee_name or ci.title or "Calendar event").strip() or "Calendar event"
-                attendee_email = None
-            else:
-                client_name = (
-                    f"{ci.client.first_name or ''} {ci.client.last_name or ''}".strip() or ci.client.email
-                )
-        calcom_uid = _calcom_uid_from_raw(getattr(ci, "raw_event_data", None))
-        return {
-            "id": str(ci.id),
-            "provider": ci.provider,
-            "event_id": ci.event_id,
-            "event_uri": ci.event_uri,
-            "client_id": str(ci.client_id),
-            "client_name": client_name,
-            "title": ci.title,
-            "start_time": ci.start_time.isoformat() if ci.start_time else None,
-            "end_time": ci.end_time.isoformat() if ci.end_time else None,
-            "location": ci.location,
-            "meeting_url": ci.meeting_url,
-            "attendee_email": attendee_email,
-            "attendee_name": ci.attendee_name,
-            "completed": ci.completed,
-            "cancelled": ci.cancelled,
-            "no_show": getattr(ci, "no_show", False),
-            "is_sales_call": getattr(ci, "is_sales_call", False),
-            "sale_closed": getattr(ci, "sale_closed", None),
-            "display_status": _calendar_row_display_status(ci, now),
-            "calcom_uid": calcom_uid,
-        }
-
     return {
         "server_time": now.isoformat(),
-        "upcoming": [serialize(ci) for ci in upcoming_rows],
-        "past": [serialize(ci) for ci in past_rows],
+        "upcoming": [_serialize_calendar_row(ci, now) for ci in upcoming_rows],
+        "past": [_serialize_calendar_row(ci, now) for ci in past_rows],
     }
 
 
