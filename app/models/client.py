@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, func
+from sqlalchemy import Column, String, DateTime, Numeric, JSON, Integer, SmallInteger, Text, ForeignKey, Index, or_, TypeDecorator, event, func, inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
@@ -114,6 +114,13 @@ def lifecycle_state_in(*states: "LifecycleState"):
 
 # Stages that show follow-up urgency bars and receive lead call-insight rules.
 LEAD_PIPELINE_LIFECYCLE_STATES = PRE_PAYMENT_LIFECYCLE_STATES
+
+
+# Client.meta key: conversations a person linked to the card, as {thread id: {"handle": bool,
+# "stage": lifecycle state or None, "booked": True}}. handle: the link filled in the Instagram
+# handle. stage: the card's stage when it was linked, None before booking. booked: only set once
+# the lead booked or paid while linked. Undoing a link restores only what the link changed.
+LINKS_META = "instagram_links"
 
 
 class Client(Base):
@@ -293,3 +300,16 @@ def find_client_by_phone(db: Session, org_id: uuid.UUID, phone: str) -> Optional
             return c
     return None
 
+
+@event.listens_for(Client, "before_update")
+def _note_booking_on_links(mapper, connection, client: Client) -> None:
+    """A lead that books or pays while a conversation is linked keeps the setter it earned, even
+    if it lapses again later. Noted here because many places move cards between stages."""
+    change = inspect(client).attrs.lifecycle_state.history
+    if not change.added or change.added[0] not in (LifecycleState.BOOKED, LifecycleState.ACTIVE):
+        return
+    if change.deleted and change.deleted[0] == change.added[0]:
+        return
+    links = client.meta.get(LINKS_META) if isinstance(client.meta, dict) else None
+    if links:
+        client.meta = {**client.meta, LINKS_META: {t: {**link, "booked": True} for t, link in links.items()}}

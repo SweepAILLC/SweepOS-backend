@@ -280,10 +280,14 @@ def update_client(
 ):
     client_uuid = parse_client_uuid(client_id)
     org_id = scope_org_id(current_user)
-    client = db.query(Client).filter(
+    query = db.query(Client).filter(
         Client.id == client_uuid,
         Client.org_id == org_id
-    ).first()
+    )
+    if "meta" in client_update.model_fields_set:
+        # Held, so a conversation linked at the same moment is not dropped from meta.
+        query = query.populate_existing().with_for_update()
+    client = query.first()
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")
 

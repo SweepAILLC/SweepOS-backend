@@ -15,7 +15,7 @@ from sqlalchemy import and_, case, func, literal, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import Client, LifecycleState
+from app.models.client import Client
 from app.models.instagram_conversation import InstagramConversation
 from app.models.user import User
 from app.services.client_merge_service import CREDIT_META, LINKS_META, after_merge, merge_into
@@ -28,8 +28,6 @@ MAX_RESULTS = 8
 # Shorter names and handles match too many people to be worth suggesting.
 MIN_NAME_CHARS = 5
 MIN_EMAIL_CHARS = 6
-# Past the first booking, but waiting to book again.
-LAPSED_STATES = (LifecycleState.NO_SHOW.value, LifecycleState.DEAD.value)
 
 
 class LinkError(Exception):
@@ -166,14 +164,11 @@ def record_credit(client: Client, conv: InstagramConversation, previous: Optiona
     _set(client, links, credit)
 
 
-def _credit_can_go(client: Client, stage: Optional[str]) -> bool:
-    """A lead that booked while the conversation was linked keeps its setter. stage is the
-    card's stage when it was linked, None before booking."""
+def _credit_can_go(client: Client, filled: dict) -> bool:
+    """A lead that booked while the conversation was linked keeps its setter."""
     if is_pre_booking(client):
         return True
-    if stage in LAPSED_STATES:
-        return client.lifecycle_state.value in LAPSED_STATES
-    return stage is not None
+    return filled.get("stage") is not None and not filled.get("booked")
 
 
 def undo_link(db: Session, client: Client, conv: InstagramConversation) -> None:
@@ -188,7 +183,7 @@ def undo_link(db: Session, client: Client, conv: InstagramConversation) -> None:
     gives_credit = bool(credit) and credit[-1] == [thread, _text(client.setter_user_id)]
     credit = [c for c in credit if c[0] != thread]
     _set(client, links, credit)
-    if not gives_credit or not _credit_can_go(client, filled.get("stage")):
+    if not gives_credit or not _credit_can_go(client, filled):
         return
     # Back to the credit from before, skipping people whose account is gone.
     previous = client.setter_user_id
@@ -232,9 +227,11 @@ def lock_cards(
         .with_for_update()
         .all()
     )
-    db.query(InstagramConversation).filter(
+    found = db.query(InstagramConversation).filter(
         InstagramConversation.id == conv.id, InstagramConversation.org_id == org_id
-    ).populate_existing().with_for_update().one()
+    ).populate_existing().with_for_update().one_or_none()
+    if found is None:
+        raise LinkError(404, "This conversation no longer exists.")
     if conv.client_id != seen:
         raise LinkError(409, MOVED)
     return {c.id: c for c in cards}

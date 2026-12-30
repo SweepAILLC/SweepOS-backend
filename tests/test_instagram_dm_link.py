@@ -700,22 +700,46 @@ def test_a_setter_picked_by_hand_is_what_undo_returns_to(db):
 
 
 @pg
-@pytest.mark.parametrize("lapsed", [LifecycleState.NO_SHOW, LifecycleState.DEAD])
-def test_a_lapsed_lead_that_books_again_while_linked_keeps_its_setter(db, lapsed):
+@pytest.mark.parametrize("lapsed", [LifecycleState.NO_SHOW, LifecycleState.DEAD, LifecycleState.NO_CLOSE])
+@pytest.mark.parametrize("then, kept", [
+    ([], False),
+    ([LifecycleState.DEAD], False),
+    ([LifecycleState.BOOKED], True),
+    ([LifecycleState.ACTIVE], True),
+    ([LifecycleState.BOOKED, LifecycleState.NO_SHOW], True),
+    ([LifecycleState.BOOKED, LifecycleState.NO_CLOSE], True),
+    ([LifecycleState.BOOKED, LifecycleState.COLD_LEAD], False),
+])
+def test_a_lapsed_lead_that_books_again_while_linked_keeps_its_setter(db, lapsed, then, kept):
     org = _org(db)
     owner = _user(db, org)
     c, t = _thread(db, org)
     _convs(db, org).update({"assigned_rep_user_id": owner.id})
-    for books, setter in ((False, None), (True, owner.id)):
-        card = _card(db, org, first_name="Dana", lifecycle_state=lapsed)
-        _put(c, t["id"], card.id)
-        db.refresh(card)
-        assert card.setter_user_id == owner.id
-        if books:
-            c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"})
-        _put(c, t["id"], None)
-        db.refresh(card)
-        assert card.setter_user_id == setter
+    card = _card(db, org, first_name="Dana", lifecycle_state=lapsed)
+    _put(c, t["id"], card.id)
+    db.refresh(card)
+    assert card.setter_user_id == owner.id
+    for stage in then:
+        card.lifecycle_state = stage
+        db.commit()
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == (owner.id if kept else None)
+
+
+@pg
+def test_an_already_booked_card_loses_the_credit_the_link_gave(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.BOOKED)
+    _put(c, t["id"], card.id)
+    card.lifecycle_state = LifecycleState.BOOKED
+    db.commit()
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id is None
 
 
 @pg
@@ -882,3 +906,61 @@ def test_a_profile_save_does_not_change_the_credit_record(db):
     _put(c, t["id"], None)
     db.refresh(card)
     assert card.setter_user_id == first.id and card.meta == {"a": 1}
+
+
+@pg
+def test_a_profile_save_waits_for_a_link(two_sessions):
+    from app.services.instagram_dm_link import link
+
+    r, ids = two_sessions, two_sessions.ids
+    user = SimpleNamespace(id=uuid.uuid4(), org_id=ids.org, selected_org_id=ids.org)
+
+    def save(s):
+        s.get(Client, ids.b)  # already read, as in a longer request
+        update_client(str(ids.b), ClientUpdate(meta={"a": 1}), db=s, current_user=user)
+
+    r.race(lambda s: link(s, ids.org, s.get(InstagramConversation, ids.second), ids.b), save)
+    with r.check() as s:
+        meta = s.get(Client, ids.b).meta
+        assert meta["a"] == 1 and str(ids.second) in meta["instagram_links"]
+
+
+@pg
+def test_assign_checks_permission_on_the_owner_after_waiting(two_sessions):
+    r, ids = two_sessions, two_sessions.ids
+    me, other = uuid.uuid4(), uuid.uuid4()
+
+    def taken(s):
+        s.query(Client).filter_by(id=ids.a).with_for_update().one()
+        s.query(InstagramConversation).filter_by(id=ids.chat).update({"assigned_rep_user_id": other})
+        s.commit()
+
+    from app.models.user import User
+
+    with r.check() as s:
+        s.add(User(id=other, org_id=ids.org, email=f"{other.hex}@example.com", hashed_password="x"))
+        s.commit()
+    try:
+        got = r.race(
+            taken,
+            lambda s: assign(s, ids.org, s.get(InstagramConversation, ids.chat), me, actor_id=me, is_admin=False),
+        )
+        assert getattr(got, "status_code", None) == 403
+    finally:
+        with r.check() as s:
+            s.query(InstagramConversation).filter_by(id=ids.chat).update({"assigned_rep_user_id": None})
+            s.query(User).filter_by(id=other).delete()
+            s.commit()
+
+
+@pg
+def test_a_conversation_deleted_meanwhile_is_not_found(db):
+    from app.services.instagram_dm_link import LinkError, link
+
+    org = _org(db)
+    _thread(db, org)
+    conv, card = _convs(db, org).one(), _card(db, org, first_name="Dana")
+    gone = SimpleNamespace(id=uuid.uuid4(), client_id=None)
+    with pytest.raises(LinkError) as e:
+        link(db, org.id, gone, card.id)
+    assert e.value.status_code == 404 and conv.client_id is None

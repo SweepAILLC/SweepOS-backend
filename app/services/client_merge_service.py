@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import Client, LifecycleState
+from app.models.client import LINKS_META, Client, LifecycleState
 from app.models.client_checkin import ClientCheckIn
 from app.models.event import Event
 from app.models.fathom_call_record import FathomCallRecord
@@ -69,10 +69,6 @@ MOVED_MODELS = (
 )
 
 
-# Client.meta key: conversations a person linked to the card, as {thread id: {"handle": bool,
-# "stage": lifecycle state or None}}. handle: the link filled in the Instagram handle. stage:
-# the card's stage when it was linked, None before booking. Undoing a link restores only that.
-LINKS_META = "instagram_links"
 # Client.meta key: the setter credit those conversations gave, newest last, as
 # [[thread id, user id or None], ...]. The first entry has no thread: the setter from before.
 CREDIT_META = "instagram_credit"
@@ -230,6 +226,8 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
                 "handle": bool(takes_handle and filled.get("handle")),
                 "stage": kept_stage or filled.get("stage"),
             }
+            if filled.get("booked"):
+                links[thread_id]["booked"] = True
         for field in ("first_name", "last_name", "phone", "instagram", "stripe_customer_id"):
             if not _blank(getattr(c, field)) and _blank(getattr(keep, field)):
                 setattr(keep, field, getattr(c, field))
