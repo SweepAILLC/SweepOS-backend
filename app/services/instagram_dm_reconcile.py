@@ -153,6 +153,19 @@ def _throttled(e: Exception) -> bool:
     return getattr(e, "status_code", None) == 429 or "rate limit" in str(e).lower()
 
 
+def _refused(e: Exception) -> bool:
+    """Meta will not show this one thread (deleted account, no consent), so asking again is no
+    use. A dead token (102, 190) or a passing Meta fault (1, 2) says nothing about the thread."""
+    raw = getattr(e, "raw", None)
+    err = raw.get("error") if isinstance(raw, dict) else None
+    code = err.get("code") if isinstance(err, dict) else None
+    if code in (1, 2, 102, 190):
+        return False
+    # The Facebook client gives no HTTP status, only Meta's error code.
+    status = getattr(e, "status_code", None)
+    return 400 <= status < 500 if status else code is not None
+
+
 def _why(e: Exception) -> str:
     if _throttled(e):
         return "Instagram is limiting requests for this account right now; try again in a few minutes."
@@ -198,7 +211,8 @@ def reconcile_org(db: Session, org_id: uuid.UUID, *, max_threads: int = MAX_THRE
                 {"fields": f"messages.limit({MESSAGES_PER_THREAD}){{{_MESSAGE_FIELDS}}}", "access_token": token},
             )
         except Exception as e:
-            unread += 1
+            if not _refused(e) or _throttled(e):
+                unread += 1
             if _throttled(e):
                 logger.info("instagram_dm reconcile throttled org=%s; stopping this run", org_id)
                 break
@@ -275,9 +289,7 @@ def _check_history(db: Session, org_id: uuid.UUID, owner: str, business_id: str,
             if _throttled(e):
                 unread += 1
                 break
-            status = getattr(e, "status_code", None) or 0
-            if 400 <= status < 500:
-                # Meta will not show this thread (deleted account, no consent): stop asking.
+            if _refused(e):
                 row.history_checked_at = datetime.now(timezone.utc)
                 db.commit()
             else:

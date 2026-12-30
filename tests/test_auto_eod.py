@@ -250,6 +250,57 @@ def test_counted_days_stay_unknown_per_setter_after_the_report_is_turned_off(db,
     # The month after: its own zeros are real, but there is nothing fair to compare them with.
     assert outreach(date(2027, 1, 31)) == (None, 0.0, None)
 
+    # A team that logs by hand next to Instagram's count keeps its numbers, zeros and trends.
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=DAY, rep_user_id=rep.id, outreach_sent=0))
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=date(2026, 11, 15), rep_user_id=rep.id, outreach_sent=7))
+    db.commit()
+    assert outreach(date(2026, 12, 31)) == (None, 0.0, 7.0)
+
+
+@pg
+def test_no_booking_rate_from_replies_logged_on_only_some_days(db, world, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.models.user import User
+
+    rep = User(id=uuid.uuid4(), org_id=world.org.id, email=f"{uuid.uuid4().hex}@example.test",
+               hashed_password="x")
+    db.add(rep)
+    db.commit()
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=date(2026, 12, 3), rep_user_id=rep.id, respondents=5))
+    db.commit()
+    team_kpis.set_team_role(db, world.org.id, rep.id, "sales")
+    now = SimpleNamespace(outreach_sent=0, respondents=5, reply_rate_pct=None, calls_booked_activity=8,
+                          convo_to_booking_pct=160.0)
+    monkeypatch.setattr(
+        "app.services.kpi_rep_performance.build_rep_performance",
+        lambda *_a, **_k: SimpleNamespace(reps=[SimpleNamespace(rep_user_id=rep.id, current=now, personal_best=now)]),
+    )
+
+    def cells():
+        res = team_kpis.compute_team_overview(db, world.org.id, "month", DAY, today=DAY)
+        return {c["key"]: c["value"] for c in res["members"][0]["setter_metrics"]}
+
+    assert (cells()["respondents"], cells()["booked"], cells()["convo_to_book_rate"]) == (5, 8, None)
+    # One number logged on a counted day does not make it a rate either.
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=DAY, rep_user_id=rep.id, respondents=1))
+    db.commit()
+    assert cells()["convo_to_book_rate"] is None
+
+
+@pg
+def test_missing_permission_asks_to_reconnect_without_expiring_the_token(db, world, monkeypatch):
+    from app.services.meta_graph_client import MetaGraphError
+
+    def refused(*_a, **_k):
+        raise instagram_dm_reconcile.ReconcileError("x") from MetaGraphError("x", raw={"error": {"code": 200}})
+
+    monkeypatch.setattr(instagram_dm_reconcile, "reconcile_org", refused)
+    monkeypatch.setattr(db, "rollback", lambda: None)
+    assert A.send_for_org(db, world.org.id, DAY) == "sent"
+    assert world.sent[0][1]["description"] == A.RECONNECT
+    assert db.query(OAuthToken.expires_at).filter(OAuthToken.org_id == world.org.id).scalar() is None
+
 
 @pg
 def test_temporary_failure_gives_the_claim_back_then_retries(db, world):

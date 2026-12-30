@@ -330,6 +330,8 @@ def instagram_dm_callback(
         existing.account_id = ig_business_id
         existing.access_token = encrypt_token(page_token)
         existing.scope = scope
+        # Page tokens carry no expiry; clear one left by a token Meta stopped accepting.
+        existing.expires_at = None
     else:
         existing = OAuthToken(
             org_id=org_id,

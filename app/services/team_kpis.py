@@ -9,7 +9,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.team_kpi import TEAM_ROLES
@@ -277,8 +277,8 @@ def _content_counts(notes: List[Dict[str, object]]) -> List[Dict[str, object]]:
 def _dm_counted_since(db: Session, org_id: uuid.UUID, start: date, end: date) -> Optional[date]:
     """First day in the range whose DMs Instagram counted for the whole account, or None.
 
-    Those counts are not split per setter and the EOD form does not ask for them, so a setter's
-    missing DM number on such days is unknown, not zero. Read from the counted days themselves,
+    Those counts are not split per setter, so the DM numbers of a setter who logged none of
+    their own on such days are unknown, not zero. Read from the counted days themselves,
     so the answer for past days stays the same after the report is turned off or Instagram is
     disconnected; today's setting only covers quiet days, which have no row.
     """
@@ -300,6 +300,39 @@ def _dm_counted_since(db: Session, org_id: uuid.UUID, start: date, end: date) ->
     since = auto_tracked_since(db, org_id)
     days = [d for d in (first, max(since, start) if since and since <= end else None) if d]
     return min(days) if days else None
+
+
+def _dm_partial_members(
+    db: Session, org_id: uuid.UUID, members: List[Dict[str, object]], counted_since: Optional[date], end: date
+) -> set:
+    """Members whose own DM numbers leave out work Instagram counted for the account.
+
+    That is everyone while the EOD form leaves the DM fields out. Otherwise (report off,
+    Instagram disconnected) it is those who logged none of their own on the counted days: a
+    team that keeps logging by hand next to Instagram's count keeps its zeros and trends.
+    """
+    if counted_since is None:
+        return set()
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services.auto_eod import auto_tracked_since
+
+    ids = {m["user_id"] for m in members}
+    form_since = auto_tracked_since(db, org_id)
+    if form_since is not None and form_since <= end:
+        return ids
+    logged = (
+        db.query(OrgKpiDailyEntry.rep_user_id)
+        .filter(
+            OrgKpiDailyEntry.org_id == org_id,
+            OrgKpiDailyEntry.rep_user_id.in_(ids),
+            OrgKpiDailyEntry.entry_date >= counted_since,
+            OrgKpiDailyEntry.entry_date <= end,
+            or_(OrgKpiDailyEntry.outreach_sent.isnot(None), OrgKpiDailyEntry.respondents.isnot(None)),
+        )
+        .distinct()
+        .all()
+    )
+    return ids - {r.rep_user_id for r in logged}
 
 
 def compute_team_overview(
@@ -353,9 +386,10 @@ def compute_team_overview(
         prev_start = period_bounds(period, start - timedelta(days=1))[0]
         prev_end = min(prev_start + elapsed, start - timedelta(days=1))
     counted_since = _dm_counted_since(db, org_id, start, cur_end)
-    dm_unsplit = counted_since is not None
-    prev_dm_unsplit = _dm_counted_since(db, org_id, prev_start, prev_end) is not None
-    base["dm_counted_since"] = counted_since
+    prev_counted_since = _dm_counted_since(db, org_id, prev_start, prev_end)
+    dm_partial = _dm_partial_members(db, org_id, members, counted_since, cur_end)
+    prev_dm_partial = _dm_partial_members(db, org_id, members, prev_counted_since, prev_end)
+    base["dm_counted_since"] = counted_since if dm_partial else None
     perf = build_rep_performance(db, org_id, range_start=start, range_end=cur_end)
     prev_perf = build_rep_performance(db, org_id, range_start=prev_start, range_end=prev_end)
     perf_by_rep = {row.rep_user_id: row for row in perf.reps}
@@ -414,9 +448,10 @@ def compute_team_overview(
                     previous = 0.0 if previous is None else previous
                 if key in DM_SETTER_METRICS:
                     # Numbers logged by hand stay, without a trend against fully logged days.
-                    if dm_unsplit:
-                        value = value or None
-                    if dm_unsplit or prev_dm_unsplit:
+                    if uid in dm_partial:
+                        # A rate would divide all their calendar bookings by only some replies.
+                        value = None if key == "convo_to_book_rate" else value or None
+                    if uid in dm_partial or uid in prev_dm_partial:
                         previous = None
                 row: Dict[str, object] = {
                     "key": key,

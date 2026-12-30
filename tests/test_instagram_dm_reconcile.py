@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -14,6 +15,7 @@ from app.services import instagram_dm_reconcile as R
 from app.services import instagram_dm_send as S
 from app.services import instagram_login_client as ig_login
 from app.services.instagram_dm_ingest import ingest_messaging_event as ingest
+from app.services.meta_graph_client import MetaGraphError
 from tests.test_instagram_dm_ingest import IG, _encryption_key, _msg, _org, db, pg  # noqa: F401
 
 LEAD = "990000000000401"
@@ -113,6 +115,45 @@ def test_a_throttle_stops_the_run_without_failing_it(monkeypatch, db):
     _wire(monkeypatch, fake)
     assert R.reconcile_org(db, org.id) == {"checked": 1, "fetched": 0, "stored": 0, "unread": 1}
     assert len([c for c in fake.calls if not c.endswith("/conversations")]) == 1
+
+
+def _fb(code):
+    return MetaGraphError("x", raw={"error": {"code": code}})
+
+
+@pytest.mark.parametrize("error,refused", [
+    (ig_login.InstagramLoginError("x", status_code=400, raw={"error": {"code": 100}}), True),
+    (ig_login.InstagramLoginError("x", status_code=403), True),
+    (_fb(100), True), (_fb(230), True),
+    (ig_login.InstagramLoginError("x", status_code=500), False),
+    (ig_login.InstagramLoginError("x", status_code=400, raw={"error": {"code": 190}}), False),
+    (ig_login.InstagramLoginError("timed out"), False),
+    (MetaGraphError("timed out"), False), (_fb(2), False), (_fb(190), False),
+])
+def test_a_thread_meta_refuses_is_told_from_a_failed_read(error, refused):
+    assert R._refused(error) is refused
+
+
+@pg
+@pytest.mark.parametrize("error,unread,asked_again", [
+    (_fb(100), 0, False), (_fb(2), 1, True),
+    (ig_login.InstagramLoginError("Instagram rate limit reached", status_code=429), 1, True),
+])
+def test_history_reads_that_failed_are_reported_as_unread(monkeypatch, db, error, unread, asked_again):
+    org = _org(db)
+    ingest(db, org.id, IG, _msg("m1", "hi", sender=LEAD, ts=int(datetime.now(timezone.utc).timestamp() * 1000)))
+    db.commit()
+
+    def get(_path, params):
+        if "user_id" in params:
+            raise error
+        return {"data": []}
+
+    monkeypatch.setattr(S, "_connection", lambda db, org_id: ("instagram_login", "tok", {}, IG))
+    monkeypatch.setattr(ig_login, "_get", get)
+    assert R.reconcile_org(db, org.id)["unread"] == unread
+    checked = db.query(InstagramConversation.history_checked_at).filter(InstagramConversation.org_id == org.id).scalar()
+    assert (checked is None) is asked_again
 
 
 def test_graph_messages_become_webhook_events():
