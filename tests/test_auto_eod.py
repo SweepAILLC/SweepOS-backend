@@ -258,6 +258,54 @@ def test_counted_days_stay_unknown_per_setter_after_the_report_is_turned_off(db,
 
 
 @pg
+def test_logging_only_part_of_the_counted_days_stays_partial(db, world):
+    """Counted Dec 1-20 with the fields hidden, then the report is off and the setter logs again."""
+    from app.models.user import User
+
+    org_id = world.org.id
+    reps = [User(id=uuid.uuid4(), org_id=org_id, email=f"{uuid.uuid4().hex}@example.test", hashed_password="x")
+            for _ in range(3)]
+    db.add_all(reps)
+    db.commit()
+    for rep in reps:
+        team_kpis.set_team_role(db, org_id, rep.id, "sales")
+    notes_only, silent, by_hand = reps
+    stamp = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    for n in range(1, 32):
+        day = date(2026, 12, n)
+        db.add(OrgKpiDailyEntry(org_id=org_id, entry_date=day, dm_source="instagram", outreach_sent=9))
+        if n > 20 or n % 7 == 0:  # notes_only sends some EODs without DM numbers, silent sends none
+            db.add(OrgKpiDailyEntry(org_id=org_id, entry_date=day, rep_user_id=notes_only.id, submitted_at=stamp,
+                                    outreach_sent=3 if n > 20 else None))
+        if n > 20:
+            db.add(OrgKpiDailyEntry(org_id=org_id, entry_date=day, rep_user_id=silent.id, submitted_at=stamp,
+                                    outreach_sent=3))
+        if day.weekday() < 5:
+            db.add(OrgKpiDailyEntry(org_id=org_id, entry_date=day, rep_user_id=by_hand.id, submitted_at=stamp,
+                                    outreach_sent=2))
+    db.commit()
+    for enabled in (False, True):  # the counted days decide, not today's setting
+        team_kpis.update_team_settings(db, org_id, {"auto_eod_enabled": enabled})
+        members = [{"user_id": rep.id} for rep in reps]
+        partial = team_kpis._dm_partial_members(db, org_id, members, date(2026, 12, 1), date(2026, 12, 31))
+        assert partial == {notes_only.id, silent.id}
+
+    team_kpis.update_team_settings(db, org_id, {"auto_eod_enabled": False})
+    jan = team_kpis.compute_team_overview(db, org_id, "month", date(2027, 1, 31), today=date(2027, 1, 31))
+    previous = {m["user_id"]: m["setter_metrics"][0]["previous"] for m in jan["members"]}
+    assert previous == {notes_only.id: None, silent.id: None, by_hand.id: 46.0}
+
+
+@pg
+def test_new_threads_still_waiting_for_their_history_are_mentioned(db, world):
+    at = int(datetime(2026, 12, 15, 23, 30, tzinfo=NY).timestamp() * 1000)
+    ingest(db, world.org.id, IG, _msg("m1", "hi", sender="990000000000901", ts=at))
+    db.commit()
+    assert A.send_for_org(db, world.org.id, DAY) == "sent"
+    assert world.sent[0][1]["description"].startswith(A.INCOMPLETE)
+
+
+@pg
 def test_no_booking_rate_from_replies_logged_on_only_some_days(db, world, monkeypatch):
     from types import SimpleNamespace
 

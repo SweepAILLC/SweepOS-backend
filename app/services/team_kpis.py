@@ -307,32 +307,46 @@ def _dm_partial_members(
 ) -> set:
     """Members whose own DM numbers leave out work Instagram counted for the account.
 
-    That is everyone while the EOD form leaves the DM fields out. Otherwise (report off,
-    Instagram disconnected) it is those who logged none of their own on the counted days: a
-    team that keeps logging by hand next to Instagram's count keeps its zeros and trends.
+    A setter who kept logging DMs by hand next to Instagram's count keeps their zeros and
+    trends: they logged DM numbers in every EOD they sent for a counted day, and on at least
+    half of the counted days (weekends off still pass). Everyone else is partial, such as a
+    setter whose form left the DM fields out for some of the period.
     """
     if counted_since is None:
         return set()
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
-    from app.services.auto_eod import auto_tracked_since
+    from app.services.kpi_org_totals import DM_SOURCE_INSTAGRAM
 
     ids = {m["user_id"] for m in members}
-    form_since = auto_tracked_since(db, org_id)
-    if form_since is not None and form_since <= end:
-        return ids
-    logged = (
-        db.query(OrgKpiDailyEntry.rep_user_id)
+    rows = (
+        db.query(
+            OrgKpiDailyEntry.rep_user_id,
+            OrgKpiDailyEntry.entry_date,
+            OrgKpiDailyEntry.dm_source,
+            OrgKpiDailyEntry.submitted_at,
+            OrgKpiDailyEntry.outreach_sent,
+            OrgKpiDailyEntry.respondents,
+        )
         .filter(
             OrgKpiDailyEntry.org_id == org_id,
-            OrgKpiDailyEntry.rep_user_id.in_(ids),
+            or_(OrgKpiDailyEntry.rep_user_id.is_(None), OrgKpiDailyEntry.rep_user_id.in_(ids)),
             OrgKpiDailyEntry.entry_date >= counted_since,
             OrgKpiDailyEntry.entry_date <= end,
-            or_(OrgKpiDailyEntry.outreach_sent.isnot(None), OrgKpiDailyEntry.respondents.isnot(None)),
         )
-        .distinct()
         .all()
     )
-    return ids - {r.rep_user_id for r in logged}
+    counted = {r.entry_date for r in rows if r.rep_user_id is None and r.dm_source == DM_SOURCE_INSTAGRAM}
+    logged: Dict[uuid.UUID, set] = {}
+    left_out = set()
+    for r in rows:
+        if r.rep_user_id is None or r.entry_date not in counted:
+            continue
+        if r.outreach_sent is not None or r.respondents is not None:
+            logged.setdefault(r.rep_user_id, set()).add(r.entry_date)
+        elif r.submitted_at is not None:
+            left_out.add(r.rep_user_id)
+    complete = {uid for uid, days in logged.items() if uid not in left_out and 2 * len(days) >= len(counted)}
+    return ids - complete
 
 
 def compute_team_overview(

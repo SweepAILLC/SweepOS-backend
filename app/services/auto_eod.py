@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models.discord_channel_mapping import DiscordChannelMapping
+from app.models.instagram_conversation import InstagramConversation
 from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.team_kpi import TeamKpiNotification
@@ -63,7 +64,7 @@ _LABELS = (
 )
 
 RECONNECT = "Sweep has lost access to Instagram, so DMs may be missing. Reconnect it in Integrations."
-INCOMPLETE = "Instagram could not be checked just before this report, so the latest DMs may be missing."
+INCOMPLETE = "Instagram could not be fully checked before this report, so some DMs may be missing."
 
 # Orgs whose last send failed, and when to try again (this process only).
 _retry_at: Dict[uuid.UUID, float] = {}
@@ -190,7 +191,27 @@ def _dm_token(db: Session, org_id: uuid.UUID):
     )
 
 
-def _refresh(db: Session, org_id: uuid.UUID) -> Optional[str]:
+def _uncounted_threads(db: Session, org_id: uuid.UUID, day: date) -> bool:
+    """Threads active that day that are not counted as new yet: their history is read a few per
+    run (instagram_dm_reconcile.HISTORY_PER_RUN), so a burst of new leads takes several runs."""
+    from app.services.date_window import org_tz
+
+    start = datetime.combine(day, time.min, tzinfo=org_tz(db, org_id))
+    return (
+        db.query(InstagramConversation.id)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.is_lead.is_(True),
+            InstagramConversation.history_checked_at.is_(None),
+            InstagramConversation.ig_participant_id.isnot(None),
+            InstagramConversation.last_message_at >= start,
+        )
+        .first()
+        is not None
+    )
+
+
+def _refresh(db: Session, org_id: uuid.UUID, day: date) -> Optional[str]:
     """Pick up messages a webhook missed. Returns what to tell the reader if that failed."""
     if not _instagram_usable(db, org_id):
         return RECONNECT
@@ -198,7 +219,8 @@ def _refresh(db: Session, org_id: uuid.UUID) -> Optional[str]:
 
     used = _dm_token(db, org_id).with_entities(OAuthToken.access_token).scalar()
     try:
-        return INCOMPLETE if reconcile_org(db, org_id)["unread"] else None
+        unread = reconcile_org(db, org_id)["unread"]
+        return INCOMPLETE if unread or _uncounted_threads(db, org_id, day) else None
     except Exception as e:
         db.rollback()
         logger.warning("auto eod: refresh before report failed org=%s: %s", org_id, type(e).__name__)
@@ -226,7 +248,7 @@ def send_for_org(db: Session, org_id: uuid.UUID, day: date) -> str:
     if since is None or day < since:
         return "skipped"
 
-    problem = _refresh(db, org_id)
+    problem = _refresh(db, org_id, day)
     # The full window, as the regular sync uses: a shorter one leaves out today's bookings and
     # pitches from threads whose last message was earlier, and would overwrite them with 0.
     sync_instagram_dm_kpis_for_org(db, org_id, today=day)
