@@ -3,16 +3,21 @@ import uuid
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
-from app.api.clients.crud import merge_clients
+from app.api.clients.crud import merge_clients, update_client
 from app.models.client import Client, LifecycleState
 from app.models.client_checkin import ClientCheckIn
 from app.models.fathom_call_record import FathomCallRecord
 from app.models.funnel import Funnel
+from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.instagram_conversation import InstagramConversation
 from app.models.manual_payment import ManualPayment
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+from app.models.sales_activity_event import SalesActivityEvent
+from app.models.sales_call_form import SalesCallForm
+from app.models.sales_credit_change import SalesCreditChange
 from app.models.user import User
-from app.schemas.client import MergeClientsRequest
+from app.schemas.client import ClientUpdate, MergeClientsRequest
+from app.services.kpi_integration_sync import paid_leads_by_day
 from tests.test_instagram_dm_ingest import _encryption_key, _org, db, pg  # noqa: F401
 from tests.test_instagram_dm_send_tags import LEAD_2, _client, _set_username, _thread
 
@@ -276,6 +281,10 @@ def test_combining_moves_calls(db):
     _put(c, t["id"], old.id)
     now = datetime(2026, 1, 1)
     db.add_all([
+        FunnelLeadNotification(org_id=org.id, client_id=old.id),
+        SalesActivityEvent(org_id=org.id, client_id=old.id, entry_date=now.date(), rep_role="closer"),
+        SalesCallForm(org_id=org.id, client_id=old.id, outcome="no_close"),
+        SalesCreditChange(org_id=org.id, client_id=old.id, close_day=now.date(), role="setter"),
         FathomCallRecord(org_id=org.id, client_id=old.id, fathom_recording_id=987654321012),
         ClientCheckIn(org_id=org.id, client_id=old.id, event_id=uuid.uuid4().hex, provider="calcom",
                       start_time=now, title="Call", attendee_email="a@example.com"),
@@ -284,7 +293,9 @@ def test_combining_moves_calls(db):
     real = _card(db, org, first_name="Dana", last_name="Smith")
     assert _put(c, t["id"], real.id, merge_card_id=str(old.id)).status_code == 200
     db.expire_all()
-    for model in (FathomCallRecord, ClientCheckIn):
+    for model in (
+        FathomCallRecord, ClientCheckIn, FunnelLeadNotification, SalesActivityEvent, SalesCallForm, SalesCreditChange
+    ):
         assert [x.client_id for x in db.query(model).filter(model.org_id == org.id)] == [real.id]
 
 
@@ -369,3 +380,148 @@ def test_lead_off_never_deletes_a_card_the_chat_did_not_make(db):
     assert c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"] == str(linked.id)
     body = c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False}).json()
     assert body["card_kept_reason"] == "it has their contact details"
+
+
+def _user_ns(org):
+    return SimpleNamespace(org_id=org.id, selected_org_id=org.id, id=None)
+
+
+def _board_merge(db, org, *cards):
+    merge_clients(MergeClientsRequest(client_ids=[str(x.id) for x in cards]), db=db, current_user=_user_ns(org))
+    db.expire_all()
+    return db.query(Client).filter(Client.org_id == org.id).one()
+
+
+@pg
+def test_merging_an_abandoned_form_never_hides_or_invents_an_opt_in(db):
+    pending = {"prospect": {"opt_in_pending": True, "partial_pending": True, "source": "Form"}}
+    submitted = {"prospect": {"source": "Form"}}
+    day = date(2026, 3, 10)
+    for abandoned_day in (5, 15):
+        org = _org(db)
+        funnel = Funnel(org_id=org.id, name="F")
+        db.add(funnel)
+        db.commit()
+        real = _card(db, org, first_name="Dana", source_channel="paid", source_funnel_id=funnel.id, meta=submitted,
+                     created_at=datetime(2026, 3, 10, 18), opted_in_at=datetime(2026, 3, 10, 18, tzinfo=timezone.utc))
+        left = _card(db, org, first_name="Dana", source_channel="paid", source_funnel_id=funnel.id, meta=pending,
+                     created_at=datetime(2026, 3, abandoned_day, 18))
+        kept = _board_merge(db, org, real, left)
+        assert "opt_in_pending" not in kept.meta["prospect"] and "partial_pending" not in kept.meta["prospect"]
+        assert paid_leads_by_day(db, org.id, date(2026, 3, 1), date(2026, 3, 31)) == {day: 1}
+
+    # Never submitted at all: still not an opt-in once folded into an organic card.
+    org = _org(db)
+    organic = _card(db, org, first_name="Dana", source_channel="organic", meta={"prospect": {"source": "Calendar"}},
+                    created_at=datetime(2026, 3, 1))
+    left = _card(db, org, first_name="Dana", source_channel="paid", meta=pending, created_at=datetime(2026, 3, 5))
+    kept = _board_merge(db, org, organic, left)
+    assert kept.meta["prospect"]["opt_in_pending"] is True and kept.opted_in_at is None
+    assert not any(paid_leads_by_day(db, org.id, date(2026, 2, 1), date(2026, 3, 31)).values())
+
+
+@pg
+def test_combining_with_an_ad_chat_keeps_the_funnel(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    funnel = Funnel(org_id=org.id, name="F")
+    db.add(funnel)
+    db.commit()
+    ad = _card(db, org, first_name="dm", source_channel="paid", created_at=datetime(2026, 1, 1),
+               lifecycle_state=LifecycleState.NO_CLOSE, meta={"no_close": {"at": "2026-01-02T00:00:00Z"}})
+    _put(c, t["id"], ad.id)
+    real = _card(db, org, first_name="Dana", source_channel="paid", source_funnel_id=funnel.id,
+                 lifecycle_state=LifecycleState.ENGAGED,
+                 opted_in_at=datetime(2026, 1, 5, tzinfo=timezone.utc), created_at=datetime(2026, 1, 5))
+    assert _put(c, t["id"], real.id, merge_card_id=str(ad.id)).status_code == 200
+    db.expire_all()
+    assert real.source_funnel_id == funnel.id
+    assert real.opted_in_at == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert real.lifecycle_state == LifecycleState.NO_CLOSE and real.meta["no_close"]
+
+
+@pg
+def test_wrong_link_to_a_booked_card_gives_its_credit_back(db):
+    org = _org(db)
+    owner = _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    wrong, client, right = (
+        _card(db, org, first_name=n, lifecycle_state=s)
+        for n, s in (("Ana", LifecycleState.BOOKED), ("Al", LifecycleState.ACTIVE), ("Dana", LifecycleState.ENGAGED))
+    )
+    for card in (wrong, client, right):
+        _put(c, t["id"], card.id)
+        db.refresh(card)
+        assert card.setter_user_id == owner.id
+    db.expire_all()
+    assert wrong.setter_user_id is None and client.setter_user_id is None
+    # Booked while linked: the credit was earned and stays.
+    c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "booked"})
+    _put(c, t["id"], None)
+    db.refresh(right)
+    assert right.setter_user_id == owner.id
+
+
+@pg
+def test_unlink_restores_the_setter_a_stage_change_replaced(db):
+    org = _org(db)
+    owner, first = _user(db, org), _user(db, org)
+    c, t = _thread(db, org)
+    _convs(db, org).update({"assigned_rep_user_id": owner.id})
+    card = _card(db, org, first_name="Dana", setter_user_id=first.id, lifecycle_state=LifecycleState.COLD_LEAD)
+    _put(c, t["id"], card.id)
+    c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"})
+    db.refresh(card)
+    assert card.setter_user_id == owner.id
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.setter_user_id == first.id
+
+
+@pg
+def test_lead_off_keeps_a_card_a_person_made(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    for extra in ({"first_name": "Dana"}, {"first_name": "dana_s", "notes": "Met at the event"}):
+        card = _card(db, org, instagram="@dana_s", lifecycle_state=LifecycleState.COLD_LEAD, **extra)
+        c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": True})
+        got = c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()
+        assert got["client_id"] == str(card.id)
+        body = c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False}).json()
+        assert body["card_kept_reason"] == "someone added details to it"
+        db.delete(card)
+        db.commit()
+    # The card the chat itself made still goes.
+    c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": True})
+    c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"})
+    assert c.put(f"/inbox/threads/{t['id']}/lead", json={"is_lead": False}).json()["card_removed"]
+
+
+@pg
+def test_a_stale_profile_save_keeps_the_link_record(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    card = _card(db, org, first_name="Dana", meta={"a": 1})
+    _put(c, t["id"], card.id)
+    update_client(card.id, ClientUpdate(meta={"a": 2}), db=db, current_user=_user_ns(org))
+    db.refresh(card)
+    assert card.meta["a"] == 2 and t["id"] in card.meta["instagram_links"]
+    _put(c, t["id"], None)
+    db.refresh(card)
+    assert card.instagram is None
+
+
+@pg
+def test_client_threads_says_when_there_are_more(db, monkeypatch):
+    monkeypatch.setattr("app.api.instagram_inbox.MAX_CLIENT_THREADS", 1)
+    org = _org(db)
+    c, t = _thread(db, org)
+    _, other = _thread(db, org, sender=LEAD_2, mid="o1", text="second account")
+    card = _card(db, org, first_name="Dana")
+    for thread, more in ((t, False), (other, True)):
+        _put(c, thread["id"], card.id)
+        body = c.get(f"/inbox/clients/{card.id}/threads").json()
+        assert len(body["linked"]) == 1 and body["more_linked"] is more

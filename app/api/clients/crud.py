@@ -73,7 +73,7 @@ from app.services.call_insight_service import (
     refresh_latest_call_insight_background,
 )
 from app.services.client_delete_service import purge_client_dependencies
-from app.services.client_merge_service import after_merge, merge_into
+from app.services.client_merge_service import LINKS_META, after_merge, merge_into
 
 def list_clients(
     lifecycle_state: Optional[LifecycleState] = Query(None),
@@ -348,7 +348,13 @@ def update_client(
             except (TypeError, ValueError):
                 contract_delta_usd = None
         if "meta" in update_data:
-            client.meta = update_data.pop("meta")
+            # The browser sends back the whole meta it loaded, which can predate a conversation
+            # link. Link records are only changed by linking.
+            new_meta = update_data.pop("meta")
+            if new_meta:
+                new_meta = {k: v for k, v in new_meta.items() if k != LINKS_META}
+            links = client.meta.get(LINKS_META) if isinstance(client.meta, dict) else None
+            client.meta = {**(new_meta or {}), LINKS_META: links} if links else new_meta
             flag_modified(client, "meta")
 
         # Apply remaining scalar updates

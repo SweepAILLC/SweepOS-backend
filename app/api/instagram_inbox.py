@@ -20,7 +20,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select, true
 from sqlalchemy.dialects.postgresql import array
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
@@ -847,17 +847,20 @@ def set_thread_client(
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     merged = False
-    if body.client_id is None:
-        linking.unlink(db, org_id, conv)
-    else:
-        try:
+    try:
+        if body.client_id is None:
+            linking.unlink(db, org_id, conv)
+        else:
             merged = linking.link(db, org_id, conv, body.client_id, merge_card_id=body.merge_card_id)
-        except linking.LinkError as e:
-            raise HTTPException(status_code=e.status_code, detail=e.detail)
-        except IntegrityError:
-            db.rollback()
-            logger.exception("instagram_dm link: conflict org=%s thread=%s", org_id, thread_id)
-            raise HTTPException(status_code=409, detail="Could not combine the two cards. Nothing was changed.")
+    except linking.LinkError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except (IntegrityError, OperationalError) as e:
+        # 40P01: deadlock with another change to the same card. Anything else operational is an outage.
+        if isinstance(e, OperationalError) and getattr(e.orig, "pgcode", None) != "40P01":
+            raise
+        db.rollback()
+        logger.exception("instagram_dm link: conflict org=%s thread=%s", org_id, thread_id)
+        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
     db.refresh(conv)
     return LinkResponse(thread=_thread_summary(db, org_id, conv), cards_merged=merged)
 

@@ -186,7 +186,9 @@ _LEAD_STATES = {
 }
 
 
-def _card_history(db: Session, org_id: uuid.UUID, client: Client) -> Optional[str]:
+def _card_history(
+    db: Session, org_id: uuid.UUID, client: Client, conv: InstagramConversation
+) -> Optional[str]:
     """Why the card must not be deleted, or None when it is a bare lead card."""
     from app.models.client_checkin import ClientCheckIn
     from app.models.fathom_call_record import FathomCallRecord
@@ -215,6 +217,17 @@ def _card_history(db: Session, org_id: uuid.UUID, client: Client) -> Optional[st
         return "they came in through a form"
     if client.get_all_emails_normalized() or (client.phone or "").strip():
         return "it has their contact details"
+    # A card made from the chat is named after the handle. Any other name was typed by a person.
+    made_names = {"instagram lead", _handle(client.instagram), _handle(conv.participant_username)}
+    if (
+        _handle(client.first_name) not in made_names
+        or (client.last_name or "").strip()
+        or (client.notes or "").strip()
+        or client.offer_enrollment
+        or client.dialed_at
+        or client.lead_priority_override
+    ):
+        return "someone added details to it"
     return None
 
 
@@ -236,10 +249,10 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
         client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
         conv.client_id = None
         if client is not None:
-            reason = _card_history(db, org_id, client)
+            reason = _card_history(db, org_id, client, conv)
             if reason:
                 change.card_kept_reason = reason
-                undo_link(client, conv)
+                undo_link(db, client, conv)
             else:
                 # Other threads tagged onto the same card lose the link, not their history.
                 db.query(InstagramConversation).filter(

@@ -19,6 +19,7 @@ from app.models.client_checkin import ClientCheckIn
 from app.models.event import Event
 from app.models.fathom_call_record import FathomCallRecord
 from app.models.funnel import Funnel
+from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.instagram_conversation import InstagramConversation
 from app.models.manual_payment import ManualPayment
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
@@ -51,6 +52,7 @@ MOVED_MODELS = (
     StripeSubscription,
     Event,
     Funnel,
+    FunnelLeadNotification,
     Recommendation,
     ManualPayment,
     WhopPayment,
@@ -64,9 +66,15 @@ MOVED_MODELS = (
 )
 
 
-# Client.meta key: conversations a person linked to the card, and what each link filled in, as
-# {thread id: {"handle": bool, "setter": bool}}. Undoing a link removes only that.
+# Client.meta key: conversations a person linked to the card, and how the card was before, as
+# {thread id: {"handle": bool, "setter_before": user id or None, "booked_before": bool}}.
+# handle: the link filled in the Instagram handle. Undoing a link restores only that.
 LINKS_META = "instagram_links"
+
+
+# On meta.prospect, set by funnel capture for a form that was started but not submitted.
+OPT_IN_PENDING_KEY = "opt_in_pending"
+PARTIAL_PENDING_KEY = "partial_pending"
 
 
 def _blank(value: object) -> bool:
@@ -87,20 +95,27 @@ def _came_in_at(client: Client) -> datetime:
     return _utc(client.opted_in_at) or _utc(client.created_at) or datetime.now(timezone.utc)
 
 
+def _never_submitted(client: Client) -> bool:
+    """An abandoned form: captured, but not an opt-in."""
+    return (_meta(client).get("prospect") or {}).get(OPT_IN_PENDING_KEY) is True
+
+
 def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
-    """Keep how and when the person first came in. Channel, funnel and opt-in time move
-    together, from the earliest card that was a paid lead or an opt-in; form answers are
-    joined, with that card's answers winning."""
+    """Keep how and when the person first came in: channel and opt-in time from the earliest
+    card that was a paid lead, funnel from the earliest such card that has one. An abandoned
+    form counts only when no card holds a real opt-in. Form answers are joined, with the
+    first card's answers winning."""
     cards = [keep] + to_remove
-    tracked = [c for c in cards if c.source_channel == "paid" or c.source_funnel_id or c.opted_in_at]
-    first = min(tracked, key=_came_in_at) if tracked else keep
-    if first is not keep:
-        keep.source_channel = first.source_channel
-        keep.source_funnel_id = first.source_funnel_id
-        # Without its own opt-in time, the lead is dated by its card, which is about to go.
-        keep.opted_in_at = first.opted_in_at or _utc(first.created_at)
-    elif tracked and keep.opted_in_at is None:
-        keep.opted_in_at = _utc(keep.created_at)
+    tracked = [c for c in cards if c.source_channel == "paid" or c.source_funnel_id]
+    tracked = sorted([c for c in tracked if not _never_submitted(c)] or tracked, key=_came_in_at)
+    first = tracked[0] if tracked else keep
+    if tracked:
+        funnel_id = next((c.source_funnel_id for c in tracked if c.source_funnel_id), None)
+        # Without its own opt-in time a lead is dated by its card, and that date can change below.
+        opted = first.opted_in_at or (None if _never_submitted(first) else _utc(first.created_at))
+        keep.source_channel, keep.source_funnel_id, keep.opted_in_at = first.source_channel, funnel_id, opted
+    elif keep.opted_in_at is None:
+        keep.opted_in_at = min((c.opted_in_at for c in to_remove if c.opted_in_at), default=None)
     created = [c.created_at for c in cards if c.created_at]
     if created:
         keep.created_at = min(created)
@@ -108,6 +123,8 @@ def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
     prospect: dict = {}
     for c in [first] + [c for c in cards if c is not first]:
         for key, value in (_meta(c).get("prospect") or {}).items():
+            if c is not first and key in (OPT_IN_PENDING_KEY, PARTIAL_PENDING_KEY):
+                continue  # The first card says whether this was a real opt-in.
             have = prospect.get(key)
             if isinstance(have, dict) and isinstance(value, dict):
                 prospect[key] = {**value, **have}
@@ -156,16 +173,18 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
 
     best = max([keep] + to_remove, key=lambda c: STATE_PRIORITY.get(c.lifecycle_state, 0))
     keep.lifecycle_state = best.lifecycle_state
+    if best is not keep and best.lifecycle_state == LifecycleState.NO_CLOSE and _meta(best).get("no_close"):
+        keep.meta = {**_meta(keep), "no_close": _meta(best)["no_close"]}
 
     _merge_origin(keep, to_remove)
     links = dict(_meta(keep).get(LINKS_META) or {})
     for c in to_remove:
         takes_handle = _blank(keep.instagram) and not _blank(c.instagram)
-        takes_setter = keep.setter_user_id is None and c.setter_user_id is not None
         for thread_id, filled in (_meta(c).get(LINKS_META) or {}).items():
             links[thread_id] = {
                 "handle": bool(takes_handle and filled.get("handle")),
-                "setter": bool(takes_setter and filled.get("setter")),
+                "setter_before": str(keep.setter_user_id) if keep.setter_user_id else filled.get("setter_before"),
+                "booked_before": bool(filled.get("booked_before")),
             }
         for field in ("first_name", "last_name", "phone", "instagram", "stripe_customer_id"):
             if not _blank(getattr(c, field)) and _blank(getattr(keep, field)):
