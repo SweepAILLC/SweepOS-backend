@@ -35,7 +35,7 @@ NATIVE_ENUMS = [
     ("lifecyclestate", "clients", "lifecycle_state", [
         "COLD_LEAD", "WARM_LEAD", "ACTIVE", "OFFBOARDING", "DEAD", "nurturing", "qualified", "booked",
         "NURTURING", "QUALIFIED", "BOOKED", "cold_lead", "active", "offboarding", "dead", "engaged",
-        "no_show", "ENGAGED", "NO_SHOW",
+        "no_show", "ENGAGED", "NO_SHOW", "no_close", "NO_CLOSE",
     ]),
     ("userrole", "users", "role", ["OWNER", "ADMIN", "member"]),
 ]
