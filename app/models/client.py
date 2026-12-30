@@ -329,7 +329,8 @@ def _keep_link_records(mapper, connection, client: Client) -> None:
     ours = client.__dict__.pop("_link_records_changed", False)
     if not earned and (ours or not writes_meta):
         return
-    # key_share: the same lock this update takes, so it blocks nothing the update would not.
+    # key_share: as strong as the lock this update takes, so inserts that point at the card do not
+    # wait. It is taken a little earlier, before the flush writes any of its cards.
     table = Client.__table__
     row = connection.execute(
         select(table.c.lifecycle_state, table.c.meta)

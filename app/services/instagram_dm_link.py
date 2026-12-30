@@ -19,6 +19,7 @@ from app.models.client import CREDIT_META, LINKS_META, Client, LifecycleState, c
 from app.models.client_checkin import ClientCheckIn
 from app.models.instagram_conversation import InstagramConversation
 from app.models.manual_payment import ManualPayment
+from app.models.sales_call_form import SalesCallForm
 from app.models.stripe_payment import StripePayment
 from app.models.user import User
 from app.models.whop_payment import WhopPayment
@@ -171,11 +172,12 @@ def record_credit(client: Client, conv: InstagramConversation, previous: Optiona
 
 
 def _has_booked(db: Session, client: Client) -> bool:
-    """Whether the lead got as far as booking. A Dead card may never have, so that takes a sales
-    call or a payment."""
-    if is_pre_booking(client):
-        return False
-    if client.lifecycle_state != LifecycleState.DEAD:
+    """Whether the lead ever got as far as booking. A lead can fall back to an earlier stage, or go
+    to Dead without booking, so there it takes a sales call or a payment. A card moved to Booked by
+    hand and back out with neither leaves nothing to see, and counts as not booked."""
+    if not is_pre_booking(client) and client.lifecycle_state != LifecycleState.DEAD:
+        return True
+    if (client.meta or {}).get("no_close"):
         return True
     call = db.query(ClientCheckIn.id).filter(
         ClientCheckIn.org_id == client.org_id,
@@ -184,7 +186,7 @@ def _has_booked(db: Session, client: Client) -> bool:
     )
     return call.first() is not None or any(
         db.query(model.id).filter(model.org_id == client.org_id, model.client_id == client.id).first()
-        for model in (ManualPayment, StripePayment, WhopPayment)
+        for model in (SalesCallForm, ManualPayment, StripePayment, WhopPayment)
     )
 
 

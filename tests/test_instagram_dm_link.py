@@ -1018,21 +1018,31 @@ def test_a_conversation_deleted_meanwhile_is_not_found(db):
 
 
 @pg
-@pytest.mark.parametrize("had_call", [False, True])
-def test_combining_a_dead_chat_card_keeps_the_setter_only_if_the_lead_had_booked(db, had_call):
+@pytest.mark.parametrize("stage", [LifecycleState.DEAD, LifecycleState.ENGAGED, LifecycleState.COLD_LEAD])
+@pytest.mark.parametrize("proof", [None, "calendar call", "call form", "no close mark", "payment"])
+def test_combining_a_lapsed_chat_card_keeps_the_setter_only_if_the_lead_had_booked(db, stage, proof):
     from app.models.client_checkin import ClientCheckIn
+    from app.models.manual_payment import ManualPayment
+    from app.models.sales_call_form import SalesCallForm
 
     org = _org(db)
     owner = _user(db, org)
     c, t = _thread(db, org)
     _convs(db, org).update({"assigned_rep_user_id": owner.id})
     made = uuid.UUID(c.put(f"/inbox/threads/{t['id']}/stage", json={"stage": "engaged_lead"}).json()["client_id"])
-    db.get(Client, made).lifecycle_state = LifecycleState.DEAD
-    if had_call:
+    chat_card = db.get(Client, made)
+    chat_card.lifecycle_state = stage
+    if proof == "calendar call":
         db.add(ClientCheckIn(
             org_id=org.id, client_id=made, event_id="e1", provider="calcom", is_sales_call=True,
             start_time=datetime.now(timezone.utc), attendee_email="d@example.com",
         ))
+    elif proof == "call form":
+        db.add(SalesCallForm(org_id=org.id, client_id=made, outcome="not_closed"))
+    elif proof == "no close mark":
+        chat_card.meta = {**(chat_card.meta or {}), "no_close": {"source": "close_survey"}}
+    elif proof == "payment":
+        db.add(ManualPayment(org_id=org.id, client_id=made, amount_cents=100))
     db.commit()
     card = _card(db, org, first_name="Dana", lifecycle_state=LifecycleState.BOOKED)
     c.put(f"/inbox/threads/{t['id']}/client", json={"client_id": str(card.id), "merge_card_id": str(made)})
@@ -1040,7 +1050,7 @@ def test_combining_a_dead_chat_card_keeps_the_setter_only_if_the_lead_had_booked
     assert card.setter_user_id == owner.id
     _put(c, t["id"], None)
     db.refresh(card)
-    assert card.setter_user_id == (owner.id if had_call else None)
+    assert card.setter_user_id == (owner.id if proof else None)
 
 
 @pg
