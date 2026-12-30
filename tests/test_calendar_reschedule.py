@@ -32,6 +32,7 @@ ORG = uuid.UUID("00000000-0000-0000-0000-0000000ca1e0")
 def test_predecessor_uid_from_webhook_and_booking_shapes():
     assert calcom_predecessor_uid({"uid": "new", "rescheduleUid": "old"}) == "old"
     assert calcom_predecessor_uid({"uid": "new", "fromReschedule": "old"}) == "old"
+    assert calcom_predecessor_uid({"uid": "new", "rescheduledFromUid": "old"}) == "old"
     assert calcom_predecessor_uid({"uid": "new"}) is None
     assert calcom_predecessor_uid({"rescheduleUid": "  "}) is None
     assert calcom_predecessor_uid(None) is None
@@ -213,3 +214,121 @@ def test_webhook_reschedule_updates_in_place_and_fires_no_new_booking_hooks(db):
     assert [r.id for r in rows] == [row.id]
     assert rows[0].start_time == new_start and rows[0].cancelled is False
     assert _rows(db, "old-uid") == []
+
+
+# --- periodic sync with real Cal.com v2 field names ---------------------------------
+
+
+def _v2_pair(old_uid, new_uid, email, start):
+    """The two bookings Cal.com v2 lists after a reschedule: the cancelled original and the new one."""
+    end = start + timedelta(minutes=30)
+    attendees = [{"email": email, "name": "Lead"}]
+    old = {
+        "uid": old_uid, "title": "Strategy call", "status": "cancelled", "rescheduled": True,
+        "rescheduledToUid": new_uid, "start": (start - timedelta(days=1)).isoformat(),
+        "end": (end - timedelta(days=1)).isoformat(), "attendees": attendees,
+    }
+    new = {
+        "uid": new_uid, "title": "Strategy call", "status": "accepted", "rescheduledFromUid": old_uid,
+        "start": start.isoformat(), "end": end.isoformat(), "attendees": attendees,
+    }
+    return old, new
+
+
+@pg
+@pytest.mark.parametrize("old_first", [True, False])
+def test_sync_carries_row_across_v2_reschedule_in_either_order(db, old_first):
+    from unittest.mock import patch
+
+    from app.models.calendar_booking_sales import CalendarBookingSales
+    from app.services.checkin_sync import sync_calcom_bookings
+
+    lead = _client(db)
+    row = _checkin(db, lead, "uid-orig")
+    db.add(CalendarBookingSales(org_id=ORG, provider="calcom", event_id="uid-orig", is_sales_call=True))
+    db.flush()
+    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=5)
+    old, new = _v2_pair("uid-orig", "uid-moved", lead.email, start)
+    listing = [old, new] if old_first else [new, old]
+
+    new_bookings = []
+    with patch("app.services.checkin_sync.get_calcom_access_token_optional", return_value="tok"), \
+            patch("app.services.checkin_sync.fetch_all_calcom_bookings", return_value=listing):
+        sync_calcom_bookings(db, ORG, uuid.uuid4(), new_bookings_out=new_bookings)
+
+    rows = db.query(ClientCheckIn).filter(ClientCheckIn.org_id == ORG, ClientCheckIn.client_id == lead.id).all()
+    assert [r.id for r in rows] == [row.id]
+    assert rows[0].event_id == "uid-moved" and not rows[0].cancelled
+    assert rows[0].start_time == start
+    assert new_bookings == []  # no new-booking automations for a reschedule
+    sales = db.query(CalendarBookingSales).filter_by(org_id=ORG, provider="calcom").all()
+    assert [s.event_id for s in sales] == ["uid-moved"]
+
+
+# --- pending reminders follow the booking ------------------------------------------
+
+
+def _pending_job(db, lead, rule, uid, start, mode):
+    from app.models.automation import AutomationEmailJob
+
+    job = AutomationEmailJob(
+        id=uuid.uuid4(), org_id=ORG, rule_id=rule.id, client_id=lead.id, playbook=rule.playbook,
+        trigger_event="booking.created.pre_sale", idempotency_key=uuid.uuid4().hex,
+        scheduled_at=(start - timedelta(hours=1)).replace(tzinfo=None), state="scheduled",
+        payload_json={"provider": "calcom", "external_booking_id": uid, "schedule_mode": mode,
+                      "start_time": start.isoformat()},
+        attempts=0,
+    )
+    db.add(job)
+    db.flush()
+    return job
+
+
+@pg
+def test_adopt_retimes_before_meeting_reminders_to_the_new_start(db):
+    from app.models.automation import AutomationRule
+    from app.services.calendar_reschedule import adopt_rescheduled_checkin
+
+    lead = _client(db)
+    row = _checkin(db, lead, "uid-a")
+    rule = AutomationRule(id=uuid.uuid4(), org_id=ORG, playbook="reminder_1h", enabled=True,
+                          schedule_mode="before_meeting", delay_seconds=3600)
+    db.add(rule)
+    db.flush()
+    old_start = row.start_time
+    reminder = _pending_job(db, lead, rule, "uid-a", old_start, "before_meeting")
+    follow_up = _pending_job(db, lead, rule, "uid-a", old_start, "after_trigger")
+    other = _pending_job(db, lead, rule, "uid-unrelated", old_start, "before_meeting")
+    follow_up_at, other_at = follow_up.scheduled_at, other.scheduled_at
+
+    new_start = old_start + timedelta(days=2, hours=5)
+    adopt_rescheduled_checkin(db, org_id=ORG, provider="calcom", new_event_id="uid-b",
+                              old_event_id="uid-a", new_start=new_start)
+    db.flush()
+    for j in (reminder, follow_up, other):
+        db.refresh(j)
+
+    assert reminder.scheduled_at == (new_start - timedelta(hours=1)).replace(tzinfo=None)
+    assert reminder.payload_json["external_booking_id"] == "uid-b"
+    assert follow_up.scheduled_at == follow_up_at  # only before-meeting steps re-time
+    assert follow_up.payload_json["external_booking_id"] == "uid-b"
+    assert other.scheduled_at == other_at and other.payload_json["external_booking_id"] == "uid-unrelated"
+
+
+@pg
+def test_adopt_skips_reminders_when_the_new_start_has_passed(db):
+    from app.models.automation import AutomationRule
+    from app.services.calendar_reschedule import adopt_rescheduled_checkin
+
+    lead = _client(db)
+    row = _checkin(db, lead, "uid-p")
+    rule = AutomationRule(id=uuid.uuid4(), org_id=ORG, playbook="reminder_1h", enabled=True,
+                          schedule_mode="before_meeting", delay_seconds=3600)
+    db.add(rule)
+    db.flush()
+    reminder = _pending_job(db, lead, rule, "uid-p", row.start_time, "before_meeting")
+    adopt_rescheduled_checkin(db, org_id=ORG, provider="calcom", new_event_id="uid-q", old_event_id="uid-p",
+                              new_start=datetime.now(timezone.utc) - timedelta(hours=2))
+    db.flush()
+    db.refresh(reminder)
+    assert reminder.state == "skipped"

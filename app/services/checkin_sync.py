@@ -600,6 +600,7 @@ def sync_calcom_bookings(
                     provider="calcom",
                     new_event_id=event_id,
                     old_event_id=calcom_predecessor_uid(booking),
+                    new_start=start_time,
                 )
                 existing_checkin = _find_calcom_checkin(db, org_id, event_id, legacy_event_id)
                 if existing_checkin is None and is_calcom_reschedule_predecessor(booking):

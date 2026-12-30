@@ -675,6 +675,7 @@ def process_calcom_webhook_payload(db: Session, org_uuid: uuid.UUID, body: Dict[
             provider="calcom",
             new_event_id=event_id,
             old_event_id=calcom_predecessor_uid(payload),
+            new_start=start_time,
         )
 
     checkin, is_new = _upsert_check_in(

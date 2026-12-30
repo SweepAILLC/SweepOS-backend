@@ -217,3 +217,39 @@ def test_webhook_after_move_updates_the_same_row(db):
     )
     rows = db.query(ClientCheckIn).filter_by(org_id=org.id, provider="calcom").all()
     assert len(rows) == 1 and rows[0].event_id == "uid-after"
+
+
+@pg
+def test_past_calcom_booking_and_moves_into_the_past_are_refused(db):
+    org = _org(db)
+    past = _checkin(db, org)
+    past.start_time = datetime.now(timezone.utc) - timedelta(days=2)
+    past.end_time = past.start_time + timedelta(minutes=45)
+    upcoming = _checkin(db, org)
+    db.flush()
+    client = _app(db, org)
+    with _token(), patch("app.services.calendar_move.httpx.post") as post:
+        assert _move(client, past.id).status_code == 409
+        assert _move(client, upcoming.id, start=datetime.now(timezone.utc) - timedelta(hours=1)).status_code == 400
+    post.assert_not_called()
+
+
+@pg
+def test_manual_booking_moved_into_the_future_is_no_longer_completed(db):
+    org = _org(db)
+    row = _checkin(db, org, provider="manual")
+    row.completed = True
+    db.flush()
+    assert _move(_app(db, org), row.id).status_code == 200
+    db.refresh(row)
+    assert row.completed is False
+
+
+@pg
+def test_calcom_read_timeout_says_the_booking_may_have_moved(db):
+    org = _org(db)
+    row = _checkin(db, org)
+    with _token(), patch("app.services.calendar_move.httpx.post", side_effect=httpx.ReadTimeout("slow")):
+        resp = _move(_app(db, org), row.id)
+    assert resp.status_code == 504
+    assert "may have moved" in resp.json()["detail"]

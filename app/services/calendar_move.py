@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 import httpx
@@ -72,9 +72,16 @@ def reschedule_calcom_booking(
             json=payload,
             timeout=CALCOM_TIMEOUT_SECONDS,
         )
-    except httpx.HTTPError as exc:
-        LOG.warning("Cal.com reschedule request failed for %s: %s", booking_uid, exc)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        LOG.warning("Cal.com reschedule could not connect for %s: %s", booking_uid, exc)
         raise CalendarMoveError(502, "Couldn't reach Cal.com. Nothing was changed.") from exc
+    except httpx.HTTPError as exc:
+        # The request may have reached Cal.com, so the booking may have moved.
+        LOG.warning("Cal.com reschedule got no answer for %s: %s", booking_uid, exc)
+        raise CalendarMoveError(
+            504,
+            "Cal.com didn't answer in time. The booking may have moved: refresh before trying again.",
+        ) from exc
 
     if resp.status_code not in (200, 201):
         message = _calcom_error_message(resp)
@@ -130,13 +137,21 @@ def move_calendar_booking(
     if old_start is not None and old_start == new_start:
         return row
     planned_end = new_start + duration if duration is not None else None
+    now = datetime.now(timezone.utc)
 
     if row.provider == "manual":
         _set_times(row, new_start, planned_end)
+        if (planned_end or new_start) > now:
+            row.completed = False  # a call that hasn't happened yet can't have been held
         row.updated_at = datetime.now(new_start.tzinfo)
         db.commit()
         db.refresh(row)
         return row
+
+    if (ensure_utc(row.end_time) if row.end_time else old_start or now) <= now:
+        raise CalendarMoveError(409, "This Cal.com booking has already happened, so it can't be moved.")
+    if new_start <= now:
+        raise CalendarMoveError(400, "Cal.com bookings can't be moved into the past.")
 
     old_uid = (row.event_id or "").strip()
     if not old_uid:
@@ -145,9 +160,19 @@ def move_calendar_booking(
     booking = reschedule_calcom_booking(access_token_getter(), old_uid, new_start, reason)
     new_uid = str(booking.get("uid") or "").strip()
     row_id = row.id
+    start_raw = booking.get("start") or booking.get("startTime")
+    try:
+        confirmed_start = parse_utc_instant(start_raw) if start_raw else new_start
+    except (TypeError, ValueError):
+        confirmed_start = new_start
     if new_uid and new_uid != old_uid:
         adopt_rescheduled_checkin(
-            db, org_id=org_id, provider="calcom", new_event_id=new_uid, old_event_id=old_uid
+            db,
+            org_id=org_id,
+            provider="calcom",
+            new_event_id=new_uid,
+            old_event_id=old_uid,
+            new_start=confirmed_start,
         )
         db.flush()
         # The webhook may have adopted it first; either way one live row holds the new uid.
