@@ -253,3 +253,62 @@ def test_calcom_read_timeout_says_the_booking_may_have_moved(db):
         resp = _move(_app(db, org), row.id)
     assert resp.status_code == 504
     assert "may have moved" in resp.json()["detail"]
+
+
+# --- POST /integrations/calendar/events: custom events from the grid -------------------
+
+
+def _create(client, **body):
+    payload = {"title": "Team sync", "start": NEW.isoformat(), "end": (NEW + timedelta(minutes=30)).isoformat()}
+    payload.update(body)
+    return client.post("/integrations/calendar/events", json=payload)
+
+
+@pg
+def test_create_event_for_a_client_is_a_manual_check_in(db):
+    from app.models.client import Client
+    from app.models.client_checkin import ClientCheckIn
+
+    org = _org(db)
+    lead = Client(org_id=org.id, email=f"lead-{uuid.uuid4().hex[:8]}@example.com", first_name="Lead", last_name="One")
+    db.add(lead)
+    db.flush()
+    resp = _create(_app(db, org), client_id=str(lead.id), is_sales_call=True)
+    assert resp.status_code == 200, resp.text
+    event = resp.json()["event"]
+    row = db.query(ClientCheckIn).filter(ClientCheckIn.id == uuid.UUID(event["id"])).one()
+    assert row.provider == "manual" and row.client_id == lead.id and row.org_id == org.id
+    assert row.start_time == NEW and row.end_time == NEW + timedelta(minutes=30)
+    assert row.is_sales_call is True
+    assert event["client_name"] == "Lead One"
+
+
+@pg
+def test_create_event_without_a_client_uses_the_placeholder_and_no_sales_flag(db):
+    from app.models.client_checkin import ClientCheckIn
+    from app.services.checkin_sync import is_calendar_placeholder_email
+
+    org = _org(db)
+    resp = _create(_app(db, org), is_sales_call=True)
+    assert resp.status_code == 200, resp.text
+    row = db.query(ClientCheckIn).filter(ClientCheckIn.id == uuid.UUID(resp.json()["event"]["id"])).one()
+    assert is_calendar_placeholder_email(row.client.email)
+    assert row.is_sales_call is False
+    assert row.attendee_name is None
+    assert resp.json()["event"]["client_name"] == "Team sync"
+
+
+@pg
+def test_create_event_rejects_bad_input_and_other_orgs_clients(db):
+    from app.models.client import Client
+
+    org, other = _org(db), _org(db)
+    foreign = Client(org_id=other.id, email=f"x-{uuid.uuid4().hex[:8]}@example.com", first_name="X")
+    db.add(foreign)
+    db.flush()
+    client = _app(db, org)
+    assert _create(client, title="  ").status_code == 400
+    assert _create(client, end=NEW.isoformat()).status_code == 400
+    assert _create(client, end=(NEW + timedelta(days=2)).isoformat()).status_code == 400
+    assert _create(client, start="soon").status_code == 400
+    assert _create(client, client_id=str(foreign.id)).status_code == 404

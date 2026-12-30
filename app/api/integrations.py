@@ -3739,6 +3739,75 @@ def get_calendar_events(
     }
 
 
+@router.post("/calendar/events")
+def create_calendar_event(
+    title: str = Body(..., embed=True),
+    start: str = Body(..., embed=True, description="ISO-8601 start."),
+    end: str = Body(..., embed=True, description="ISO-8601 end, after start."),
+    client_id: Optional[str] = Body(None, embed=True),
+    is_sales_call: bool = Body(False, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Create a custom (manual) event from the Calendar tab.
+
+    With ``client_id`` it is that client's manual check-in; without one it is held by the
+    org's calendar placeholder client, the same holder synced events without an attendee use.
+    """
+    from app.api.clients.checkins import create_manual_check_in
+    from app.services.calendar_booking_time import parse_utc_instant
+    from app.services.checkin_sync import get_or_create_calendar_placeholder_client
+
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Give the event a title.")
+    if len(clean_title) > 255:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title is too long.")
+    try:
+        start_dt = parse_utc_instant(start)
+        end_dt = parse_utc_instant(end)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="start and end must be ISO-8601 datetimes.")
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="End time must be after the start time.")
+    if end_dt - start_dt > timedelta(days=1):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An event can last at most 24 hours.")
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    if client_id:
+        holder_id = str(client_id)  # create_manual_check_in validates it and checks the org
+    else:
+        holder_id = str(get_or_create_calendar_placeholder_client(db, org_id).id)
+        db.commit()
+
+    created = create_manual_check_in(
+        client_id=holder_id,
+        title=clean_title,
+        start_time=start_dt.isoformat(),
+        end_time=end_dt.isoformat(),
+        completed=False,
+        cancelled=False,
+        no_show=False,
+        # A sales call needs a lead; without one the placeholder's pipeline card would move.
+        is_sales_call=bool(is_sales_call) and bool(client_id),
+        sale_closed=None,
+        db=db,
+        current_user=current_user,
+    )
+    row = (
+        db.query(ClientCheckIn)
+        .filter(ClientCheckIn.id == uuid.UUID(created["id"]), ClientCheckIn.org_id == org_id)
+        .first()
+    )
+    if not client_id and row is not None:
+        # Not a meeting with the placeholder: keep its name off the event.
+        row.attendee_name = None
+        row.attendee_email = ""
+        db.commit()
+        db.refresh(row)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
 @router.post("/calendar/events/move")
 def move_calendar_event(
     check_in_id: str = Body(..., embed=True),
