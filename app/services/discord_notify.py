@@ -80,7 +80,7 @@ def _get_client() -> httpx.Client:
 # Known event types surfaced in the UI. send_discord_event() accepts any string,
 # but the channel-mapping picker only offers these.
 EVENT_TYPES: List[Dict[str, str]] = [
-    {"key": "eod_form", "label": "EOD / daily KPI form submissions"},
+    {"key": "eod_form", "label": "EOD reports and form submissions"},
     {"key": "post_call", "label": "Post-call form submissions"},
     {"key": "new_lead", "label": "New leads (funnel captures)"},
     {"key": "new_booking", "label": "New bookings — all (fallback if a specific channel below is not set)"},

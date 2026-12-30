@@ -54,7 +54,7 @@ class TeamKpiNotification(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
-    kind = Column(String(16), nullable=False)  # "reminder" | "digest"
+    kind = Column(String(16), nullable=False)  # "reminder" | "digest" | "auto_eod"
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
     period_key = Column(Date, nullable=False)
     channel = Column(String(16), nullable=False)  # "discord" | "email"

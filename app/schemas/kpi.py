@@ -330,6 +330,10 @@ class KpiRepOptionsResponse(BaseModel):
     # True when Closeloop feeds the org's DM numbers: the EOD form notes that what a
     # setter logs adds on top of Closeloop's synced numbers.
     closeloop_connected: bool = False
+    # DM fields Instagram counts automatically: the EOD form leaves them out for days on or
+    # after auto_tracked_since, so a setter's numbers are not added on top of counted ones.
+    auto_tracked_fields: List[str] = Field(default_factory=list)
+    auto_tracked_since: Optional[date] = None
 
 
 class KpiAutopopulateStatusResponse(BaseModel):

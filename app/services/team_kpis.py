@@ -93,6 +93,8 @@ DEFAULT_SETTINGS: Dict[str, object] = {
     "reminder_channels": ["discord"],
     "digest_enabled": False,
     "digest_local_time": "09:00",  # Mondays
+    # 11:59pm Discord report of the day's Instagram DM numbers (app.services.auto_eod).
+    "auto_eod_enabled": True,
 }
 
 
@@ -416,7 +418,7 @@ def validate_settings_patch(patch: Dict[str, object]) -> Dict[str, object]:
             if not isinstance(value, list) or not value or not all(isinstance(d, int) and 0 <= d <= 6 for d in value):
                 raise ValueError("eod_required_weekdays must be a non-empty list of 0–6 (Mon=0)")
             clean[key] = sorted(set(value))
-        elif key in ("reminder_enabled", "digest_enabled"):
+        elif key in ("reminder_enabled", "digest_enabled", "auto_eod_enabled"):
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             clean[key] = value

@@ -108,14 +108,23 @@ class TeamSettings(BaseModel):
     reminder_channels: List[str]
     digest_enabled: bool
     digest_local_time: str
+    auto_eod_enabled: bool
     timezone: str
+    # Read-only: whether the automatic EOD report has what it needs to go out.
+    auto_eod_instagram_connected: bool = False
+    auto_eod_closeloop_connected: bool = False
+    auto_eod_channel_name: Optional[str] = None
 
 
 def _settings_response(db: Session, org_id: uuid.UUID) -> TeamSettings:
     from app.models.organization import Organization
 
     tz = db.query(Organization.timezone).filter(Organization.id == org_id).scalar() or "UTC"
-    return TeamSettings(**team_kpis.get_team_settings(db, org_id), timezone=tz)
+    from app.services.auto_eod import settings_status
+
+    return TeamSettings(
+        **team_kpis.get_team_settings(db, org_id), timezone=tz, **settings_status(db, org_id)
+    )
 
 
 @router.get("/settings", response_model=TeamSettings)
