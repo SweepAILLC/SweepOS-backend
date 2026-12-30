@@ -79,7 +79,7 @@ def test_refresh_stores_what_the_webhook_missed_without_duplicates(monkeypatch, 
     })
     _wire(monkeypatch, fake)
     out = R.reconcile_org(db, org.id)
-    assert out == {"checked": 1, "fetched": 1, "stored": 2}
+    assert out == {"checked": 1, "fetched": 1, "stored": 2, "unread": 0}
     events = sorted(_events(db, org), key=lambda e: e.sent_at)
     assert [e.direction for e in events] == ["inbound", "outbound", "inbound"]
     conv = db.query(InstagramConversation).filter(InstagramConversation.org_id == org.id).one()
@@ -88,7 +88,7 @@ def test_refresh_stores_what_the_webhook_missed_without_duplicates(monkeypatch, 
 
     # Running again: the thread is up to date, so only the list is fetched.
     fake.calls.clear()
-    assert R.reconcile_org(db, org.id) == {"checked": 1, "fetched": 0, "stored": 0}
+    assert R.reconcile_org(db, org.id) == {"checked": 1, "fetched": 0, "stored": 0, "unread": 0}
     assert fake.calls == [f"{IG}/conversations"]
     assert len(_events(db, org)) == 3
 
@@ -111,7 +111,7 @@ def test_a_throttle_stops_the_run_without_failing_it(monkeypatch, db):
     fake = FakeMeta({"c1": (LEAD, "a", now, []), "c2": (LEAD_2, "b", now, [])})
     fake.throttle_threads = True
     _wire(monkeypatch, fake)
-    assert R.reconcile_org(db, org.id) == {"checked": 1, "fetched": 0, "stored": 0}
+    assert R.reconcile_org(db, org.id) == {"checked": 1, "fetched": 0, "stored": 0, "unread": 1}
     assert len([c for c in fake.calls if not c.endswith("/conversations")]) == 1
 
 

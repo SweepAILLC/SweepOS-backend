@@ -76,7 +76,7 @@ def world(monkeypatch, db):
 
     monkeypatch.setattr(discord_notify, "bot_configured", lambda: True)
     monkeypatch.setattr(discord_notify, "send_discord_event", fake_send)
-    monkeypatch.setattr(instagram_dm_reconcile, "reconcile_org", lambda *_a, **_k: {"stored": 0})
+    monkeypatch.setattr(instagram_dm_reconcile, "reconcile_org", lambda *_a, **_k: {"stored": 0, "unread": 0})
     monkeypatch.setattr(A, "_retry_at", {})
     return w
 
@@ -130,15 +130,22 @@ def test_revoked_or_expired_access_is_reported_and_gives_the_form_fields_back(db
     assert A.send_for_org(db, world.org.id, DAY) == "sent"
     assert world.sent[0][1]["description"] == A.RECONNECT
 
-    assert A.settings_status(db, world.org.id) == {
-        "auto_eod_instagram_connected": True, "auto_eod_closeloop_connected": False, "auto_eod_channel_name": "eod",
-    }
-    db.query(OAuthToken).filter(OAuthToken.org_id == world.org.id).update({"expires_at": datetime(2026, 1, 1)})
-    db.commit()
+    # Meta said the token is dead, whatever expiry was on record.
     assert A.auto_tracked_since(db, world.org.id) is None
-    assert A.settings_status(db, world.org.id)["auto_eod_instagram_connected"] is False
+    assert A.settings_status(db, world.org.id) == {
+        "auto_eod_instagram_connected": False, "auto_eod_closeloop_connected": False, "auto_eod_channel_name": "eod",
+    }
+    # The next report does not call Meta with it again.
     assert A.send_for_org(db, world.org.id, DAY - timedelta(days=1)) == "sent"
     assert world.sent[1][1]["description"] == A.RECONNECT
+
+
+@pg
+def test_threads_meta_would_not_give_us_make_the_report_incomplete(db, world, monkeypatch):
+    monkeypatch.setattr(instagram_dm_reconcile, "reconcile_org", lambda *_a, **_k: {"stored": 0, "unread": 2})
+    assert A.send_for_org(db, world.org.id, DAY) == "sent"
+    assert world.sent[0][1]["description"] == A.INCOMPLETE
+    assert A.auto_tracked_since(db, world.org.id) == date(2026, 12, 10)
 
 
 @pg
@@ -211,6 +218,8 @@ def test_team_view_shows_uncounted_setter_dms_as_unknown_not_zero(db, world):
     def outreach(today):
         res = team_kpis.compute_team_overview(db, world.org.id, "month", today, today=today)
         cells = {c["key"]: c for m in res["members"] if m["user_id"] == rep.id for c in m["setter_metrics"]}
+        # Calendar sync credits bookings per host, so a zero there is real and keeps its trend.
+        assert (cells["booked"]["value"], cells["booked"]["previous"]) == (0.0, 0.0)
         return res["dm_counted_since"], cells["outreach_sent"]["value"], cells["outreach_sent"]["previous"]
 
     assert outreach(date(2026, 12, 9)) == (None, 0.0, 0.0)
@@ -218,6 +227,28 @@ def test_team_view_shows_uncounted_setter_dms_as_unknown_not_zero(db, world):
     db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=DAY, rep_user_id=rep.id, outreach_sent=4))
     db.commit()
     assert outreach(DAY) == (date(2026, 12, 10), 4.0, None)
+
+
+@pg
+def test_counted_days_stay_unknown_per_setter_after_the_report_is_turned_off(db, world):
+    from app.models.user import User
+
+    rep = User(id=uuid.uuid4(), org_id=world.org.id, email=f"{uuid.uuid4().hex}@example.test",
+               hashed_password="x")
+    db.add(rep)
+    db.add(OrgKpiDailyEntry(org_id=world.org.id, entry_date=DAY, dm_source="instagram", outreach_sent=9))
+    db.commit()
+    team_kpis.set_team_role(db, world.org.id, rep.id, "sales")
+    team_kpis.update_team_settings(db, world.org.id, {"auto_eod_enabled": False})
+
+    def outreach(day):
+        res = team_kpis.compute_team_overview(db, world.org.id, "month", day, today=day)
+        cell = next(c for c in res["members"][0]["setter_metrics"] if c["key"] == "outreach_sent")
+        return res["dm_counted_since"], cell["value"], cell["previous"]
+
+    assert outreach(date(2026, 12, 31)) == (DAY, None, None)
+    # The month after: its own zeros are real, but there is nothing fair to compare them with.
+    assert outreach(date(2027, 1, 31)) == (None, 0.0, None)
 
 
 @pg

@@ -141,7 +141,7 @@ def put_team_kpi_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_or_owner),
 ):
-    """Partial update. Reminders and the digest send to the real team, so both default off."""
+    """Partial update. Reminders and the digest message the team, so they default off; the automatic EOD report defaults on."""
     org_id = _org_id(current_user)
     body = {k: v for k, v in body.items() if k != "timezone"}  # org timezone is edited on the org, not here
     try:

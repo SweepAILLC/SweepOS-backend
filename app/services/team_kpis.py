@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.team_kpi import TEAM_ROLES
@@ -239,6 +240,8 @@ SETTER_VIEW_METRICS = [
     ("booked", "Booked", "int", "calls_booked_activity"),
     ("convo_to_book_rate", "Convo→Book %", "pct", "convo_to_booking_pct"),
 ]
+# Setter metrics built from DM counts. Booked is not one: calendar sync credits it per host.
+DM_SETTER_METRICS = {"outreach_sent", "respondents", "reply_rate", "convo_to_book_rate"}
 CLOSER_VIEW_METRICS = [
     ("calls_taken", "Calls taken", "int", "calls_taken"),
     ("show_up_rate", "Show %", "pct", "show_up_pct"),
@@ -269,6 +272,34 @@ def _content_counts(notes: List[Dict[str, object]]) -> List[Dict[str, object]]:
         counts[key] = counts.get(key, 0) + 1
         labels.setdefault(key, str(raw).strip())
     return [{"content_type": labels[k], "count": c} for k, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def _dm_counted_since(db: Session, org_id: uuid.UUID, start: date, end: date) -> Optional[date]:
+    """First day in the range whose DMs Instagram counted for the whole account, or None.
+
+    Those counts are not split per setter and the EOD form does not ask for them, so a setter's
+    missing DM number on such days is unknown, not zero. Read from the counted days themselves,
+    so the answer for past days stays the same after the report is turned off or Instagram is
+    disconnected; today's setting only covers quiet days, which have no row.
+    """
+    from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
+    from app.services.auto_eod import auto_tracked_since
+    from app.services.kpi_org_totals import DM_SOURCE_INSTAGRAM
+
+    first = (
+        db.query(func.min(OrgKpiDailyEntry.entry_date))
+        .filter(
+            OrgKpiDailyEntry.org_id == org_id,
+            OrgKpiDailyEntry.rep_user_id.is_(None),
+            OrgKpiDailyEntry.dm_source == DM_SOURCE_INSTAGRAM,
+            OrgKpiDailyEntry.entry_date >= start,
+            OrgKpiDailyEntry.entry_date <= end,
+        )
+        .scalar()
+    )
+    since = auto_tracked_since(db, org_id)
+    days = [d for d in (first, max(since, start) if since and since <= end else None) if d]
+    return min(days) if days else None
 
 
 def compute_team_overview(
@@ -315,19 +346,16 @@ def compute_team_overview(
     # prior period (Sep 1–26 vs Aug 1–26), so ▲▼ compares like with like.
     cur_end = min(end, today)
     elapsed = cur_end - start
-    # Instagram DMs are counted for the account, not per setter, and the EOD form no longer
-    # asks for them: a setter's missing DM number is unknown here, not a zero.
-    from app.services.auto_eod import auto_tracked_since
-
-    since = auto_tracked_since(db, org_id)
-    dm_unsplit = since is not None and cur_end >= since
-    base["dm_counted_since"] = since if dm_unsplit else None
     if period == "range":
         prev_end = start - timedelta(days=1)
         prev_start = prev_end - elapsed
     else:
         prev_start = period_bounds(period, start - timedelta(days=1))[0]
         prev_end = min(prev_start + elapsed, start - timedelta(days=1))
+    counted_since = _dm_counted_since(db, org_id, start, cur_end)
+    dm_unsplit = counted_since is not None
+    prev_dm_unsplit = _dm_counted_since(db, org_id, prev_start, prev_end) is not None
+    base["dm_counted_since"] = counted_since
     perf = build_rep_performance(db, org_id, range_start=start, range_end=cur_end)
     prev_perf = build_rep_performance(db, org_id, range_start=prev_start, range_end=prev_end)
     perf_by_rep = {row.rep_user_id: row for row in perf.reps}
@@ -384,9 +412,12 @@ def compute_team_overview(
                     # No activity in a period is a real zero for counts.
                     value = 0.0 if value is None else value
                     previous = 0.0 if previous is None else previous
-                if dm_unsplit and defs is SETTER_VIEW_METRICS:
+                if key in DM_SETTER_METRICS:
                     # Numbers logged by hand stay, without a trend against fully logged days.
-                    value, previous = value or None, None
+                    if dm_unsplit:
+                        value = value or None
+                    if dm_unsplit or prev_dm_unsplit:
+                        previous = None
                 row: Dict[str, object] = {
                     "key": key,
                     "label": label,

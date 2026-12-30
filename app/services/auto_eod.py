@@ -173,11 +173,21 @@ def _worth_retrying(reason: Optional[str]) -> bool:
     return text.startswith(("network error", "HTTP 429", "HTTP 5"))
 
 
-def _access_lost(e: Exception) -> bool:
-    """Meta refused the token itself (revoked, expired or missing permission)."""
+# Meta error codes: the token itself is dead, or it lacks a permission.
+_TOKEN_DEAD = (102, 190)
+_NO_PERMISSION = (10, 200)
+
+
+def _meta_code(e: Exception) -> Optional[int]:
     raw = getattr(e.__cause__, "raw", None)
     err = raw.get("error") if isinstance(raw, dict) else None
-    return isinstance(err, dict) and err.get("code") in (10, 102, 190, 200)
+    return err.get("code") if isinstance(err, dict) else None
+
+
+def _dm_token(db: Session, org_id: uuid.UUID):
+    return db.query(OAuthToken).filter(
+        OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM
+    )
 
 
 def _refresh(db: Session, org_id: uuid.UUID) -> Optional[str]:
@@ -186,14 +196,22 @@ def _refresh(db: Session, org_id: uuid.UUID) -> Optional[str]:
         return RECONNECT
     from app.services.instagram_dm_reconcile import ReconcileError, reconcile_org
 
+    used = _dm_token(db, org_id).with_entities(OAuthToken.access_token).scalar()
     try:
-        reconcile_org(db, org_id)
-        return None
+        return INCOMPLETE if reconcile_org(db, org_id)["unread"] else None
     except Exception as e:
         db.rollback()
         logger.warning("auto eod: refresh before report failed org=%s: %s", org_id, type(e).__name__)
         not_connected = isinstance(e, ReconcileError) and e.status_code == 409
-        return RECONNECT if not_connected or _access_lost(e) else INCOMPLETE
+        code = _meta_code(e)
+        if code in _TOKEN_DEAD:
+            # Record it as expired, which it now is: the form asks setters for the numbers again
+            # and the settings card says to reconnect. Reconnecting stores a new token and expiry.
+            _dm_token(db, org_id).filter(OAuthToken.access_token == used).update(
+                {"expires_at": datetime.utcnow()}, synchronize_session=False
+            )
+            db.commit()
+        return RECONNECT if not_connected or code in _TOKEN_DEAD + _NO_PERMISSION else INCOMPLETE
 
 
 def send_for_org(db: Session, org_id: uuid.UUID, day: date) -> str:
