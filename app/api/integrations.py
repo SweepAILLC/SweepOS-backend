@@ -3739,6 +3739,48 @@ def get_calendar_events(
     }
 
 
+@router.post("/calendar/events/move")
+def move_calendar_event(
+    check_in_id: str = Body(..., embed=True),
+    start: str = Body(..., embed=True, description="New start, ISO-8601. The booking keeps its length."),
+    reason: Optional[str] = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Move a manual or Cal.com booking to a new start time (Calendar tab drag, client drawer).
+
+    Cal.com bookings are rescheduled in Cal.com, which emails the attendees; the client asks
+    the user to confirm before calling this for one.
+    """
+    from app.services.calcom_auth import get_calcom_access_token
+    from app.services.calendar_booking_time import parse_utc_instant
+    from app.services.calendar_move import CalendarMoveError, move_calendar_booking
+
+    try:
+        check_in_uuid = uuid.UUID(str(check_in_id))
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid booking id.")
+    try:
+        new_start = parse_utc_instant(start)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="start must be an ISO-8601 datetime.")
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    try:
+        row = move_calendar_booking(
+            db,
+            org_id=org_id,
+            check_in_id=check_in_uuid,
+            new_start=new_start,
+            access_token_getter=lambda: get_calcom_access_token(db, org_id, current_user.id),
+            reason=reason,
+        )
+    except CalendarMoveError as exc:
+        # Raised before anything is written, so there is nothing to roll back.
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
 @router.get("/calendar/synced-bookings")
 def get_calendar_synced_bookings(
     upcoming_limit: int = Query(100, ge=1, le=500),
