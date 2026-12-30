@@ -251,6 +251,14 @@ def update_check_in(
             detail="Check-in not found"
         )
 
+    if (is_sales_call or sale_closed is not None) and _held_by_placeholder(check_in):
+        # The placeholder holds events with no lead; flagging one would put it in the
+        # pipeline and the sales figures.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Add a lead to this event before marking it a sales call.",
+        )
+
     # Update fields
     if completed is not None:
         check_in.completed = completed
@@ -398,17 +406,31 @@ def get_check_in(
     calcom_uid = None
     attendee_time_zone = None
     host_time_zone = None
-    if check_in.provider == "calcom" and getattr(check_in, "raw_event_data", None):
+    if check_in.provider in ("calcom", "calendly") and getattr(check_in, "raw_event_data", None):
         try:
             import json as _json
 
             raw = _json.loads(check_in.raw_event_data)
             if isinstance(raw, dict):
-                body = raw["data"] if isinstance(raw.get("data"), dict) else raw
-                u = raw.get("uid") or body.get("uid")
-                calcom_uid = str(u).strip() if u else None
-                attendee_time_zone = _first_time_zone(body.get("attendees"))
-                host_time_zone = _first_time_zone(body.get("hosts"))
+                # API rows store the booking (flat or under "data"); webhook rows store the
+                # whole body, with the booking under "payload".
+                body = raw
+                for key in ("payload", "data"):
+                    if isinstance(raw.get(key), dict):
+                        body = raw[key]
+                        break
+                if check_in.provider == "calcom":
+                    u = raw.get("uid") or body.get("uid")
+                    calcom_uid = str(u).strip() if u else None
+                    attendee_time_zone = _first_time_zone(body.get("attendees"))
+                    host_time_zone = _first_time_zone(body.get("hosts")) or _first_time_zone(
+                        [body.get("organizer")]
+                    )
+                else:
+                    invitee = body.get("invitee") if isinstance(body.get("invitee"), dict) else body
+                    tz = invitee.get("timezone") if isinstance(invitee, dict) else None
+                    if isinstance(tz, str) and tz.strip() and len(tz) <= 64:
+                        attendee_time_zone = tz.strip()
         except Exception:
             calcom_uid = None
 
@@ -432,10 +454,19 @@ def get_check_in(
         "created_at": check_in.created_at.isoformat() if check_in.created_at else None,
         "calcom_uid": calcom_uid,
         "color": getattr(check_in, "color", None),
+        # False for events held by the calendar placeholder (no lead): no sales flags.
+        "has_lead": not _held_by_placeholder(check_in),
         # IANA zones from the Cal.com booking, when it carried them.
         "attendee_time_zone": attendee_time_zone,
         "host_time_zone": host_time_zone,
     }
+
+
+def _held_by_placeholder(check_in: ClientCheckIn) -> bool:
+    from app.services.checkin_sync import is_calendar_placeholder_email
+
+    client = getattr(check_in, "client", None)
+    return bool(client is not None and is_calendar_placeholder_email(client.email))
 
 
 def _first_time_zone(people) -> Optional[str]:

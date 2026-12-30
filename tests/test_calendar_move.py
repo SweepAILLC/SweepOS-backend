@@ -360,3 +360,62 @@ def test_check_in_detail_carries_calcom_time_zones_and_colour(db):
     made = _create(client, color="green").json()["event"]
     detail = client.get(f"/clients/check-ins/{made['id']}").json()
     assert detail["color"] == "green" and detail["attendee_time_zone"] is None
+
+
+@pg
+def test_time_zones_from_a_calcom_webhook_body(db):
+    import json
+
+    org = _org(db)
+    client = _app(db, org)
+    booking = _checkin(db, org, provider="calcom")
+    booking.raw_event_data = json.dumps(
+        {
+            "triggerEvent": "BOOKING_CREATED",
+            "payload": {
+                "uid": "w1",
+                "attendees": [{"email": "a@example.com", "timeZone": "Asia/Tokyo"}],
+                "organizer": {"email": "h@example.com", "timeZone": "America/Denver"},
+            },
+        }
+    )
+    db.flush()
+    body = client.get(f"/clients/check-ins/{booking.id}").json()
+    assert body["attendee_time_zone"] == "Asia/Tokyo"
+    assert body["host_time_zone"] == "America/Denver"
+    assert body["calcom_uid"] == "w1"
+    assert body["has_lead"] is True
+
+
+@pg
+def test_lead_less_event_stays_out_of_leads_and_sales(db):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.clients import router as clients_router
+    from app.api.deps import get_current_user
+    from app.db.session import get_db
+    from app.models.client import Client
+
+    org = _org(db)
+    client = _app(db, org)
+    made = _create(client).json()["event"]
+    holder_id = db.query(Client).filter(Client.org_id == org.id).one().id
+
+    # Not listed as a lead.
+    app = FastAPI()
+    app.include_router(clients_router, prefix="/clients")
+    user = SimpleNamespace(id=uuid.uuid4(), org_id=org.id, selected_org_id=org.id, role="admin")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    listed = TestClient(app).get("/clients")
+    assert listed.status_code == 200, listed.text
+    assert str(holder_id) not in {c["id"] for c in listed.json()}
+
+    # Can't be picked as the lead, and its events can't become sales calls.
+    assert _create(client, client_id=str(holder_id)).status_code == 400
+    detail = client.get(f"/clients/check-ins/{made['id']}").json()
+    assert detail["has_lead"] is False
+    assert client.patch(f"/clients/check-ins/{made['id']}", json={"is_sales_call": True}).status_code == 400
+    assert client.patch(f"/clients/check-ins/{made['id']}", json={"sale_closed": True}).status_code == 400
+    assert client.patch(f"/clients/check-ins/{made['id']}", json={"completed": True}).status_code == 200

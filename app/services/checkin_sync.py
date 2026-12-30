@@ -212,6 +212,17 @@ def is_calendar_placeholder_email(email: Optional[str]) -> bool:
     return email.startswith("calendar-events-") and email.endswith("@internal.sweep.local")
 
 
+def not_calendar_placeholder():
+    """SQL filter that keeps the internal calendar placeholder client out of lead lists.
+
+    That client only holds calendar events with no lead (synced bookings without an
+    attendee email, custom events from the Calendar tab); it is not a real contact.
+    """
+    from sqlalchemy import or_
+
+    return or_(Client.email.is_(None), ~Client.email.like("calendar-events-%@internal.sweep.local"))
+
+
 def get_or_create_calendar_placeholder_client(db: Session, org_id: uuid.UUID) -> Client:
     """Holder client for calendar events that have no external attendee email."""
     email = _calendar_placeholder_email(org_id)

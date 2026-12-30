@@ -3791,7 +3791,21 @@ def create_calendar_event(
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
     if client_id:
-        holder_id = str(client_id)  # create_manual_check_in validates it and checks the org
+        from app.services.checkin_sync import is_calendar_placeholder_email
+
+        try:
+            lead = (
+                db.query(Client)
+                .filter(Client.id == uuid.UUID(str(client_id)), Client.org_id == org_id)
+                .first()
+            )
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid client ID format")
+        if lead is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
+        if is_calendar_placeholder_email(lead.email):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pick a real lead, or leave the lead empty.")
+        holder_id = str(client_id)
     else:
         holder_id = str(get_or_create_calendar_placeholder_client(db, org_id).id)
         db.commit()
