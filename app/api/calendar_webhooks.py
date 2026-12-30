@@ -41,6 +41,7 @@ from app.services.checkin_sync import (
     normalize_email,
 )
 from app.services.calendar_booking_time import ensure_utc
+from app.services.calendar_reschedule import adopt_rescheduled_checkin, calcom_predecessor_uid
 from app.services.terminal_metrics_service import invalidate_terminal_monthly_trends_cache
 
 LOG = logging.getLogger(__name__)
@@ -664,6 +665,17 @@ def process_calcom_webhook_payload(db: Session, org_uuid: uuid.UUID, body: Dict[
         client = None
     if not client:
         return {"ok": True, "skipped": True, "reason": "no_matching_client"}
+
+    if trigger == "BOOKING_RESCHEDULED":
+        # A reschedule arrives under a new uid; move the existing row onto it so the upsert
+        # below updates it instead of inserting a duplicate and re-firing new-booking hooks.
+        adopt_rescheduled_checkin(
+            db,
+            org_id=org_uuid,
+            provider="calcom",
+            new_event_id=event_id,
+            old_event_id=calcom_predecessor_uid(payload),
+        )
 
     checkin, is_new = _upsert_check_in(
         db,

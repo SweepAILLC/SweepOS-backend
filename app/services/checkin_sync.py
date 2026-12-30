@@ -16,6 +16,11 @@ from app.models.oauth_token import OAuthToken, OAuthProvider
 from app.core.encryption import decrypt_token
 from app.services.calcom_auth import get_calcom_access_token_optional
 from app.services.calendar_booking_time import ensure_utc, format_calendly_api_time
+from app.services.calendar_reschedule import (
+    adopt_rescheduled_checkin,
+    calcom_predecessor_uid,
+    is_calcom_reschedule_predecessor,
+)
 from app.services.calcom_bookings_client import (
     extract_calcom_attendees,
     fetch_all_calcom_bookings,
@@ -589,7 +594,18 @@ def sync_calcom_bookings(
                         nested.rollback()
                         continue
 
+                adopt_rescheduled_checkin(
+                    db,
+                    org_id=org_id,
+                    provider="calcom",
+                    new_event_id=event_id,
+                    old_event_id=calcom_predecessor_uid(booking),
+                )
                 existing_checkin = _find_calcom_checkin(db, org_id, event_id, legacy_event_id)
+                if existing_checkin is None and is_calcom_reschedule_predecessor(booking):
+                    # The cancelled original of a reschedule; its row already moved to the new uid.
+                    nested.rollback()
+                    continue
                 if existing_checkin and existing_checkin.event_id != event_id:
                     existing_checkin.event_id = event_id
 
