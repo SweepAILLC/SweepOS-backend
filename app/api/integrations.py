@@ -3638,6 +3638,282 @@ def get_calendar_last_updated(
     return {"last_updated": latest.isoformat().replace("+00:00", "Z"), "last_updated_ms": ms}
 
 
+def _serialize_calendar_row(ci: ClientCheckIn, now: datetime) -> Dict[str, Any]:
+    """One calendar row as the Calendar tab and Home bookings read it."""
+    from app.services.checkin_sync import is_calendar_placeholder_email
+
+    client_name = None
+    attendee_email = ci.attendee_email
+    if ci.client:
+        if is_calendar_placeholder_email(ci.client.email):
+            client_name = (ci.attendee_name or ci.title or "Calendar event").strip() or "Calendar event"
+            attendee_email = None
+        else:
+            client_name = (
+                f"{ci.client.first_name or ''} {ci.client.last_name or ''}".strip() or ci.client.email
+            )
+    calcom_uid = _calcom_uid_from_raw(getattr(ci, "raw_event_data", None))
+    return {
+        "id": str(ci.id),
+        "provider": ci.provider,
+        "event_id": ci.event_id,
+        "event_uri": ci.event_uri,
+        "client_id": str(ci.client_id),
+        "client_name": client_name,
+        "title": ci.title,
+        "start_time": ci.start_time.isoformat() if ci.start_time else None,
+        "end_time": ci.end_time.isoformat() if ci.end_time else None,
+        "location": ci.location,
+        "meeting_url": ci.meeting_url,
+        "attendee_email": attendee_email,
+        "attendee_name": ci.attendee_name,
+        "completed": ci.completed,
+        "cancelled": ci.cancelled,
+        "no_show": getattr(ci, "no_show", False),
+        "is_sales_call": getattr(ci, "is_sales_call", False),
+        "sale_closed": getattr(ci, "sale_closed", None),
+        "display_status": _calendar_row_display_status(ci, now),
+        "calcom_uid": calcom_uid,
+        "color": getattr(ci, "color", None),
+    }
+
+
+# Colours a custom event may use; the frontend maps each key to its swatch.
+CALENDAR_EVENT_COLORS = frozenset({"purple", "blue", "teal", "green", "amber", "orange", "red", "pink", "gray"})
+
+
+def _clean_event_color(color: Optional[str]) -> Optional[str]:
+    if color is None or color == "":
+        return None
+    key = str(color).strip().lower()
+    if key not in CALENDAR_EVENT_COLORS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pick one of the calendar colours.")
+    return key
+
+
+# Longest range one request may ask for: a month view is at most 42 days.
+CALENDAR_EVENTS_MAX_DAYS = 62
+CALENDAR_EVENTS_MAX_ROWS = 2000
+
+
+@router.get("/calendar/events")
+def get_calendar_events(
+    start: str = Query(..., description="ISO datetime; rows ending on or after this instant."),
+    end: str = Query(..., description="ISO datetime; rows starting before this instant."),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Every booking that overlaps [start, end), for the Calendar tab's week, month and list views.
+
+    Reads `client_check_ins` (Cal.com, Calendly, GHL and manual) in one joined query, so the
+    tab, Home and the client drawer all show the same rows.
+    """
+    from datetime import timezone
+    from sqlalchemy.orm import joinedload
+    from app.services.calendar_booking_time import effective_end_sql_expression, parse_utc_instant
+
+    try:
+        start_dt = parse_utc_instant(start)
+        end_dt = parse_utc_instant(end)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="start and end must be ISO-8601 datetimes.",
+        )
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end must be after start.")
+    if end_dt - start_dt > timedelta(days=CALENDAR_EVENTS_MAX_DAYS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Range may span at most {CALENDAR_EVENTS_MAX_DAYS} days.",
+        )
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    rows = (
+        db.query(ClientCheckIn)
+        .options(joinedload(ClientCheckIn.client))
+        .filter(
+            ClientCheckIn.org_id == org_id,
+            ClientCheckIn.provider.in_(["calcom", "calendly", "ghl", "manual"]),
+            ClientCheckIn.start_time < end_dt,
+            effective_end_sql_expression() >= start_dt,
+        )
+        .order_by(ClientCheckIn.start_time.asc())
+        .limit(CALENDAR_EVENTS_MAX_ROWS + 1)
+        .all()
+    )
+    truncated = len(rows) > CALENDAR_EVENTS_MAX_ROWS
+    now = datetime.now(timezone.utc)
+    return {
+        "server_time": now.isoformat(),
+        "start": start_dt.isoformat(),
+        "end": end_dt.isoformat(),
+        "truncated": truncated,
+        "events": [_serialize_calendar_row(ci, now) for ci in rows[:CALENDAR_EVENTS_MAX_ROWS]],
+    }
+
+
+@router.post("/calendar/events")
+def create_calendar_event(
+    title: str = Body(..., embed=True),
+    start: str = Body(..., embed=True, description="ISO-8601 start."),
+    end: str = Body(..., embed=True, description="ISO-8601 end, after start."),
+    client_id: Optional[str] = Body(None, embed=True),
+    is_sales_call: bool = Body(False, embed=True),
+    color: Optional[str] = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Create a custom (manual) event from the Calendar tab.
+
+    With ``client_id`` it is that client's manual check-in; without one it is held by the
+    org's calendar placeholder client, the same holder synced events without an attendee use.
+    """
+    from app.api.clients.checkins import create_manual_check_in
+    from app.services.calendar_booking_time import parse_utc_instant
+    from app.services.checkin_sync import get_or_create_calendar_placeholder_client
+
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Give the event a title.")
+    if len(clean_title) > 255:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title is too long.")
+    try:
+        start_dt = parse_utc_instant(start)
+        end_dt = parse_utc_instant(end)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="start and end must be ISO-8601 datetimes.")
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="End time must be after the start time.")
+    if end_dt - start_dt > timedelta(days=1):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An event can last at most 24 hours.")
+    clean_color = _clean_event_color(color)
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    if client_id:
+        from app.services.checkin_sync import is_calendar_placeholder_email
+
+        try:
+            lead = (
+                db.query(Client)
+                .filter(Client.id == uuid.UUID(str(client_id)), Client.org_id == org_id)
+                .first()
+            )
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid client ID format")
+        if lead is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
+        if is_calendar_placeholder_email(lead.email):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pick a real lead, or leave the lead empty.")
+        holder_id = str(client_id)
+    else:
+        holder_id = str(get_or_create_calendar_placeholder_client(db, org_id).id)
+        db.commit()
+
+    created = create_manual_check_in(
+        client_id=holder_id,
+        title=clean_title,
+        start_time=start_dt.isoformat(),
+        end_time=end_dt.isoformat(),
+        completed=False,
+        cancelled=False,
+        no_show=False,
+        # A sales call needs a lead; without one the placeholder's pipeline card would move.
+        is_sales_call=bool(is_sales_call) and bool(client_id),
+        sale_closed=None,
+        db=db,
+        current_user=current_user,
+    )
+    row = (
+        db.query(ClientCheckIn)
+        .filter(ClientCheckIn.id == uuid.UUID(created["id"]), ClientCheckIn.org_id == org_id)
+        .first()
+    )
+    if row is not None and (clean_color or not client_id):
+        if not client_id:
+            # Not a meeting with the placeholder: keep its name off the event.
+            row.attendee_name = None
+            row.attendee_email = ""
+        row.color = clean_color
+        db.commit()
+        db.refresh(row)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
+@router.patch("/calendar/events/{check_in_id}/color")
+def set_calendar_event_color(
+    check_in_id: str,
+    color: Optional[str] = Body(None, embed=True, description="Palette key, or null for the default colours."),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Change a custom (manual) event's colour. Synced bookings keep their status colours."""
+    try:
+        row_id = uuid.UUID(check_in_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid event id.")
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    clean_color = _clean_event_color(color)
+    row = (
+        db.query(ClientCheckIn)
+        .filter(ClientCheckIn.id == row_id, ClientCheckIn.org_id == org_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+    if row.provider != "manual":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only events created in Sweep can have a colour.",
+        )
+    row.color = clean_color
+    db.commit()
+    db.refresh(row)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
+@router.post("/calendar/events/move")
+def move_calendar_event(
+    check_in_id: str = Body(..., embed=True),
+    start: str = Body(..., embed=True, description="New start, ISO-8601. The booking keeps its length."),
+    reason: Optional[str] = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Move a manual or Cal.com booking to a new start time (Calendar tab drag, client drawer).
+
+    Cal.com bookings are rescheduled in Cal.com, which emails the attendees; the client asks
+    the user to confirm before calling this for one.
+    """
+    from app.services.calcom_auth import get_calcom_access_token
+    from app.services.calendar_booking_time import parse_utc_instant
+    from app.services.calendar_move import CalendarMoveError, move_calendar_booking
+
+    try:
+        check_in_uuid = uuid.UUID(str(check_in_id))
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid booking id.")
+    try:
+        new_start = parse_utc_instant(start)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="start must be an ISO-8601 datetime.")
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    try:
+        row = move_calendar_booking(
+            db,
+            org_id=org_id,
+            check_in_id=check_in_uuid,
+            new_start=new_start,
+            access_token_getter=lambda: get_calcom_access_token(db, org_id, current_user.id),
+            reason=reason,
+        )
+    except CalendarMoveError as exc:
+        # Raised before anything is written, so there is nothing to roll back.
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
 @router.get("/calendar/synced-bookings")
 def get_calendar_synced_bookings(
     upcoming_limit: int = Query(100, ge=1, le=500),
@@ -3665,7 +3941,6 @@ def get_calendar_synced_bookings(
     from sqlalchemy.orm import joinedload
     from datetime import timezone
     from app.services.calendar_booking_time import effective_end_sql_expression, parse_utc_instant
-    from app.services.checkin_sync import is_calendar_placeholder_email
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
     now = datetime.now(timezone.utc)
@@ -3719,45 +3994,10 @@ def get_calendar_synced_bookings(
             )
     past_rows = past_q.order_by(ClientCheckIn.start_time.desc()).limit(past_limit).all()
 
-    def serialize(ci: ClientCheckIn) -> Dict[str, Any]:
-        client_name = None
-        attendee_email = ci.attendee_email
-        if ci.client:
-            if is_calendar_placeholder_email(ci.client.email):
-                client_name = (ci.attendee_name or ci.title or "Calendar event").strip() or "Calendar event"
-                attendee_email = None
-            else:
-                client_name = (
-                    f"{ci.client.first_name or ''} {ci.client.last_name or ''}".strip() or ci.client.email
-                )
-        calcom_uid = _calcom_uid_from_raw(getattr(ci, "raw_event_data", None))
-        return {
-            "id": str(ci.id),
-            "provider": ci.provider,
-            "event_id": ci.event_id,
-            "event_uri": ci.event_uri,
-            "client_id": str(ci.client_id),
-            "client_name": client_name,
-            "title": ci.title,
-            "start_time": ci.start_time.isoformat() if ci.start_time else None,
-            "end_time": ci.end_time.isoformat() if ci.end_time else None,
-            "location": ci.location,
-            "meeting_url": ci.meeting_url,
-            "attendee_email": attendee_email,
-            "attendee_name": ci.attendee_name,
-            "completed": ci.completed,
-            "cancelled": ci.cancelled,
-            "no_show": getattr(ci, "no_show", False),
-            "is_sales_call": getattr(ci, "is_sales_call", False),
-            "sale_closed": getattr(ci, "sale_closed", None),
-            "display_status": _calendar_row_display_status(ci, now),
-            "calcom_uid": calcom_uid,
-        }
-
     return {
         "server_time": now.isoformat(),
-        "upcoming": [serialize(ci) for ci in upcoming_rows],
-        "past": [serialize(ci) for ci in past_rows],
+        "upcoming": [_serialize_calendar_row(ci, now) for ci in upcoming_rows],
+        "past": [_serialize_calendar_row(ci, now) for ci in past_rows],
     }
 
 

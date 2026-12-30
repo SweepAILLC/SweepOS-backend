@@ -217,7 +217,10 @@ def _parse_states(raw: Any) -> Optional[List[LifecycleState]]:
 def _collect_contacts(
     db: Session, org_id: uuid.UUID, states: Optional[List[LifecycleState]]
 ) -> Dict[str, Any]:
-    query = db.query(Client).filter(Client.org_id == org_id)
+    from app.services.checkin_sync import not_calendar_placeholder
+
+    # The calendar placeholder is an internal holder, never a contact to send to Brevo.
+    query = db.query(Client).filter(Client.org_id == org_id, not_calendar_placeholder())
     if states:
         query = query.filter(lifecycle_state_in(*states))
     clients = query.order_by(Client.created_at.asc()).limit(MAX_CLIENTS + 1).all()

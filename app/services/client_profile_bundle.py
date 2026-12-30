@@ -337,7 +337,9 @@ def _filtered_clients_query(
     source_channel: Optional[str] = None,
     funnel_id: Optional[uuid.UUID] = None,
 ):
-    q = db.query(Client).filter(Client.org_id == org_id)
+    from app.services.checkin_sync import not_calendar_placeholder
+
+    q = db.query(Client).filter(Client.org_id == org_id, not_calendar_placeholder())
     if lifecycle_state:
         q = q.filter(Client.lifecycle_state == lifecycle_state)
     if source_channel:

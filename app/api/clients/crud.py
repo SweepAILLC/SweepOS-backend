@@ -87,7 +87,9 @@ def list_clients(
         org_id = scope_org_id(current_user)
 
         # CRITICAL: Filter by org_id for multi-tenant isolation (use selected org from token)
-        query = db.query(Client).filter(Client.org_id == org_id)
+        from app.services.checkin_sync import not_calendar_placeholder
+
+        query = db.query(Client).filter(Client.org_id == org_id, not_calendar_placeholder())
         if lifecycle_state:
             query = query.filter(Client.lifecycle_state == lifecycle_state)
         # Order by most recently updated/created and cap result size to keep response fast

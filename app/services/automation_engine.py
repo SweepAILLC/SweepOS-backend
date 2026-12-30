@@ -20,7 +20,7 @@ import hashlib
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy import and_, func, or_, text
@@ -1010,6 +1010,71 @@ def on_booking_created_pre_sale(
         payload=payload,
         meeting_start=start_naive,
     )
+
+
+PENDING_JOB_STATES = (JobState.SCHEDULED.value, JobState.AWAITING_APPROVAL.value)
+
+
+def retarget_booking_jobs(
+    db: Session,
+    *,
+    org_id: uuid.UUID,
+    client_id: Optional[uuid.UUID],
+    provider: str,
+    old_external_id: str,
+    new_external_id: str,
+    new_start: Optional[datetime],
+) -> int:
+    """Point pending post-booking jobs at a rescheduled booking and re-time the reminders.
+
+    A reschedule keeps the booking's row (and its idempotency keys), so no new jobs are
+    queued; the ones already pending must follow the new uid and, for ``before_meeting``
+    steps, the new start. A reminder whose new time has passed is sent now, the same rule
+    as at enqueue; when the meeting itself has passed it is skipped. Does not commit.
+    Returns the number of jobs changed.
+    """
+    if not client_id or not old_external_id or old_external_id == new_external_id:
+        return 0
+    provider = str(provider).lower()
+    jobs = (
+        db.query(AutomationEmailJob)
+        .filter(
+            AutomationEmailJob.org_id == org_id,
+            AutomationEmailJob.client_id == client_id,
+            AutomationEmailJob.state.in_(PENDING_JOB_STATES),
+        )
+        .all()
+    )
+    start = None
+    if new_start is not None:
+        start = new_start.astimezone(timezone.utc).replace(tzinfo=None) if new_start.tzinfo else new_start
+    now = _now()
+    changed = 0
+    for job in jobs:
+        payload = dict(job.payload_json or {})
+        if str(payload.get("provider") or "").lower() != provider:
+            continue
+        if str(payload.get("external_booking_id") or "") != old_external_id:
+            continue
+        payload["external_booking_id"] = new_external_id
+        if start is not None:
+            payload["start_time"] = start.isoformat()
+            if payload.get("schedule_mode") == ScheduleMode.BEFORE_MEETING.value:
+                rule = db.query(AutomationRule).filter(AutomationRule.id == job.rule_id).first()
+                delay = max(0, int(getattr(rule, "delay_seconds", 0) or 0))
+                if start <= now:
+                    job.state = JobState.SKIPPED.value
+                else:
+                    job.scheduled_at = max(now, start - timedelta(seconds=delay))
+        job.payload_json = payload
+        job.updated_at = now
+        changed += 1
+    if changed:
+        LOG.info(
+            "automation: retargeted %d pending job(s) for org=%s client=%s after %s reschedule",
+            changed, org_id, client_id, provider,
+        )
+    return changed
 
 
 def on_lifecycle_entered_offboarding(
