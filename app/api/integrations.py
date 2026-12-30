@@ -3674,7 +3674,21 @@ def _serialize_calendar_row(ci: ClientCheckIn, now: datetime) -> Dict[str, Any]:
         "sale_closed": getattr(ci, "sale_closed", None),
         "display_status": _calendar_row_display_status(ci, now),
         "calcom_uid": calcom_uid,
+        "color": getattr(ci, "color", None),
     }
+
+
+# Colours a custom event may use; the frontend maps each key to its swatch.
+CALENDAR_EVENT_COLORS = frozenset({"purple", "blue", "teal", "green", "amber", "orange", "red", "pink", "gray"})
+
+
+def _clean_event_color(color: Optional[str]) -> Optional[str]:
+    if color is None or color == "":
+        return None
+    key = str(color).strip().lower()
+    if key not in CALENDAR_EVENT_COLORS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pick one of the calendar colours.")
+    return key
 
 
 # Longest range one request may ask for: a month view is at most 42 days.
@@ -3746,6 +3760,7 @@ def create_calendar_event(
     end: str = Body(..., embed=True, description="ISO-8601 end, after start."),
     client_id: Optional[str] = Body(None, embed=True),
     is_sales_call: bool = Body(False, embed=True),
+    color: Optional[str] = Body(None, embed=True),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -3772,6 +3787,7 @@ def create_calendar_event(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="End time must be after the start time.")
     if end_dt - start_dt > timedelta(days=1):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An event can last at most 24 hours.")
+    clean_color = _clean_event_color(color)
 
     org_id = getattr(current_user, "selected_org_id", current_user.org_id)
     if client_id:
@@ -3799,12 +3815,46 @@ def create_calendar_event(
         .filter(ClientCheckIn.id == uuid.UUID(created["id"]), ClientCheckIn.org_id == org_id)
         .first()
     )
-    if not client_id and row is not None:
-        # Not a meeting with the placeholder: keep its name off the event.
-        row.attendee_name = None
-        row.attendee_email = ""
+    if row is not None and (clean_color or not client_id):
+        if not client_id:
+            # Not a meeting with the placeholder: keep its name off the event.
+            row.attendee_name = None
+            row.attendee_email = ""
+        row.color = clean_color
         db.commit()
         db.refresh(row)
+    return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
+
+
+@router.patch("/calendar/events/{check_in_id}/color")
+def set_calendar_event_color(
+    check_in_id: str,
+    color: Optional[str] = Body(None, embed=True, description="Palette key, or null for the default colours."),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Change a custom (manual) event's colour. Synced bookings keep their status colours."""
+    try:
+        row_id = uuid.UUID(check_in_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid event id.")
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    clean_color = _clean_event_color(color)
+    row = (
+        db.query(ClientCheckIn)
+        .filter(ClientCheckIn.id == row_id, ClientCheckIn.org_id == org_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+    if row.provider != "manual":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only events created in Sweep can have a colour.",
+        )
+    row.color = clean_color
+    db.commit()
+    db.refresh(row)
     return {"event": _serialize_calendar_row(row, datetime.now(timezone.utc))}
 
 

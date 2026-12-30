@@ -312,3 +312,27 @@ def test_create_event_rejects_bad_input_and_other_orgs_clients(db):
     assert _create(client, end=(NEW + timedelta(days=2)).isoformat()).status_code == 400
     assert _create(client, start="soon").status_code == 400
     assert _create(client, client_id=str(foreign.id)).status_code == 404
+
+
+@pg
+def test_event_colour_on_create_and_change(db):
+    from app.models.client_checkin import ClientCheckIn
+
+    org = _org(db)
+    client = _app(db, org)
+    resp = _create(client, color="Teal")
+    assert resp.status_code == 200, resp.text
+    event = resp.json()["event"]
+    assert event["color"] == "teal"
+    assert _create(client, color="#ff0000").status_code == 400
+
+    url = f"/integrations/calendar/events/{event['id']}/color"
+    assert client.patch(url, json={"color": "red"}).json()["event"]["color"] == "red"
+    assert client.patch(url, json={"color": None}).json()["event"]["color"] is None
+    assert client.patch(url, json={"color": "neon"}).status_code == 400
+
+    other = _app(db, _org(db))
+    assert other.patch(url, json={"color": "red"}).status_code == 404
+    synced = _checkin(db, org, provider="calcom")
+    assert client.patch(f"/integrations/calendar/events/{synced.id}/color", json={"color": "red"}).status_code == 400
+    assert db.query(ClientCheckIn).filter(ClientCheckIn.id == synced.id).one().color is None

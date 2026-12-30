@@ -54,6 +54,8 @@ class ClientCheckIn(Base):
     sale_closed_at = Column(DateTime(timezone=True), nullable=True)
     
     # Metadata
+    # Palette key chosen for a custom event ("blue", "green", ...); None = default colours.
+    color = Column(String(16), nullable=True)
     raw_event_data = Column(Text, nullable=True)  # JSON string of full event data for reference
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
