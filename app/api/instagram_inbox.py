@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -20,6 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel
 from sqlalchemy import Text, and_, cast, func, or_, select, true
 from sqlalchemy.dialects.postgresql import array
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import get_current_user, get_db
@@ -34,6 +36,8 @@ from app.services import instagram_dm_pipeline as pipeline
 from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
 from app.services import instagram_dm_assignment as assignment
+from app.services import instagram_dm_link as linking
+from app.services.client_merge_service import lost_to_another_change
 from app.services.org_user_context import user_can_manage_org_integrations
 
 logger = logging.getLogger(__name__)
@@ -94,6 +98,8 @@ class ThreadSummary(BaseModel):
     reply_window: str = "closed"
     stage: Optional[str] = None
     client_id: Optional[str] = None
+    # Name on the linked pipeline card.
+    client_name: Optional[str] = None
     tags: List[str] = []
     # The lead wrote last and nobody has opened the thread since.
     unread: bool = False
@@ -179,7 +185,7 @@ def _summary(
     last_event: Optional[InstagramDmEvent],
     count: int,
     now: datetime,
-    client_state: object = None,
+    card: Optional[Client] = None,
 ) -> ThreadSummary:
     last_inbound = _aware(conv.last_inbound_at)
     closes = last_inbound + REPLY_WINDOW if last_inbound else None
@@ -202,8 +208,13 @@ def _summary(
         window_open=bool(closes and closes > now),
         window_closes_at=closes,
         reply_window=instagram_dm_send.window_state(last_inbound, now),
-        stage=pipeline.stage_for_state(client_state) if conv.client_id else None,
+        stage=pipeline.stage_for_state(card.lifecycle_state) if card is not None else None,
         client_id=str(conv.client_id) if conv.client_id else None,
+        client_name=(
+            linking.display_name(card.first_name, card.last_name, card.email, card.instagram)
+            if card is not None
+            else None
+        ),
         tags=list(conv.tags or []),
         assignee_user_id=str(conv.assigned_rep_user_id) if conv.assigned_rep_user_id else None,
     )
@@ -261,14 +272,45 @@ def _get_event(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID, message_id:
     return event
 
 
-def _client_state(db: Session, org_id: uuid.UUID, conv: InstagramConversation):
+# What a thread shows of its pipeline card.
+_CARD_COLUMNS = (Client.lifecycle_state, Client.first_name, Client.last_name, Client.email, Client.instagram)
+
+
+def _card(db: Session, org_id: uuid.UUID, conv: InstagramConversation):
     if not conv.client_id:
         return None
+    return db.query(*_CARD_COLUMNS).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+
+
+def _threads_query(db: Session, org_id: uuid.UUID):
+    """The org's threads, each with its newest event and its card."""
+    last = _last_event_lateral()
     return (
-        db.query(Client.lifecycle_state)
-        .filter(Client.id == conv.client_id, Client.org_id == org_id)
-        .scalar()
+        db.query(InstagramConversation, InstagramDmEvent, Client.id, *_CARD_COLUMNS)
+        .select_from(InstagramConversation)
+        .outerjoin(last, true())
+        .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
+        .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == org_id))
+        .filter(InstagramConversation.org_id == org_id)
+        # A thread holding only a tombstone (a delete that beat its message) has no times yet.
+        .filter(InstagramConversation.last_message_at.isnot(None))
     )
+
+
+def _summaries(db: Session, org_id: uuid.UUID, rows) -> List[ThreadSummary]:
+    """Summaries for one page of _threads_query rows (two grouped queries, however many rows)."""
+    now = datetime.now(timezone.utc)
+    ids = [row[0].id for row in rows]
+    counts = _message_counts(db, org_id, ids)
+    ready = _pitch_ready_ids(db, org_id, ids)
+    items = []
+    for row in rows:
+        conv = row[0]
+        item = _summary(conv, row[1], counts.get(conv.id, 0), now, row if row[2] is not None else None)
+        # Not-a-lead and closed threads never show "Ready to pitch" (the copilot is off).
+        item.pitch_ready = conv.id in ready and item.is_lead and item.stage != "closed"
+        items.append(item)
+    return items
 
 
 def _last_event_lateral():
@@ -355,19 +397,7 @@ def list_threads(
         )
     assignee_id = _parse_assignee(assignee, current_user)
     org_id = _org_id(current_user)
-    now = datetime.now(timezone.utc)
-    last = _last_event_lateral()
-
-    query = (
-        db.query(InstagramConversation, InstagramDmEvent, Client.lifecycle_state)
-        .select_from(InstagramConversation)
-        .outerjoin(last, true())
-        .outerjoin(InstagramDmEvent, InstagramDmEvent.id == last.c.event_id)
-        .outerjoin(Client, and_(Client.id == InstagramConversation.client_id, Client.org_id == org_id))
-        .filter(InstagramConversation.org_id == org_id)
-        # A thread holding only a tombstone (a delete that beat its message) has no times yet.
-        .filter(InstagramConversation.last_message_at.isnot(None))
-    )
+    query = _threads_query(db, org_id)
     if filter == "not_leads":
         query = query.filter(InstagramConversation.is_lead.is_(False))
     elif filter != "all":
@@ -411,13 +441,7 @@ def list_threads(
         .limit(limit)
         .all()
     )
-    counts = _message_counts(db, org_id, [conv.id for conv, _, _ in rows])
-    items = [_summary(conv, ev, counts.get(conv.id, 0), now, state) for conv, ev, state in rows]
-    ready = _pitch_ready_ids(db, org_id, [conv.id for conv, _, _ in rows])
-    for item in items:
-        # Not-a-lead and closed threads never show "Ready to pitch" (the copilot is off).
-        item.pitch_ready = uuid.UUID(item.id) in ready and item.is_lead and item.stage != "closed"
-    return ThreadListResponse(items=items, total=total, limit=limit, offset=offset)
+    return ThreadListResponse(items=_summaries(db, org_id, rows), total=total, limit=limit, offset=offset)
 
 
 def _background_session() -> Session:
@@ -492,7 +516,7 @@ def get_thread(
     )
     now = datetime.now(timezone.utc)
     return ThreadDetailResponse(
-        thread=_summary(conv, latest, int(count), now, _client_state(db, org_id, conv)),
+        thread=_summary(conv, latest, int(count), now, _card(db, org_id, conv)),
         messages=[_message(e) for e in events],
         has_more=has_more,
         attribution=_attribution(db, org_id, conv),
@@ -650,6 +674,21 @@ def send_message(
     return _message(event)
 
 
+@contextmanager
+def _card_conflicts(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID):
+    """Turn a change that lost to another change on the same card into a 409."""
+    try:
+        yield
+    except linking.LinkError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except DBAPIError as e:
+        if not lost_to_another_change(e):
+            raise
+        db.rollback()
+        logger.exception("instagram_dm card change: conflict org=%s thread=%s", org_id, thread_id)
+        raise HTTPException(status_code=409, detail="Could not save this change. Nothing was changed. Try again.")
+
+
 @router.put("/threads/{thread_id}/stage", response_model=ThreadSummary)
 def set_thread_stage(
     thread_id: uuid.UUID,
@@ -661,11 +700,12 @@ def set_thread_stage(
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     try:
-        client = pipeline.set_stage(db, org_id, conv, body.stage)
+        with _card_conflicts(db, org_id, thread_id):
+            pipeline.set_stage(db, org_id, conv, body.stage)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     db.refresh(conv)
-    return _summary(conv, None, 0, datetime.now(timezone.utc), client.lifecycle_state)
+    return _summary(conv, None, 0, datetime.now(timezone.utc), _card(db, org_id, conv))
 
 
 class AssigneeRequest(BaseModel):
@@ -685,14 +725,15 @@ def set_thread_assignee(
     conv = _get_conv(db, org_id, thread_id)
     actor_id = current_user.id if isinstance(current_user.id, uuid.UUID) else uuid.UUID(str(current_user.id))
     try:
-        assignment.assign(
-            db,
-            org_id,
-            conv,
-            body.user_id,
-            actor_id=actor_id,
-            is_admin=user_can_manage_org_integrations(current_user, db),
-        )
+        with _card_conflicts(db, org_id, thread_id):
+            assignment.assign(
+                db,
+                org_id,
+                conv,
+                body.user_id,
+                actor_id=actor_id,
+                is_admin=user_can_manage_org_integrations(current_user, db),
+            )
     except assignment.AssignmentError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
     db.refresh(conv)
@@ -744,12 +785,140 @@ def set_thread_lead(
     from stats and automatic KPIs; a card with payments, calls or a client is only unlinked."""
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
-    change = pipeline.set_lead(db, org_id, conv, body.is_lead)
+    with _card_conflicts(db, org_id, thread_id):
+        change = pipeline.set_lead(db, org_id, conv, body.is_lead)
     db.refresh(conv)
     return LeadResponse(
         thread=_thread_summary(db, org_id, conv),
         card_removed=change.card_removed,
         card_kept_reason=change.card_kept_reason,
+    )
+
+
+class LinkCandidate(BaseModel):
+    id: str
+    name: str
+    email: Optional[str] = None
+    instagram: Optional[str] = None
+    lifecycle_state: str
+    # Why it is suggested: the same "instagram" handle, or an "email" or "name" like the handle.
+    match: Optional[str] = None
+
+
+class LinkRequest(BaseModel):
+    # The lead or client to put the conversation on; null takes it off its card.
+    client_id: Optional[uuid.UUID] = None
+    # The card the conversation is on now, to fold into client_id and delete. Refused with 409
+    # when the conversation has since moved, so only the card the person confirmed is removed.
+    merge_card_id: Optional[uuid.UUID] = None
+
+
+class LinkResponse(BaseModel):
+    thread: ThreadSummary
+    cards_merged: bool = False
+
+
+class ClientThreadsResponse(BaseModel):
+    linked: List[ThreadSummary]
+    # The card has more conversations than are listed.
+    more_linked: bool = False
+    # Conversations that look like this person, offered while none is linked.
+    suggestions: List[ThreadSummary]
+    # The org has Instagram conversations at all.
+    has_conversations: bool
+
+
+# A person rarely has more than one conversation; past this, the newest are listed.
+MAX_CLIENT_THREADS = 20
+MAX_THREAD_SUGGESTIONS = 5
+
+
+@router.get("/threads/{thread_id}/link-candidates", response_model=List[LinkCandidate])
+def link_candidates(
+    thread_id: uuid.UUID,
+    q: Optional[str] = Query(None, max_length=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Leads and clients to link this conversation to: likely matches, or a search with q."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    return [
+        LinkCandidate(
+            id=str(c.id),
+            name=linking.display_name(c.first_name, c.last_name, c.email, c.instagram),
+            email=c.email,
+            instagram=c.instagram,
+            lifecycle_state=getattr(c.lifecycle_state, "value", str(c.lifecycle_state)),
+            match=match,
+        )
+        for c, match in linking.find_clients(db, org_id, conv, q or "")
+    ]
+
+
+@router.put("/threads/{thread_id}/client", response_model=LinkResponse)
+def set_thread_client(
+    thread_id: uuid.UUID,
+    body: LinkRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Link the conversation to an existing lead or client, or unlink it with null."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    merged = False
+    with _card_conflicts(db, org_id, thread_id):
+        if body.client_id is None:
+            linking.unlink(db, org_id, conv)
+        else:
+            merged = linking.link(db, org_id, conv, body.client_id, merge_card_id=body.merge_card_id)
+    db.refresh(conv)
+    return LinkResponse(thread=_thread_summary(db, org_id, conv), cards_merged=merged)
+
+
+@router.get("/clients/{client_id}/threads", response_model=ClientThreadsResponse)
+def client_threads(
+    client_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The conversations on one pipeline card, or ones that look like theirs when it has none."""
+    org_id = _org_id(current_user)
+    client = db.query(Client).filter(Client.id == client_id, Client.org_id == org_id).first()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+    newest = InstagramConversation.last_message_at.desc()
+    rows = (
+        _threads_query(db, org_id)
+        .filter(InstagramConversation.client_id == client.id)
+        .order_by(newest, InstagramConversation.id)
+        .limit(MAX_CLIENT_THREADS + 1)
+        .all()
+    )
+    if rows:
+        return ClientThreadsResponse(
+            linked=_summaries(db, org_id, rows[:MAX_CLIENT_THREADS]),
+            more_linked=len(rows) > MAX_CLIENT_THREADS,
+            suggestions=[],
+            has_conversations=True,
+        )
+    alike = linking.threads_like_client(client)
+    suggested = []
+    if alike is not None:
+        condition, rank = alike
+        suggested = (
+            _threads_query(db, org_id)
+            .filter(condition)
+            .order_by(rank, newest, InstagramConversation.id)
+            .limit(MAX_THREAD_SUGGESTIONS)
+            .all()
+        )
+    has_any = (
+        bool(suggested)
+        or db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).first() is not None
+    )
+    return ClientThreadsResponse(
+        linked=[], suggestions=_summaries(db, org_id, suggested), has_conversations=has_any
     )
 
 
@@ -766,7 +935,7 @@ def _thread_summary(db: Session, org_id: uuid.UUID, conv: InstagramConversation)
         .scalar()
         or 0
     )
-    return _summary(conv, last, int(count), datetime.now(timezone.utc), _client_state(db, org_id, conv))
+    return _summary(conv, last, int(count), datetime.now(timezone.utc), _card(db, org_id, conv))
 
 
 class RefreshResponse(BaseModel):

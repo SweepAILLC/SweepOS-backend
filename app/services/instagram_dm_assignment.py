@@ -91,6 +91,10 @@ def assign(
     actor_id: uuid.UUID,
     is_admin: bool,
 ) -> InstagramConversation:
+    from app.services.instagram_dm_link import lock_cards, record_credit
+
+    # Held first, so permission and credit are judged on the owner and card as they are now.
+    client = lock_cards(db, org_id, conv).get(conv.client_id)
     check_permission(
         current_owner=conv.assigned_rep_user_id, target=target, actor_id=actor_id, is_admin=is_admin
     )
@@ -98,10 +102,9 @@ def assign(
         raise AssignmentError(422, "That person is not a member of this organization.")
     prev = conv.assigned_rep_user_id
     conv.assigned_rep_user_id = target
-    if conv.client_id:
-        client = db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
-        if client is not None:
-            sync_setter(client, target)
+    credited = client.setter_user_id if client is not None else None
+    if client is not None and sync_setter(client, target):
+        record_credit(client, conv, credited)
     db.commit()
     logger.info("instagram_dm assign org=%s thread=%s %s -> %s", org_id, conv.id, prev, target)
     return conv

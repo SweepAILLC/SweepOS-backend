@@ -13,7 +13,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import and_, desc, func, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.concurrency import run_in_threadpool
@@ -70,11 +70,10 @@ from app.services.client_automation import (
 from app.services.health_score_cache_service import invalidate_health_score_cache
 from app.services.call_insight_service import (
     on_client_became_dead,
-    reconcile_call_insights_for_client_merge,
-    refresh_insight_summary_from_latest_stored_insight,
     refresh_latest_call_insight_background,
 )
 from app.services.client_delete_service import purge_client_dependencies
+from app.services.client_merge_service import after_merge, lost_to_another_change, merge_into
 
 def list_clients(
     lifecycle_state: Optional[LifecycleState] = Query(None),
@@ -349,6 +348,8 @@ def update_client(
             except (TypeError, ValueError):
                 contract_delta_usd = None
         if "meta" in update_data:
+            # The browser sends back the whole meta it loaded. Link records in it are ignored
+            # (see _keep_link_records).
             client.meta = update_data.pop("meta")
             flag_modified(client, "meta")
 
@@ -512,157 +513,32 @@ def merge_clients(
     if len(body.client_ids) < 2:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least 2 client IDs required to merge")
 
-    # Load all clients, same org only
-    clients = db.query(Client).filter(
-        Client.id.in_(body.client_ids),
-        Client.org_id == org_id,
-    ).order_by(Client.created_at.asc()).all()
-
-    if len(clients) < 2:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Fewer than 2 clients found for the given IDs in this organization",
-        )
-
-    keep = clients[0]
-    to_remove = clients[1:]
-    keep_id = keep.id
-    remove_ids = [c.id for c in to_remove]
-
-    # Merge fields into keep (prefer non-empty / best value)
-    state_priority = {
-        LifecycleState.ACTIVE: 7,
-        LifecycleState.OFFBOARDING: 6,
-        LifecycleState.BOOKED: 5,
-        LifecycleState.NO_SHOW: 4,
-        LifecycleState.NO_CLOSE: 4,
-        LifecycleState.ENGAGED: 3,
-        LifecycleState.COLD_LEAD: 2,
-        LifecycleState.DEAD: 1,
-    }
-    best_state = keep
-    for c in to_remove:
-        if state_priority.get(c.lifecycle_state, 0) > state_priority.get(best_state.lifecycle_state, 0):
-            best_state = c
-    keep.lifecycle_state = best_state.lifecycle_state
-
-    for c in to_remove:
-        if c.first_name and (not keep.first_name or not keep.first_name.strip()):
-            keep.first_name = c.first_name
-        if c.last_name and (not keep.last_name or not keep.last_name.strip()):
-            keep.last_name = c.last_name
-        if c.phone and (not keep.phone or not keep.phone.strip()):
-            keep.phone = c.phone
-        if c.instagram and (not keep.instagram or not keep.instagram.strip()):
-            keep.instagram = c.instagram
-        if c.dialed_at and (keep.dialed_at is None or c.dialed_at < keep.dialed_at):
-            keep.dialed_at = c.dialed_at
-        if c.stripe_customer_id and (not keep.stripe_customer_id or not keep.stripe_customer_id.strip()):
-            keep.stripe_customer_id = c.stripe_customer_id
-        keep.estimated_mrr = max((keep.estimated_mrr or 0), (c.estimated_mrr or 0))
-        keep.lifetime_revenue_cents = max((keep.lifetime_revenue_cents or 0), (c.lifetime_revenue_cents or 0))
-        if c.notes and c.notes.strip():
-            keep.notes = (keep.notes or "").rstrip() + "\n" + c.notes.strip() if keep.notes else c.notes.strip()
-    # Merge emails: collect all emails from keep + to_remove, dedupe, set primary and emails list
-    all_emails_set = keep.get_all_emails_normalized()
-    for c in to_remove:
-        all_emails_set |= c.get_all_emails_normalized()
-    if all_emails_set:
-        emails_list = sorted(all_emails_set)
-        keep.email = emails_list[0] if emails_list else keep.email
-        keep.emails = emails_list[1:] if len(emails_list) > 1 else (keep.emails or [])
-    # Program: prefer client with highest progress among keep + to_remove
-    all_for_program = [keep] + to_remove
-    best_program = max(all_for_program, key=lambda x: (x.program_progress_percent or 0))
-    if best_program.program_progress_percent is not None:
-        keep.program_start_date = best_program.program_start_date
-        keep.program_duration_days = best_program.program_duration_days
-        keep.program_end_date = best_program.program_end_date
-        keep.program_progress_percent = best_program.program_progress_percent
-
-    merge_client_meta_from_duplicates(keep, to_remove)
-    reconcile_call_insights_for_client_merge(db, org_id, keep_id, remove_ids)
-
-    # Reassign related records from to_remove to keep
-    from app.models.stripe_subscription import StripeSubscription
-    from app.models.event import Event
-    from app.models.funnel import Funnel
-    from app.models.recommendation import Recommendation
-
-    for rid in remove_ids:
-        db.query(StripePayment).filter(
-            StripePayment.client_id == rid,
-            StripePayment.org_id == org_id,
-        ).update({StripePayment.client_id: keep_id}, synchronize_session=False)
-        db.query(StripeSubscription).filter(
-            StripeSubscription.client_id == rid,
-            StripeSubscription.org_id == org_id,
-        ).update({StripeSubscription.client_id: keep_id}, synchronize_session=False)
-        db.query(Event).filter(
-            Event.client_id == rid,
-            Event.org_id == org_id,
-        ).update({Event.client_id: keep_id}, synchronize_session=False)
-        db.query(Funnel).filter(
-            Funnel.client_id == rid,
-            Funnel.org_id == org_id,
-        ).update({Funnel.client_id: keep_id}, synchronize_session=False)
-        db.query(Recommendation).filter(
-            Recommendation.client_id == rid,
-            Recommendation.org_id == org_id,
-        ).update({Recommendation.client_id: keep_id}, synchronize_session=False)
-        db.query(ManualPayment).filter(
-            ManualPayment.client_id == rid,
-            ManualPayment.org_id == org_id,
-        ).update({ManualPayment.client_id: keep_id}, synchronize_session=False)
-        db.query(WhopPayment).filter(
-            WhopPayment.client_id == rid,
-            WhopPayment.org_id == org_id,
-        ).update({WhopPayment.client_id: keep_id}, synchronize_session=False)
-        db.query(ClientCheckIn).filter(
-            ClientCheckIn.client_id == rid,
-            ClientCheckIn.org_id == org_id,
-        ).update({ClientCheckIn.client_id: keep_id}, synchronize_session=False)
-        db.query(StripeTreasuryTransaction).filter(
-            StripeTreasuryTransaction.client_id == rid,
-            StripeTreasuryTransaction.org_id == org_id,
-        ).update({StripeTreasuryTransaction.client_id: keep_id}, synchronize_session=False)
-        try:
-            from app.models.fathom_call_record import FathomCallRecord
-
-            db.query(FathomCallRecord).filter(
-                FathomCallRecord.client_id == rid,
-                FathomCallRecord.org_id == org_id,
-            ).update({FathomCallRecord.client_id: keep_id}, synchronize_session=False)
-        except Exception:
-            pass
-
-    for rid in remove_ids:
-        purge_client_dependencies(db, org_id, rid)
-
-    db.query(Client).filter(
-        Client.id.in_(remove_ids),
-        Client.org_id == org_id,
-    ).delete(synchronize_session=False)
-
-    refresh_insight_summary_from_latest_stored_insight(db, org_id, keep_id)
     try:
+        # Same org only. Locked in id order, like linking a conversation, so the two take turns.
+        clients = db.query(Client).filter(
+            Client.id.in_(body.client_ids),
+            Client.org_id == org_id,
+        ).order_by(Client.id).populate_existing().with_for_update().all()
+        clients.sort(key=lambda c: (c.created_at is None, c.created_at))
+        if len(clients) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Fewer than 2 clients found for the given IDs in this organization",
+            )
+        keep = clients[0]
+        merge_into(db, org_id, keep, clients[1:])
         db.commit()
         db.refresh(keep)
-    except IntegrityError as e:
+    except DBAPIError as e:
+        if not lost_to_another_change(e):
+            raise
         db.rollback()
-        LOG.exception("merge_clients integrity error org=%s keep=%s remove=%s", org_id, keep_id, remove_ids)
+        LOG.exception("merge_clients conflict org=%s ids=%s", org_id, body.client_ids)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Could not merge clients due to conflicting related records. Try again or contact support.",
         ) from e
-
-    invalidate_health_score_cache(db, keep_id, org_id, do_commit=True)
-    try:
-        from app.services.fathom_client_link import relink_fathom_for_client_and_queue
-
-        relink_fathom_for_client_and_queue(db, org_id, keep)
-    except Exception:
-        LOG.exception("merge_clients fathom relink failed org=%s client=%s", org_id, keep_id)
+    after_merge(db, org_id, keep)
     return ClientSchema.model_validate(keep, from_attributes=True)
 
 
