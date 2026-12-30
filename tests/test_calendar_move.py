@@ -79,7 +79,10 @@ def _app(db, org):
     from app.db.session import get_db
 
     app = FastAPI()
+    from app.api.clients import checkins as checkins_api
+
     app.include_router(api.router, prefix="/integrations")
+    app.include_router(checkins_api.router, prefix="/clients")
     user = SimpleNamespace(id=uuid.uuid4(), org_id=org.id, selected_org_id=org.id)
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_current_user] = lambda: user
@@ -336,3 +339,24 @@ def test_event_colour_on_create_and_change(db):
     synced = _checkin(db, org, provider="calcom")
     assert client.patch(f"/integrations/calendar/events/{synced.id}/color", json={"color": "red"}).status_code == 400
     assert db.query(ClientCheckIn).filter(ClientCheckIn.id == synced.id).one().color is None
+
+
+@pg
+def test_check_in_detail_carries_calcom_time_zones_and_colour(db):
+    import json
+
+    org = _org(db)
+    client = _app(db, org)
+    booking = _checkin(db, org, provider="calcom")
+    booking.raw_event_data = json.dumps(
+        {"uid": "abc", "attendees": [{"email": "a@example.com", "timeZone": "Europe/London"}], "hosts": [{"timeZone": "America/New_York"}]}
+    )
+    db.flush()
+    body = client.get(f"/clients/check-ins/{booking.id}").json()
+    assert body["attendee_time_zone"] == "Europe/London"
+    assert body["host_time_zone"] == "America/New_York"
+    assert body["color"] is None
+
+    made = _create(client, color="green").json()["event"]
+    detail = client.get(f"/clients/check-ins/{made['id']}").json()
+    assert detail["color"] == "green" and detail["attendee_time_zone"] is None

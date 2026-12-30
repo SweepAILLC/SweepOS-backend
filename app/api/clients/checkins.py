@@ -396,16 +396,19 @@ def get_check_in(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Check-in not found")
 
     calcom_uid = None
+    attendee_time_zone = None
+    host_time_zone = None
     if check_in.provider == "calcom" and getattr(check_in, "raw_event_data", None):
         try:
             import json as _json
 
             raw = _json.loads(check_in.raw_event_data)
             if isinstance(raw, dict):
-                u = raw.get("uid")
-                if not u and isinstance(raw.get("data"), dict):
-                    u = raw["data"].get("uid")
+                body = raw["data"] if isinstance(raw.get("data"), dict) else raw
+                u = raw.get("uid") or body.get("uid")
                 calcom_uid = str(u).strip() if u else None
+                attendee_time_zone = _first_time_zone(body.get("attendees"))
+                host_time_zone = _first_time_zone(body.get("hosts"))
         except Exception:
             calcom_uid = None
 
@@ -428,7 +431,23 @@ def get_check_in(
         "sale_closed": getattr(check_in, "sale_closed", None),
         "created_at": check_in.created_at.isoformat() if check_in.created_at else None,
         "calcom_uid": calcom_uid,
+        "color": getattr(check_in, "color", None),
+        # IANA zones from the Cal.com booking, when it carried them.
+        "attendee_time_zone": attendee_time_zone,
+        "host_time_zone": host_time_zone,
     }
+
+
+def _first_time_zone(people) -> Optional[str]:
+    """First non-empty ``timeZone`` in a Cal.com attendees or hosts list."""
+    if not isinstance(people, list):
+        return None
+    for person in people:
+        if isinstance(person, dict):
+            tz = person.get("timeZone")
+            if isinstance(tz, str) and tz.strip() and len(tz) <= 64:
+                return tz.strip()
+    return None
 
 
 @router.delete("/check-ins/{check_in_id}")
