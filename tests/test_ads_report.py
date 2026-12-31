@@ -478,6 +478,114 @@ def test_only_rejected_ads_that_could_be_running_are_listed(db):
     assert w.build()["rejected"] == ["win ad"]
 
 
+@needs_pg
+def test_a_purchase_campaign_shows_its_purchases_not_a_few_leads(db):
+    w = World(db)
+    _synced(w, "win", DAY, "OUTCOME_SALES", "VALUE", 1000,
+            {"purchase": 50, "offsite_conversion.fb_pixel_purchase": 50, "lead": 2, "link_click": 300})
+    (line,) = w.build()["campaigns"]
+    assert (line["events"], line["event_label"], line["cost_cents"]) == (50, "results", 2000)
+
+
+@needs_pg
+def test_no_show_notes_use_fathom_only_where_the_org_has_it(db):
+    from app.models.fathom_call_record import FathomCallRecord
+
+    w = World(db)
+    w.spend("win", DAY, 1000, results=1)
+    for i, hour in enumerate((16, 20)):
+        c = w.lead("win", DAY, name=f"Miss{i}")
+        w.call(c, datetime(2026, 12, 29, hour), no_show=True)
+        if not i:
+            db.add(FathomCallRecord(org_id=w.org.id, client_id=c.id, fathom_recording_id=uuid.uuid4().int >> 70,
+                                    meeting_at=datetime(2026, 12, 29, hour, 5, tzinfo=timezone.utc)))
+    db.flush()
+    notes = [n["note"] for n in w.build()["calls_yesterday"]["no_shows"]]
+    assert notes == ["Fathom has a recording around this time, so check it", "no Fathom recording"]
+
+
+@needs_pg
+def test_what_meta_stops_returning_is_archived(db, monkeypatch):
+    from app.models.meta_ad import MetaAd
+    from app.models.meta_ad_set import MetaAdSet
+    from app.models.meta_campaign import MetaCampaign
+    from app.services import ads_signal_engine
+    from app.services import meta_ads_sync_service as M
+
+    w = World(db)
+    for key in ("win", "lose"):
+        w.spend(key, DAY, 30000, link_clicks=9)
+    adset = db.query(MetaAdSet).filter(MetaAdSet.org_id == w.org.id, MetaAdSet.meta_adset_id == "s-win").one()
+    db.add(MetaAd(org_id=w.org.id, ad_set_id=adset.id, meta_ad_id="gone", name="Deleted ad", effective_status="DISAPPROVED"))
+    db.flush()
+    other = World(db)
+    assert w.build()["rejected"] == ["Deleted ad"]
+
+    campaigns = [{"id": "c-win", "effective_status": "ACTIVE"}]
+    ads = [{"id": w.ids["win"], "effective_status": "ACTIVE"}]
+    monkeypatch.setattr(M.mac, "access_token_for_org", lambda *_a: "x")
+    monkeypatch.setattr(M.mac, "list_campaigns", lambda **_k: campaigns)
+    monkeypatch.setattr(M.mac, "list_ad_sets", lambda *, campaign_id, token: [
+        {"id": campaign_id.replace("c-", "s-"), "effective_status": "ACTIVE"}])
+    monkeypatch.setattr(M.mac, "list_ads", lambda *, ad_set_id, token: ads if ad_set_id == "s-win" else [])
+    monkeypatch.setattr(M.mac, "get_insights", lambda **_k: [])
+    monkeypatch.setattr(ads_signal_engine, "evaluate_org_alerts", lambda *_a: None)
+
+    def statuses(world):
+        return {c.meta_campaign_id: c.effective_status for c in db.query(MetaCampaign).filter(
+            MetaCampaign.org_id == world.org.id).populate_existing()}
+
+    monkeypatch.setattr(M.mac, "LIST_LIMIT", 1)  # every list is full, so nothing can be concluded
+    M.sync_meta_ads_for_org(db, w.org.id, full=True)
+    assert statuses(w)["c-lose"] == "ACTIVE" and w.build()["rejected"] == ["Deleted ad"]
+
+    monkeypatch.setattr(M.mac, "LIST_LIMIT", 200)
+    assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"]
+    assert statuses(w) == {"c-win": "ACTIVE", "c-lose": "ARCHIVED"}
+    assert statuses(other) == {"c-win": "ACTIVE", "c-lose": "ACTIVE"}
+    db.expire_all()
+    f = w.build()
+    assert f["rejected"] == [] and f["scoreboard"]["daily_budget_cents"] == 5000
+    assert "c-lose" not in {x["id"] for x in f["turn_off"]}
+
+    campaigns.append({"id": "c-lose", "effective_status": "ACTIVE"})  # restored on Meta
+    M.sync_meta_ads_for_org(db, w.org.id, full=True)
+    assert statuses(w)["c-lose"] == "ACTIVE"
+
+
+def test_as_of_converts_times_that_carry_a_zone():
+    from zoneinfo import ZoneInfo
+
+    chicago = ZoneInfo("America/Chicago")
+    assert V.as_of("2026-12-29T12:10:00", chicago) == V.as_of("2026-12-29T07:10:00-05:00", chicago) == "Dec 29, 6:10 AM"
+
+
+@pytest.mark.parametrize("codes,expected", [
+    ([200], (True, None)), ([429, 200], (True, None)), ([429, 429], (False, "HTTP 429")), ([403], (False, "HTTP 403"))])
+def test_discord_post_retries_a_rate_limit_once(monkeypatch, codes, expected):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.services import discord_notify as D
+
+    left, sent = list(codes), []
+
+    def post(url, headers, json):
+        sent.append((url, json))
+        return httpx.Response(left.pop(0), json={"retry_after": 0.1})
+
+    monkeypatch.setattr(D, "bot_configured", lambda: True)
+    monkeypatch.setattr(D, "_bot_headers", lambda: {})
+    monkeypatch.setattr(D, "_get_client", lambda: SimpleNamespace(post=post))
+    monkeypatch.setattr(D.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(D, "get_channel_mapping", lambda *_a: SimpleNamespace(channel_id="42"))
+    assert D.send_discord_embeds(None, uuid.uuid4(), "ads_daily_report", [{"title": "A"}]) == expected
+    assert len(sent) == len(codes) and sent[0][0].endswith("/channels/42/messages")
+    monkeypatch.setattr(D, "get_channel_mapping", lambda *_a: None)
+    assert D.send_discord_embeds(None, uuid.uuid4(), "ads_daily_report", [{}])[0] is False and len(sent) == len(codes)
+
+
 # ----- settings and sending -------------------------------------------------------------------
 
 
@@ -578,6 +686,38 @@ def test_gives_up_after_the_last_try(db, sending):
     row = w.row()
     assert row.email_status == "failed" and row.discord_status == "sent" and row.run_no == w.R.MAX_RUNS
     assert len(w.posts) == len(row.discord_messages)
+
+
+@needs_pg
+def test_a_crash_on_the_last_try_is_settled_by_the_next_pass(db, sending):
+    w = sending
+    (job,) = w.flush(NOW)
+    row = w.row()
+    row.run_no, row.status, row.email_status, row.next_attempt_at = w.R.MAX_RUNS, "generated", "sent", NOW
+    db.flush()
+    assert w.flush(NOW + timedelta(minutes=1)) == []
+    row = w.row()
+    assert (row.status, row.email_status, row.discord_status) == ("sent", "sent", "failed")
+    assert row.error == "stopped before it was finished" and row.next_attempt_at is None
+
+
+@needs_pg
+def test_a_report_that_cannot_be_built_retries_then_fails(db, sending, monkeypatch):
+    w = sending
+
+    def broken(*_a, **_k):
+        raise ValueError("bad row")
+
+    monkeypatch.setattr(w.R, "build", broken)
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "pending"
+    assert w.row().next_attempt_at.replace(tzinfo=None) == NOW + timedelta(minutes=5)
+    for n in range(1, w.R.MAX_RUNS):
+        db.expire_all()  # as a real commit does
+        state = w.R.run_report(db, job[0], n, now=NOW)
+    row = w.row()
+    assert state == row.status == "failed" and row.error == "build failed: ValueError"
+    assert w.emails == [] and w.posts == []
 
 
 @needs_pg

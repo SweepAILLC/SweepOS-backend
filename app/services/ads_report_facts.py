@@ -382,7 +382,8 @@ def _campaign_lines(tree: Structure, launch: Dict[str, Any], attr: Dict[str, Any
             ("messaging_conversations", "DMs"), ("registrations", "registrations"), ("leads", "leads"))]
         n, label = max(found, key=lambda x: x[0])
         cost_of = spend
-        if not n:
+        # More results than any one kind: it was bought for something else, or for several kinds at once.
+        if not n or (meta["lead_goal"] and meta["results"] > n):
             n, label, cost_of = meta["results"], "results", meta["result_spend_cents"]
         if not meta["lead_goal"]:
             n, label = 0, "results"  # its results are follows or views, so a cost each would mislead
@@ -491,7 +492,7 @@ def _alerts(db: Session, org_id: uuid.UUID, now: datetime, currency: Optional[st
     for a in db.query(MetaAdAlert).filter(
         MetaAdAlert.org_id == org_id, MetaAdAlert.status.in_(("open", "acknowledged")),
         MetaAdAlert.alert_type.in_(tuple(out)),
-        MetaAdAlert.last_evaluated_at >= now - timedelta(days=ALERT_FRESH_DAYS),
+        MetaAdAlert.last_evaluated_at >= now.replace(tzinfo=timezone.utc) - timedelta(days=ALERT_FRESH_DAYS),
     ):
         snap = a.metrics_snapshot or {}
         if a.alert_type == "scale_ready" and snap.get("results_7") and snap.get("cpr_cents"):

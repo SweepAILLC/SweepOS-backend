@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import or_, update
@@ -141,7 +141,11 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     org_id = org.id
 
     def fresh(at: Optional[datetime]) -> bool:
-        return at is not None and org_local_now(org, at - timedelta(hours=SYNC_SETTLED_HOUR)).date() >= report_date
+        if at is None:
+            return False
+        if at.tzinfo:  # org_local_now takes naive UTC
+            at = at.astimezone(timezone.utc).replace(tzinfo=None)
+        return org_local_now(org, at - timedelta(hours=SYNC_SETTLED_HOUR)).date() >= report_date
 
     if fresh(account.last_synced_at):
         return None
@@ -247,6 +251,11 @@ def _finish(db: Session, row: AdsDailyReport, errors: List[str], now: datetime) 
         row.next_attempt_at = now + _backoff(row.run_no)
         db.commit()
         return row.status
+    return _settle(db, row, now)
+
+
+def _settle(db: Session, row: AdsDailyReport, now: datetime) -> str:
+    """Close a report for good: a channel still waiting has failed."""
     if row.email_status == S.PENDING:
         row.email_status = S.FAILED
     if row.discord_status == S.PENDING:
@@ -392,10 +401,12 @@ def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedu
         for report_id, run_no, day in retries:
             # Out of tries, or so late that the numbers are yesterday's news.
             if run_no >= MAX_RUNS or day < (now - timedelta(days=2)).date():
-                db.execute(update(AdsDailyReport).where(
+                row = db.query(AdsDailyReport).filter(
                     AdsDailyReport.id == report_id, AdsDailyReport.run_no == run_no, AdsDailyReport.status.in_(_OPEN)
-                ).values(status=S.FAILED, next_attempt_at=None, updated_at=now)
-                    .execution_options(synchronize_session=False))
+                ).populate_existing().with_for_update().first()
+                if row is not None:
+                    row.error = row.error or "stopped before it was finished"
+                    _settle(db, row, now)
                 db.commit()
                 continue
             db.execute(update(AdsDailyReport).where(AdsDailyReport.id == report_id, AdsDailyReport.run_no == run_no)

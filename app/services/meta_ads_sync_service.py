@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -388,6 +389,22 @@ def _upsert_insight_row(
     return row
 
 
+def _archive_missing(db: Session, model: Any, id_column: Any, returned: List[Dict[str, Any]], *scope: Any) -> None:
+    """Meta leaves archived and deleted objects out of its lists, so a stored row it no longer
+    returns is over. Without this it would keep its last status, such as ACTIVE, for good.
+    A row that comes back gets its real status again when it is saved."""
+    if len(returned) >= mac.LIST_LIMIT:
+        return  # maybe cut short: a missing row proves nothing
+    ids = [str(r["id"]) for r in returned if r.get("id")]
+    values = {"effective_status": "ARCHIVED"}
+    if model is MetaCampaign:
+        values["status"] = "ARCHIVED"
+    db.flush()
+    db.query(model).filter(
+        *scope, id_column.notin_(ids), func.coalesce(model.effective_status, "").notin_(("ARCHIVED", "DELETED"))
+    ).update(values, synchronize_session="fetch")
+
+
 def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False) -> Dict[str, Any]:
     """Pull campaigns/ad sets/ads + daily insights for one org.
 
@@ -427,6 +444,8 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
     campaigns_raw = _unwrap_list(
         mac.list_campaigns(ad_account_id=meta_ad_account_id, token=access_token)
     )
+    _archive_missing(db, MetaCampaign, MetaCampaign.meta_campaign_id, campaigns_raw,
+                     MetaCampaign.org_id == org_id, MetaCampaign.ad_account_id == ad_account.id)
     campaign_rows: Dict[str, MetaCampaign] = {}
     for c in campaigns_raw:
         if not _budget_ok():
@@ -439,6 +458,8 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
             ad_sets_raw = _unwrap_list(
                 mac.list_ad_sets(campaign_id=campaign.meta_campaign_id, token=access_token)
             )
+            _archive_missing(db, MetaAdSet, MetaAdSet.meta_adset_id, ad_sets_raw,
+                             MetaAdSet.org_id == org_id, MetaAdSet.campaign_id == campaign.id)
             for a in ad_sets_raw:
                 if not _budget_ok():
                     break
@@ -450,6 +471,8 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
                 ads_raw = _unwrap_list(
                     mac.list_ads(ad_set_id=ad_set.meta_adset_id, token=access_token)
                 )
+                _archive_missing(db, MetaAd, MetaAd.meta_ad_id, ads_raw,
+                                 MetaAd.org_id == org_id, MetaAd.ad_set_id == ad_set.id)
                 for ad in ads_raw:
                     if not _budget_ok():
                         break

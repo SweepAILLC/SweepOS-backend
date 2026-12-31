@@ -483,10 +483,11 @@ def render_discord(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = 
 
 
 def as_of(iso: Optional[str], tz) -> str:
-    """'Dec 29, 6:10 AM' in the org's timezone, for a stored naive-UTC time."""
+    """'Dec 29, 6:10 AM' in the org's timezone, for a stored time (UTC when it has no zone)."""
     if not iso:
         return "an unknown time"
     from zoneinfo import ZoneInfo
 
-    t = datetime.fromisoformat(iso).replace(tzinfo=ZoneInfo("UTC")).astimezone(tz)
+    t = datetime.fromisoformat(iso)
+    t = (t if t.tzinfo else t.replace(tzinfo=ZoneInfo("UTC"))).astimezone(tz)
     return f"{t:%b} {t.day}, " + t.strftime("%I:%M %p").lstrip("0")

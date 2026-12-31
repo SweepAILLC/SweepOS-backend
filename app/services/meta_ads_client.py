@@ -253,10 +253,14 @@ def _act(ad_account_id: str) -> str:
     return ad_account_id if ad_account_id.startswith("act_") else f"act_{ad_account_id}"
 
 
+# One page is requested and not followed, so a list this long may be cut short.
+LIST_LIMIT = 200
+
+
 def list_campaigns(*, ad_account_id: str, token: str) -> List[Dict[str, Any]]:
     body = _get(
         f"{_act(ad_account_id)}/campaigns",
-        params={"fields": "id,name,objective,status,effective_status,daily_budget", "limit": 200},
+        params={"fields": "id,name,objective,status,effective_status,daily_budget", "limit": LIST_LIMIT},
         token=token,
     )
     return body.get("data") or []
@@ -267,7 +271,7 @@ def list_ad_sets(*, campaign_id: str, token: str) -> List[Dict[str, Any]]:
         f"{campaign_id}/adsets",
         params={
             "fields": "id,name,optimization_goal,status,effective_status,daily_budget,learning_stage_info",
-            "limit": 200,
+            "limit": LIST_LIMIT,
         },
         token=token,
     )
@@ -279,7 +283,7 @@ def list_ads(*, ad_set_id: str, token: str) -> List[Dict[str, Any]]:
         f"{ad_set_id}/ads",
         params={
             "fields": f"id,name,status,effective_status,created_time,creative{{{CREATIVE_FIELDS}}}",
-            "limit": 200,
+            "limit": LIST_LIMIT,
         },
         token=token,
     )
