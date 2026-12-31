@@ -70,7 +70,9 @@ def build_week(db: Session, org: Organization, org_today: date, *, now: datetime
         "html": body, "lines": lines,
         "facts": {"start": period.start.isoformat(), "end": period.end.isoformat(), "output": output, "ai": meta,
                   "sections": [s.to_json() for s in sections]},
-        "has_anything": any(s.status in (F.OK, F.PARTIAL) for s in sections if s.key != "leads"),
+        # The daily part lists the leads, so on their own they only count through the AI's action items.
+        "has_anything": bool((output or {}).get("action_items"))
+        or any(s.status in (F.OK, F.PARTIAL) for s in sections if s.key != "leads"),
     }
 
 
@@ -308,11 +310,14 @@ def _week_lines(sections: List[F.Section], output: Optional[Dict[str, Any]],
     out = [("This week's action items", [f"{i}. {a['title']}: {a['detail']}" for i, a in enumerate(
         (output or {}).get("action_items") or [], 1)])]
     kpis = []
+    partial = by["kpis"].status == F.PARTIAL  # days are missing, so a change would read as a drop
     for f in by["kpis"].facts:
         if f.kind == "kpi":
-            change = _kpi_change(f.data)
+            change = "" if partial else _kpi_change(f.data)
             kpis.append(f"{f.data['label']}: {F.fmt_value(f.data['value'], f.data['kind'])}"
                         + (f" ({change} vs the prior 4 weeks)" if change else ""))
+    if kpis and by["kpis"].horizon.note:
+        kpis.append(by["kpis"].horizon.note)
     out.append(("Core KPIs, last 7 days", kpis))
     picks = [(facts[x["fact"]], x["why"]) for x in ((output or {}).get("content") or {}).get("double_down") or []
              if x["fact"] in facts] or [(f, "") for f in by["content"].facts if f.data.get("role") in ("winning", "top")][:3]

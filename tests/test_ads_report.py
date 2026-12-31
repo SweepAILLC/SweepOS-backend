@@ -701,6 +701,8 @@ def test_on_by_default_and_follows_what_the_org_chose_for_the_old_emails():
     old["org_report"] = {"enabled": True, "weekday": 4, "send_hour": "x"}
     cfg = R.get_settings(_bare(old))
     assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (True, 4, 6)
+    # The weekly report's switch decides, even where the follow-ups email was still on.
+    assert not R.get_settings(_bare({"pipeline_followups": {"enabled": True}, "org_report": {"enabled": False}}))["enabled"]
     off = _bare({**old, "ads_report": {"enabled": False, "weekday": 99, "send_hour": True}})
     cfg = R.get_settings(off)  # its own settings win, and junk is ignored or clamped
     assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (False, 6, 6) and R.due_date(off, NOW) is None
@@ -1040,6 +1042,45 @@ def test_the_weekly_part_comes_on_the_chosen_day_only(db, sending, weekly_llm):
     text = "\n".join(e["description"] for m in row.discord_messages for e in m)
     assert "Fix \\<it\\>: Now" in text and "(+50% vs the prior 4 weeks)" in text
     assert row.facts["week"]["ai"]["prompt_version"] == "v9"
+
+
+@needs_pg
+def test_a_missed_weekly_part_comes_the_day_after_and_only_then(db, sending, weekly_llm):
+    from app.models.org_report import OrgReport
+
+    w = sending
+    w.R.merge_settings(w.org, {"weekday": 1}, now=NOW)  # Tuesday; TODAY is Wednesday
+    db.flush()
+
+    def has_week(day=TODAY):
+        return "This week (" in w.R.build(db, w.org, day, now=NOW)["html"]
+
+    assert has_week() and not has_week(TODAY + timedelta(days=1))
+    (job,) = w.flush(NOW)
+    w.R.run_report(db, *job, now=NOW)
+    row = w.row()
+    row.report_date = TODAY - timedelta(days=1)  # Tuesday's report had it
+    db.flush()
+    assert not has_week()
+    row.facts = {k: v for k, v in row.facts.items() if k != "week"}
+    db.flush()
+    assert has_week()
+    db.add(OrgReport(org_id=w.org.id, period_start=DAY - timedelta(days=7), period_end=DAY - timedelta(days=1), status="sent"))
+    db.flush()
+    assert not has_week()  # the old weekly email went out yesterday
+
+
+@needs_pg
+def test_stale_ad_data_is_not_called_no_spend(db, sending, monkeypatch):
+    w = sending
+    _no_recent_spend(w)
+    w.spend("win", date(2026, 12, 2), 50000)
+    _cold(w, "Quiet")
+    monkeypatch.setattr(w.R, "refresh_ads", lambda *_a: "The Meta connection has expired.")
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    html = w.row().html
+    assert "No ad data for the last 7 days" in html and "No ad spend" not in html and "ROAS" not in html
 
 
 @needs_pg

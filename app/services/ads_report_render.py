@@ -171,15 +171,17 @@ def off_summary(f: Dict[str, Any]) -> List[str]:
     return out
 
 
-def month_lines(f: Dict[str, Any]) -> Tuple[str, List[Tuple[str, str]]]:
+def month_lines(f: Dict[str, Any], sync_note: Optional[str] = None) -> Tuple[str, List[Tuple[str, str]]]:
     m, cur = f["month"], f["currency"]
     d1, d2 = date.fromisoformat(m["start"]), date.fromisoformat(m["end"])
     head = f"Month to Date ({d1:%b} {d1.day}{'' if d1 == d2 else f' to {d2.day}'})"
     conversion = _p(m["conversion_pct"]) if m["visitors"] + m["conversations"] else "not tracked yet"
     base = f"{_plural(m['visitors'], 'landing page visitor')} + {_plural(m['conversations'], 'new conversation')}"
+    # Without the last days of spend, ROAS would read too high.
+    spend_known = m["spend_cents"] and (f["has_ads"] or not sync_note)
     lines = [
         ("Revenue and spend", f"{money(m['cash_cents'])} rev · {money(m['spend_cents'], cur)} spend · {_x(m['roas'])} ROAS")
-        if m["spend_cents"] else ("Revenue", money(m["cash_cents"])),
+        if spend_known else ("Revenue", money(m["cash_cents"])),
         ("AOV", (f"{money(m['aov_cents'])} (first payment of {_plural(m['new_orders'], 'new customer')})"
                  if m["new_orders"] else "- (no new customers yet)")),
         ("Conversion to booked call", f"{conversion} ({_plural(m['booked'], 'call')} from {base})"),
@@ -208,7 +210,9 @@ def quality_group_line(g: Dict[str, Any]) -> str:
     return f"{_plural(g['total'], 'lead')} · {g['high']} high, {g['medium']} medium, {g['low']} low · {g['booked']} booked"
 
 
-def data_notes(f: Dict[str, Any]) -> List[str]:
+def data_notes(f: Dict[str, Any], sync_note: Optional[str] = None) -> List[str]:
+    if not f["has_ads"] and f["ads_connected"] and sync_note:
+        return ["No ad data for the last 7 days, so ads are left out."]
     if not f["has_ads"]:
         return ["No ad spend in the last 7 days, so ads are left out." if f["ads_connected"]
                 else "Connect Meta Ads in Settings to add ad costs, ROAS and lead quality."]
@@ -367,14 +371,14 @@ def render_email(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = No
 
     if f["has_ads"]:
         out += _email_quality(f)
-    head, rows = month_lines(f)
+    head, rows = month_lines(f, sync_note)
     out += [_h(head), _pairs(rows)]
     if week:
         out.append(week["html"])
     out.append(_para(_a(ADS_PATH, "Full details in the Ads tab") if f["has_ads"]
                      else _a(PIPELINE_PATH, "Open your pipeline")))
     out.append("<p style='color:#9ca3af;font-size:12px;margin-top:28px;'>"
-               + _e(" ".join(data_notes(f))) + " Manage this report in Settings, Notifications.</p></div>")
+               + _e(" ".join(data_notes(f, sync_note))) + " Manage this report in Settings, Notifications.</p></div>")
     return subject[:255], "".join(out)
 
 
@@ -483,12 +487,12 @@ def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] 
         or ["Nobody is waiting on a follow-up."]))
     if f["has_ads"]:
         out += _discord_costs(f)
-    head, rows = month_lines(f)
+    head, rows = month_lines(f, sync_note)
     out.append((head, [f"**{_d(k)}:** {_d(v)}" for k, v in rows]))
     if week:
         out += [(h, [_d(line) for line in lines]) for h, lines in week["lines"]]
     link = _dl(ADS_PATH, "Full details in the Ads tab") if f["has_ads"] else _dl(PIPELINE_PATH, "Open your pipeline")
-    out[-1][1].extend([link, "-# " + _d(" ".join(data_notes(f)))])
+    out[-1][1].extend([link, "-# " + _d(" ".join(data_notes(f, sync_note)))])
     return out
 
 

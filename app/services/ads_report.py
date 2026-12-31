@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.long_jobs import long_jobs_enabled
 from app.models.ads_daily_report import AdsDailyReport, AdsReportStatus as S
+from app.models.org_report import OrgReport
 from app.models.organization import Organization
 from app.services import ads_report_facts as facts_mod
 from app.services import ads_report_render as render
@@ -192,12 +193,26 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     return f"{problem}, so ad numbers are as of {when}."
 
 
+def _had_week(db: Session, org_id: uuid.UUID, report_date: date) -> bool:
+    """Whether the weekly part, or the weekly email it replaced, went out in the 6 days before."""
+    since = report_date - timedelta(days=6)
+    return db.query(AdsDailyReport.id).filter(
+        AdsDailyReport.org_id == org_id, AdsDailyReport.report_date >= since,
+        AdsDailyReport.report_date < report_date, AdsDailyReport.facts.has_key("week"),
+    ).first() is not None or db.query(OrgReport.id).filter(
+        OrgReport.org_id == org_id, OrgReport.period_end >= since - timedelta(days=1)).first() is not None
+
+
 def _week(db: Session, org: Organization, report_date: date, cfg: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
-    """The "This week" part on the org's weekday, or None. A failure here never stops the daily part."""
-    if report_date.weekday() != cfg["weekday"]:
+    """The "This week" part on the org's weekday, or the day after if that report missed it. Else None.
+    A failure here never stops the daily part."""
+    days_late = (report_date.weekday() - cfg["weekday"]) % 7
+    if days_late > 1:
         return None
     org_id = org.id
     try:
+        if days_late and _had_week(db, org_id, report_date):
+            return None
         week = weekly.build_week(db, org, report_date, now=now, high_only=cfg["high_priority_only"])
         return week if week["has_anything"] else None
     except Exception:
@@ -465,6 +480,9 @@ def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedu
         db.query(AdsDailyReport).filter(
             AdsDailyReport.report_date < (now - timedelta(days=RETENTION_DAYS)).date()
         ).delete(synchronize_session=False)
+        # The weekly report's old rows hold lead contacts; they keep their 26 weeks and then go.
+        db.query(OrgReport).filter(
+            OrgReport.period_start < (now - timedelta(weeks=26)).date()).delete(synchronize_session=False)
         db.commit()
     except Exception:
         LOG.exception("ads report prune failed")

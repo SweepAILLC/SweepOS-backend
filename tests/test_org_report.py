@@ -44,7 +44,7 @@ def test_render_without_ai_shows_data_reasons_and_safe_links(monkeypatch):
     assert "zelda" not in body.lower()  # the daily part lists the leads
     assert "https://app.test/?sop=doc%2F..%2F1%3Fx%3D%3Cy%3E" in body and "How to &lt;VSL&gt;" in body
     assert "(carried over)" in body
-    assert dict(lines)["Core KPIs, last 7 days"] == ["Cash <b>: $500"] and dict(lines)["Roadmap focus"] == ["Script VSL", "Old"]
+    assert dict(lines)["Core KPIs, last 7 days"] == ["Cash <b>: $500", "No comparison yet."] and dict(lines)["Roadmap focus"] == ["Script VSL", "Old"]
     assert "AI recommendations" not in _render(None, ai_attempted=False)[0]
 
 
@@ -59,6 +59,39 @@ def test_render_with_ai_uses_only_validated_items(monkeypatch):
     roadmap = body.split("Roadmap focus", 1)[1]
     assert "Old" in roadmap and "Script VSL" not in roadmap  # the AI's pick, not the full list
     assert dict(lines)["This week's action items"] == ["1. Do <it>: x"]
+
+
+def test_partial_kpis_carry_their_note_and_no_change():
+    from app.services.org_report_facts import PARTIAL
+
+    data = {"label": "Cash", "value": 500.0, "kind": "currency", "aggregation": "sum", "baseline": 5000.0, "delta_pct": -90.0}
+
+    def lines(status):
+        kpis = Section("kpis", status, horizon=Horizon(note="KPIs were entered on 1 of 7 days."),
+                       extra={"baseline_window": "x"}, facts=[Fact("K1", "kpi", "x", data)])
+        return dict(R.render_week(PERIOD, [kpis, *_sections()[1:]], None, ai_attempted=False)[1])["Core KPIs, last 7 days"]
+
+    assert lines(PARTIAL) == ["Cash: $500", "KPIs were entered on 1 of 7 days."]
+    assert "-90%" in lines(OK)[0]
+
+
+def test_leads_alone_count_only_with_action_items(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import org_report_ai
+
+    monkeypatch.setattr(R, "build_sections", lambda *_a, **_k: [
+        Section("kpis", INSUFFICIENT), _sections()[1], Section("content", INSUFFICIENT), Section("roadmap", INSUFFICIENT)])
+    monkeypatch.setattr(F, "has_matrix_access", lambda *_a, **_k: False)
+    org, db = SimpleNamespace(id=uuid.uuid4(), name="Acme"), SimpleNamespace(commit=lambda: None)
+
+    def week(items):
+        monkeypatch.setattr(org_report_ai, "generate", lambda *_a, **_k: ({"action_items": items}, {}))
+        return R.build_week(db, org, date(2026, 12, 7), now=None)
+
+    got = week([{"title": "Call L1", "detail": "Today", "facts": ["L1"], "sops": []}])
+    assert got["has_anything"] and "Zelda" in got["html"]
+    assert not week([])["has_anything"]
 
 
 def test_fact_ids_become_names_for_the_reader():

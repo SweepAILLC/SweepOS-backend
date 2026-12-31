@@ -27,7 +27,8 @@ class ReportSettings(BaseModel):
     send_hour: int
     timezone: str = "UTC"
     last_sent_at: Optional[datetime] = None
-    last_status: Optional[str] = None
+    # Not filled: the old card pairs it with a week, which daily reports do not have.
+    last_status: None = None
 
 
 class ReportSettingsPatch(BaseModel):
@@ -38,7 +39,7 @@ class ReportSettingsPatch(BaseModel):
 
 @router.get("/settings", response_model=ReportSettings)
 def get_report_settings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return daily.get_ads_report_settings(db, current_user).model_dump()
+    return daily.get_ads_report_settings(db, current_user).model_dump(exclude={"last_status"})
 
 
 @router.patch("/settings", response_model=ReportSettings)
@@ -48,7 +49,7 @@ def update_report_settings(
     current_user: User = Depends(get_current_user),
 ):
     patch = daily.AdsReportSettingsPatch(**body.model_dump(exclude_unset=True))
-    return daily.update_ads_report_settings(patch, db, current_user).model_dump()
+    return daily.update_ads_report_settings(patch, db, current_user).model_dump(exclude={"last_status"})
 
 
 @router.get("/latest")
