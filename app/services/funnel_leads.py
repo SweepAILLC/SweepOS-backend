@@ -197,6 +197,10 @@ def _merge_partial_opt_in(lead: FunnelLeadIn) -> bool:
     return source == "webhook" or source.startswith("ghl_")
 
 
+# What a test submission may still change on a real client.
+_ANSWER_KEYS = ("quiz_answers", "opt_in_data", "funnel_step_reached")
+
+
 def _apply_prospect_meta(
     client: Client,
     funnel: Funnel,
@@ -413,6 +417,7 @@ def _notify(
     is_new_client: bool,
     stage: str = "partial",
     discord_only: bool = False,
+    is_test: bool = False,
 ) -> None:
     try:
         from app.services.funnel_lead_notifications import enqueue_funnel_lead_notification
@@ -426,6 +431,7 @@ def _notify(
             is_new_client=is_new_client,
             stage=stage,
             discord_only=discord_only,
+            is_test=is_test,
         )
     except Exception as e:
         LOG.warning("funnel lead notification enqueue skipped: %s", e)
@@ -540,9 +546,14 @@ def upsert_funnel_lead(
         )
         if duplicate and prev_captured:
             client.meta["prospect"]["captured_at"] = prev_captured
-        if test_on_real and prior.get("funnel_id"):
-            # Answers merge; which funnel, when and which ad brought them in stay as they were.
-            client.meta["prospect"].update({k: prior[k] for k in ("funnel_id", "captured_at", "utm") if k in prior})
+        if test_on_real:
+            # Answers merge; which funnel, when and which ad brought them in stay as they
+            # were, including when there were none.
+            merged = client.meta["prospect"]
+            client.meta["prospect"] = {**prior, **{k: merged[k] for k in _ANSWER_KEYS if k in merged}}
+        elif goes_live and not utm:
+            # The ad used while testing didn't bring this opt-in.
+            client.meta["prospect"].pop("utm", None)
 
         tagged_now = False
         if goes_live:
@@ -610,7 +621,7 @@ def upsert_funnel_lead(
                 if not duplicate:
                     _notify(
                         db, client=client, funnel=funnel, lead=lead, is_new_client=False,
-                        stage="partial", discord_only=True,
+                        stage="partial", discord_only=True, is_test=is_test,
                     )
                     _record_notified_stage(db, client, "partial")
             elif completing:
@@ -618,19 +629,20 @@ def upsert_funnel_lead(
                 _notify(
                     db, client=client, funnel=funnel, lead=lead,
                     is_new_client=goes_live or ((was_opt_in_pending or gains_contact) and not test_on_real),
-                    stage=stage,
+                    stage=stage, is_test=is_test,
                 )
                 _record_notified_stage(db, client, stage)
             elif not duplicate or gains_contact:
                 _notify(
                     db, client=client, funnel=funnel, lead=lead,
                     is_new_client=goes_live or (gains_contact and not test_on_real), stage=stage,
+                    is_test=is_test,
                 )
                 _record_notified_stage(db, client, stage)
             elif _STAGE_RANK[stage] > prior_rank:
                 _notify(
                     db, client=client, funnel=funnel, lead=lead, is_new_client=False,
-                    stage=stage, discord_only=True,
+                    stage=stage, discord_only=True, is_test=is_test,
                 )
                 _record_notified_stage(db, client, stage)
         return FunnelLeadResult(client=client, created=False, tagged_now=tagged_now, duplicate=duplicate)
@@ -672,7 +684,7 @@ def upsert_funnel_lead(
         stage = _lead_stage(client, lead)
         _notify(
             db, client=client, funnel=funnel, lead=lead, is_new_client=True,
-            stage=stage, discord_only=lead.partial,
+            stage=stage, discord_only=lead.partial, is_test=is_test,
         )
         _record_notified_stage(db, client, stage)
     return FunnelLeadResult(client=client, created=True, tagged_now=True)

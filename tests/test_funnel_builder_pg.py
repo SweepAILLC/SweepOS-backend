@@ -602,3 +602,62 @@ def test_undo_brings_back_leads_from_a_live_funnel_left_in_staging(db, org, quie
     db.refresh(mine)
     assert not _is_test(mine) and _is_test(theirs)
     assert set(_facts(db, org).opt_ins) == {mine.id}
+
+
+def test_test_submission_leaves_no_attribution_on_a_real_client(db, org, quiet):
+    from app.models.client import Client
+    from app.models.funnel_lead_notification import FunnelLeadNotification
+
+    live, staging = _funnel(db, org), _funnel(db, org, env="staging")
+    no_utm = _submit(db, live, email="paid@example.com")
+    _submit(db, staging, email="paid@example.com", utm={"source": "meta", "content": "ad-1"})
+    assert not no_utm.meta["prospect"].get("utm") and no_utm.meta["prospect"]["funnel_id"] == str(live.id)
+
+    organic = Client(id=uuid.uuid4(), org_id=org.id, email="organic@example.com", source_channel="organic")
+    db.add(organic)
+    db.commit()
+    _submit(db, staging, email="organic@example.com", utm={"source": "meta"}, quiz_answers={"q": "a"})
+    prospect = organic.meta["prospect"]
+    assert prospect["quiz_answers"] == {"q": "a"}
+    assert not {"funnel_id", "captured_at", "utm", "test_lead"} & set(prospect)
+
+    # The funnel goes live and they submit for real the same day: a fresh capture that notifies.
+    def notes():
+        return db.query(FunnelLeadNotification).filter(FunnelLeadNotification.client_id == organic.id).count()
+
+    before = notes()
+    staging.env = "production"
+    db.commit()
+    _submit(db, staging, email="organic@example.com")
+    assert notes() == before + 1 and organic.meta["prospect"]["funnel_id"] == str(staging.id)
+
+
+def test_going_live_drops_the_utm_used_while_testing(db, org, quiet):
+    f = _funnel(db, org)
+    for real_utm, kept in ((None, None), ({"source": "meta"}, "meta")):
+        email = f"{kept}@example.com"
+        client = _submit(db, f, origin="http://localhost:3000", email=email, utm={"source": "me"})
+        _submit(db, f, email=email, **({"utm": real_utm} if real_utm else {}))
+        assert (client.meta["prospect"].get("utm") or {}).get("source") == kept
+
+
+def test_removing_a_test_lead_does_not_make_it_count(db, org, quiet):
+    f = _funnel(db, org)
+    client = _submit(db, f, origin="http://localhost:3000", email="ada@example.com")
+    _call_booked(db, client)
+    api.delete_funnel_lead(f.id, client.id, db=db, current_user=_user(org))
+    db.refresh(client)
+    assert client.meta["prospect"] == {"test_lead": True}
+    assert not _facts(db, org).opt_ins and not _universe(db, org, f)
+    _submit(db, f, email="ada@example.com")  # a real submission still counts
+    assert set(_facts(db, org).opt_ins) == {client.id}
+
+
+def test_alerts_say_when_a_lead_is_a_test(db, org, quiet):
+    from app.models.funnel_lead_notification import FunnelLeadNotification
+
+    f = _funnel(db, org)
+    _submit(db, f, origin="http://localhost:3000", first_name="Ada", email="ada@example.com")
+    _submit(db, f, first_name="Bo", email="bo@example.com")
+    names = {n.lead_name for n in db.query(FunnelLeadNotification).filter(FunnelLeadNotification.funnel_id == f.id)}
+    assert names == {"[Test] Ada", "Bo"}

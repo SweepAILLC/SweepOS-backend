@@ -101,7 +101,8 @@ FUNNEL_BUILDER_TOOLS = [
         "mark_funnel_test_events",
         "WRITE. Hide past test traffic from a funnel's numbers, or bring it back with undo=true. "
         "Pick events by page host, date range, or both. undo with only a date range also brings back "
-        "test leads captured then. Nothing is deleted. Previews counts per host "
+        "test leads captured then. Hiding never changes past form submissions, so those leads still count; "
+        "tell the user. Nothing is deleted. Previews counts per host "
         "and event unless apply=true: show the user the preview first.",
         {
             "funnel_id": _FUNNEL_ID,
@@ -311,6 +312,7 @@ def _mark(db: Session, org_id: uuid.UUID, args: dict) -> Dict[str, Any]:
         "action": "bring back" if undo else "hide as test",
         **result,
         **leads,
+        **({} if undo else {"leads_note": "Past form submissions are not changed: those leads still count."}),
         "next": (
             "Show this to the user. Call again with apply=true to save it."
             if not apply

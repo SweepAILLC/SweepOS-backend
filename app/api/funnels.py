@@ -1245,6 +1245,9 @@ def delete_funnel_lead(
         if not prospect or str(prospect.get("funnel_id") or "") != funnel_id_str:
             return False
         meta = {k: v for k, v in meta.items() if k != "prospect"}
+        if prospect.get(TEST_LEAD_KEY) is True:
+            # Without the marker, a removed test lead would start counting as a real one.
+            meta["prospect"] = {TEST_LEAD_KEY: True}
         c.meta = meta if meta else None
         flag_modified(c, "meta")
         c.updated_at = datetime.utcnow()
