@@ -71,14 +71,14 @@ def build_week(db: Session, org: Organization, org_today: date, *, now: datetime
         "facts": {"start": period.start.isoformat(), "end": period.end.isoformat(), "output": output, "ai": meta,
                   "sections": [s.to_json() for s in sections]},
         # The daily part lists the leads, so on their own they only count through the AI's action items.
-        "has_anything": bool((output or {}).get("action_items"))
-        or any(s.status in (F.OK, F.PARTIAL) for s in sections if s.key != "leads"),
+        "has_anything": bool(body),
     }
 
 
 # ----- render -----------------------------------------------------------------------------
 
 _e = html.escape
+_SHOWN = (F.OK, F.PARTIAL)  # any other section has nothing to show and is left out
 _FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;"
 _MUTED = "color:#6b7280;font-size:13px;"
 _H2 = "font-size:17px;margin:28px 0 8px 0;padding-bottom:6px;border-bottom:1px solid #e5e7eb;"
@@ -179,17 +179,14 @@ def _render_actions(output: Optional[Dict[str, Any]], facts: Dict[str, F.Fact]) 
     return f"<h2 style='{_H2}'>This week's action items</h2><ol style='padding-left:20px;margin:0;'>{''.join(rows)}</ol>"
 
 
-def _section_head(title: str, s: F.Section) -> str:
-    head = f"<h2 style='{_H2}'>{_e(title)}</h2>"
-    return head + _note(s.reason) if s.status == F.INSUFFICIENT else head
+def _section_head(title: str) -> str:
+    return f"<h2 style='{_H2}'>{_e(title)}</h2>"
 
 
 def _render_kpis(s: F.Section) -> str:
-    if s.status == F.UNAVAILABLE:
+    if s.status not in _SHOWN or not s.facts:
         return ""
-    out = _section_head("Core KPIs", s)
-    if s.status == F.INSUFFICIENT:
-        return out
+    out = _section_head("Core KPIs")
     has_base = bool(s.extra.get("baseline_window"))
     th = "style='text-align:left;padding:6px 8px;border-bottom:1px solid #e5e7eb;color:#6b7280;font-weight:500;'"
     td = "style='padding:6px 8px;border-bottom:1px solid #f3f4f6;'"
@@ -206,7 +203,7 @@ def _render_kpis(s: F.Section) -> str:
         if has_base:
             per = "/wk" if d.get("aggregation") == "sum" else ""
             base = _e(F.fmt_value(d["baseline"], d["kind"]) + per) if d.get("baseline") is not None else "-"
-            change = _kpi_change(d) or "-"
+            change = ("" if s.status == F.PARTIAL else _kpi_change(d)) or "-"  # days missing: not a real drop
             row += f"<td {td}>{base}</td><td {td}>{_e(change)}</td>"
         rows.append(row + "</tr>")
     out += f"<table style='border-collapse:collapse;width:100%;font-size:14px;'>{''.join(rows)}</table>"
@@ -236,11 +233,8 @@ def _content_link(f: F.Fact) -> str:
 
 
 def _render_content(s: F.Section, output: Optional[Dict[str, Any]], facts: Dict[str, F.Fact]) -> str:
-    if s.status == F.UNAVAILABLE:
+    if s.status not in _SHOWN:
         return ""
-    out = _section_head("Content plan", s)
-    if s.status == F.INSUFFICIENT:
-        return out + _note(s.horizon.note)
     plan = (output or {}).get("content") or {}
     parts = []
     dd = plan.get("double_down") or [
@@ -266,17 +260,17 @@ def _render_content(s: F.Section, output: Optional[Dict[str, Any]], facts: Dict[
             "<p style='margin:12px 0 4px 0;'><strong>Ease off</strong></p><ul style='margin:0;padding-left:18px;'>"
             + "".join(f"<li>{_e(_content_label(facts[x['fact']]))}<div style='{_MUTED}'>{_e(x['why'])}</div></li>"
                       for x in avoid) + "</ul>")
-    out += "".join(parts) + _note(s.horizon.note)
+    if not parts:
+        return ""
+    out = _section_head("Content plan") + "".join(parts) + _note(s.horizon.note)
     label = "Open the Messaging Matrix (Recreate drafts an angle)" if s.extra.get("source") == "matrix" else "Open organic content"
     return out + f"<p style='font-size:13px;margin:6px 0;'>{_link(s.extra.get('link_path') or '/?tab=content_studio', label)}</p>"
 
 
 def _render_roadmap(s: F.Section, output: Optional[Dict[str, Any]], facts: Dict[str, F.Fact]) -> str:
-    if s.status == F.UNAVAILABLE:
+    if s.status not in _SHOWN or not s.facts:
         return ""
-    out = _section_head("Roadmap focus", s)
-    if s.status == F.INSUFFICIENT:
-        return out
+    out = _section_head("Roadmap focus")
     for f in s.facts:
         if f.kind in ("pacing", "week_targets", "week_focus"):
             out += f"<p style='font-size:14px;margin:6px 0;'>{_e(f.text)}</p>"
@@ -339,14 +333,13 @@ def render_week(period: F.Period, sections: List[F.Section], output: Optional[Di
         note = "AI recommendations are not available this week, so this shows your data only."
     else:
         note = None
-    body = "".join([
-        f"<h1 style='font-size:19px;margin:36px 0 4px 0;'>{_e(head)}</h1>",
-        _note(note),
+    parts = "".join([
         _render_actions(output, facts),
         _render_kpis(by["kpis"]),
         _render_content(by["content"], output, facts),
         _render_roadmap(by["roadmap"], output, facts),
     ])
+    body = f"<h1 style='font-size:19px;margin:36px 0 4px 0;'>{_e(head)}</h1>{_note(note)}{parts}" if parts else ""
     lines = _week_lines(sections, output, facts)
     return body, ([(head, [note])] if note and lines else []) + lines
 

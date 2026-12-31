@@ -93,9 +93,10 @@ def _overlay(cfg: Dict[str, Any], raw: Any, keys) -> None:
 def get_settings(org: Optional[Organization]) -> Dict[str, Any]:
     raw = _stored(org)
     cfg = dict(DEFAULTS, recipients=[])
-    # What the org chose for the emails this replaced counts until it saves its own settings here.
-    _overlay(cfg, _bag(org).get("pipeline_followups"), ("enabled", "send_hour", "high_priority_only"))
-    _overlay(cfg, _bag(org).get("org_report"), ("enabled", "send_hour", "weekday"))
+    # The times and filters of the emails this replaced count until the org saves its own settings
+    # here. Their on/off switches do not: the daily report starts on for every org.
+    _overlay(cfg, _bag(org).get("pipeline_followups"), ("send_hour", "high_priority_only"))
+    _overlay(cfg, _bag(org).get("org_report"), ("send_hour", "weekday"))
     _overlay(cfg, raw, (*_FLAGS, *_NUMBERS))
     try:
         cfg["recipients"] = clean_recipients(raw.get("recipients"))
@@ -194,13 +195,15 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
 
 
 def _had_week(db: Session, org_id: uuid.UUID, report_date: date) -> bool:
-    """Whether the weekly part, or the weekly email it replaced, went out in the 6 days before."""
+    """Whether the weekly part, or the weekly email it replaced, went out in the 6 days before.
+    One still being sent counts; one that failed does not."""
     since = report_date - timedelta(days=6)
     return db.query(AdsDailyReport.id).filter(
         AdsDailyReport.org_id == org_id, AdsDailyReport.report_date >= since,
         AdsDailyReport.report_date < report_date, AdsDailyReport.facts.has_key("week"),
+        AdsDailyReport.status.in_((*_OPEN, S.SENT)),
     ).first() is not None or db.query(OrgReport.id).filter(
-        OrgReport.org_id == org_id, OrgReport.period_end >= since - timedelta(days=1)).first() is not None
+        OrgReport.org_id == org_id, OrgReport.status == "sent", OrgReport.period_end >= since - timedelta(days=1)).first() is not None
 
 
 def _week(db: Session, org: Organization, report_date: date, cfg: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
@@ -227,7 +230,7 @@ def build(db: Session, org: Organization, report_date: date, *, now: datetime,
     cfg = get_settings(org)
     facts = facts_mod.build_facts(db, org, report_date, now=now, high_only=cfg["high_priority_only"])
     week = _week(db, org, report_date, cfg, now)
-    if not week and not facts_mod.has_anything(facts):
+    if not week and not render.has_content(facts, sync_note):
         return {"facts": facts, "skip": "no ads, calls, follow-ups or activity this month"}
     name = org.name or ""
     subject, body = render.render_email(facts, name, sync_note, week)
@@ -300,6 +303,13 @@ def _send_discord(db: Session, row: AdsDailyReport, org: Organization) -> Option
     return None
 
 
+def _has_destination(db: Session, org: Organization) -> bool:
+    from app.services.discord_notify import get_channel_mapping
+
+    return bool((get_settings(org)["email_enabled"] and recipients_for(db, org))
+                or get_channel_mapping(db, org.id, EVENT_TYPE))
+
+
 def _finish(db: Session, row: AdsDailyReport, errors: List[str], now: datetime) -> str:
     states = (row.email_status, row.discord_status)
     # A partly delivered email is not sent again, so its note outlives the retries of the other channel.
@@ -348,6 +358,10 @@ def run_report(db: Session, report_id: uuid.UUID, run_no: int, *, now: Optional[
         row.error, row.next_attempt_at = "the report was turned off", None
         db.commit()
         return row.status
+    if row.status == S.PENDING and not _has_destination(db, org):
+        # Every org has the report on, so do not sync ads or call the AI for one nobody would get.
+        row.email_status = row.discord_status = S.SKIPPED
+        return _settle(db, row, now)
     if row.status == S.PENDING:
         try:
             note = refresh_ads(db, org, row.report_date)

@@ -190,7 +190,9 @@ def test_no_account_or_no_spend(db):
 
     db.query(OAuthToken).filter(OAuthToken.org_id == w.org.id).delete()
     f = w.build()
-    assert f["has_ads"] is f["ads_connected"] is False and not F.has_anything(f)
+    from app.services import ads_report_render as R
+
+    assert f["has_ads"] is f["ads_connected"] is False and not R.has_content(f)
 
 
 @needs_pg
@@ -697,12 +699,10 @@ def test_on_by_default_and_follows_what_the_org_chose_for_the_old_emails():
                                        "email_enabled": True, "recipients": []}
     old = {"pipeline_followups": {"enabled": False, "send_hour": 6, "high_priority_only": False}}
     cfg = R.get_settings(_bare(old))
-    assert (cfg["enabled"], cfg["send_hour"], cfg["high_priority_only"]) == (False, 6, False)
-    old["org_report"] = {"enabled": True, "weekday": 4, "send_hour": "x"}
+    assert (cfg["enabled"], cfg["send_hour"], cfg["high_priority_only"]) == (True, 6, False)
+    old["org_report"] = {"enabled": False, "weekday": 4, "send_hour": "x"}
     cfg = R.get_settings(_bare(old))
     assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (True, 4, 6)
-    # The weekly report's switch decides, even where the follow-ups email was still on.
-    assert not R.get_settings(_bare({"pipeline_followups": {"enabled": True}, "org_report": {"enabled": False}}))["enabled"]
     off = _bare({**old, "ads_report": {"enabled": False, "weekday": 99, "send_hour": True}})
     cfg = R.get_settings(off)  # its own settings win, and junk is ignored or clamped
     assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (False, 6, 6) and R.due_date(off, NOW) is None
@@ -967,6 +967,38 @@ def test_an_org_with_nothing_to_say_is_skipped(db, sending):
 
 
 @needs_pg
+def test_nothing_is_built_for_an_org_nobody_would_hear_about(db, sending, monkeypatch):
+    from app.services import discord_notify
+
+    w = sending
+    monkeypatch.setattr(discord_notify, "get_channel_mapping", lambda *_a: None)
+    w.R.merge_settings(w.org, {"email_enabled": False}, now=NOW)
+    db.flush()
+    monkeypatch.setattr(w.R, "build", lambda *_a, **_k: pytest.fail("built"))
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "skipped"
+    assert "nowhere to send it" in w.row().error
+
+
+@needs_pg
+def test_empty_sections_are_left_out(db, sending):
+    w = sending
+    _no_recent_spend(w)
+    db.delete(w.account)  # no ads connected at all
+    _cold(w, "Quiet")
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    row = w.row()
+    embeds = [e for m in row.discord_messages for e in m]
+    assert [e["title"] for e in embeds] == ["Rep & Co Daily Recap: Wed, Dec 30 · Follow up with"]
+    text = embeds[0]["description"]
+    for part in (row.html, text):
+        assert "Quiet Test" in part
+        for empty in ("Scoreboard", "calendar", "no-shows", "Month to Date", "ads", "Ads", "ROAS", "This week"):
+            assert empty not in part
+
+
+@needs_pg
 def test_without_recent_ads_the_rest_still_goes_out(db, sending):
     w = sending
     _no_recent_spend(w)
@@ -1065,7 +1097,12 @@ def test_a_missed_weekly_part_comes_the_day_after_and_only_then(db, sending, wee
     row.facts = {k: v for k, v in row.facts.items() if k != "week"}
     db.flush()
     assert has_week()
-    db.add(OrgReport(org_id=w.org.id, period_start=DAY - timedelta(days=7), period_end=DAY - timedelta(days=1), status="sent"))
+    row.facts, row.status = {**row.facts, "week": {}}, "failed"
+    old = OrgReport(org_id=w.org.id, period_start=DAY - timedelta(days=7), period_end=DAY - timedelta(days=1), status="failed")
+    db.add(old)
+    db.flush()
+    assert has_week()  # neither reached anyone
+    old.status = "sent"
     db.flush()
     assert not has_week()  # the old weekly email went out yesterday
 

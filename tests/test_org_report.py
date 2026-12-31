@@ -34,13 +34,13 @@ def _render(out, ai_attempted=True):
     return R.render_week(PERIOD, _sections(), out, ai_attempted=ai_attempted)
 
 
-def test_render_without_ai_shows_data_reasons_and_safe_links(monkeypatch):
+def test_render_without_ai_shows_the_data_and_safe_links(monkeypatch):
     monkeypatch.setattr(R.settings, "FRONTEND_URL", "https://app.test/")
     body, lines = _render(None)
     assert "This week (Nov 30 to Dec 6)" in body
     assert "AI recommendations are not available this week" in body and "AI-generated" not in body
     assert "Cash &lt;b&gt;" in body and "No comparison yet." in body
-    assert "3 Instagram posts in the last 28 days; need 8." in body  # insufficient: the reason is shown
+    assert "Content plan" not in body and "3 Instagram posts" not in body  # nothing to show: left out
     assert "zelda" not in body.lower()  # the daily part lists the leads
     assert "https://app.test/?sop=doc%2F..%2F1%3Fx%3D%3Cy%3E" in body and "How to &lt;VSL&gt;" in body
     assert "(carried over)" in body
@@ -73,6 +73,13 @@ def test_partial_kpis_carry_their_note_and_no_change():
 
     assert lines(PARTIAL) == ["Cash: $500", "KPIs were entered on 1 of 7 days."]
     assert "-90%" in lines(OK)[0]
+
+
+def test_a_week_without_anything_to_show_is_empty():
+    none = [Section(k, INSUFFICIENT, reason="No data.") for k in ("kpis", "leads", "content", "roadmap")]
+    assert R.render_week(PERIOD, none, None, ai_attempted=False) == ("", [])
+    none[2] = Section("content", OK, horizon=Horizon(note="No angle has won yet."), facts=[])
+    assert R.render_week(PERIOD, none, None, ai_attempted=False)[0] == ""
 
 
 def test_leads_alone_count_only_with_action_items(monkeypatch):

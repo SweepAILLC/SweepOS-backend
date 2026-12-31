@@ -448,10 +448,9 @@ def turn_off(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr
 
 
 def scale(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr: Dict[str, Any],
-          min_roas: Optional[float], ready_alerts: Dict[str, str], off: Sequence[Dict[str, Any]],
-          currency: Optional[str] = None) -> Dict[str, Any]:
+          min_roas: Optional[float], ready_alerts: Dict[str, str], off: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     off_ids = {x["id"] for x in off}
-    picks, running = [], []
+    picks = []
     for eid, meta in launch["adset"].items():
         if (not tree.active("adset", eid) or not week["adset"].get(eid, {}).get("spend_cents")
                 or eid in off_ids or tree.campaign_of("adset", eid) in off_ids):
@@ -459,30 +458,14 @@ def scale(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr: D
         c = attr["by"]["adset"].get(eid, _blank())
         roas = _roas(c["cash_cents"], meta["spend_cents"]) or 0
         row = {"level": "adset", "id": eid, "name": tree.name("adset", eid), "spend_cents": meta["spend_cents"],
-               "calls": c["booked_calls"], "closes": c["deals_closed"], "roas": roas, "results": meta["results"],
-               "cost_per_result": _div(meta["spend_cents"], meta["results"]) if meta["lead_goal"] else None}
-        running.append(row)
+               "calls": c["booked_calls"], "closes": c["deals_closed"], "roas": roas, "results": meta["results"]}
         learning = (tree.rows["adset"][eid].learning_stage or "").upper() == "LEARNING"
         if eid in ready_alerts:
             picks.append({**row, "why": ready_alerts[eid]})
         elif c["deals_closed"] >= 2 and min_roas and roas >= min_roas and not learning:
             picks.append({**row, "why": f"{c['deals_closed']} closes at {roas:.2f}x, above your {min_roas:.2f}x minimum"})
     picks.sort(key=lambda r: (-r["roas"], -r["calls"]))
-    if picks:
-        return {"picks": picks[:3], "note": None}
-    if not running:
-        return {"picks": [], "note": "None: no ad set is running."}
-    first = min(running, key=lambda r: (-r["roas"], -r["calls"], r["cost_per_result"] or float("inf")))
-    if first["roas"]:
-        lead = f"at {first['roas']:.2f}x with {first['closes']} close{'s' if first['closes'] != 1 else ''}"
-    elif first["calls"]:
-        lead = f"with {first['calls']} call{'s' if first['calls'] != 1 else ''} booked and no close yet"
-    elif first["cost_per_result"]:
-        lead = f"at {money(first['cost_per_result'], currency)} per result and no calls tied to it yet"
-    else:
-        return {"picks": [], "note": "None yet: no running ad set has a result to build on."}
-    return {"picks": [], "note": "None yet: no ad set has enough steady results or closes to add budget safely. "
-                                 f"First in line: {first['name']}, {lead}."}
+    return {"picks": picks[:3]}
 
 
 def _alerts(db: Session, org_id: uuid.UUID, now: datetime, currency: Optional[str]) -> Dict[str, Dict[str, str]]:
@@ -748,13 +731,6 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
     }
 
 
-def has_anything(f: Dict[str, Any]) -> bool:
-    """False for an org with no recent ads, calls, leads to chase or activity this month."""
-    month = f["month"]
-    return bool(f["has_ads"] or f["calls_yesterday"]["booked"] or f["follow_ups"]["items"] or any(
-        month[k] for k in ("cash_cents", "spend_cents", "visitors", "conversations", "booked", "taken", "closed")))
-
-
 def _ads_facts(db: Session, org: Organization, account: MetaAdAccount, tree: Structure, day: date, now: datetime):
     """(the ad parts, sales since launch, sales this week), or Nones without spend in the last 7 days."""
     from app.services.ads_targets import effective_targets
@@ -829,9 +805,8 @@ def _ads_facts(db: Session, org: Organization, account: MetaAdAccount, tree: Str
         "levels": _comparison(tree, week, attr_week, source),
         "closes": _closes(db, org.id, attr, tree, day),
         "campaigns": campaigns,
-        "scale": scale(tree, launch, week, attr, targets.get("min_roas"), alerts["scale_ready"], off, account.currency),
+        "scale": scale(tree, launch, week, attr, targets.get("min_roas"), alerts["scale_ready"], off),
         "turn_off": off,
-        "has_target": bool(per_call or per_result),
         "staying_on": [c for c in campaigns if c["delivering"] and c["id"] not in off_ids][:4],
         "rejected": sorted(tree.name("ad", a.meta_ad_id) for a in tree.ads
                            if (a.effective_status or "").upper() in _REJECTED
