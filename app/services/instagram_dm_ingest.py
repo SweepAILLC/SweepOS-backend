@@ -178,8 +178,9 @@ def upsert_conversation(
     referral: Optional[Dict[str, Any]],
     source_type: str,
     ig_account_id: Optional[str] = None,
-) -> InstagramConversation:
+) -> Optional[InstagramConversation]:
     """Create the thread if new (first touch decides its source), else widen its time range.
+    None when the message belongs to the part of the thread someone deleted in Sweep.
     `ig_account_id` is the connected account that received it; DM sales signals mine only the
     threads of the account connected now."""
     db.execute(
@@ -207,6 +208,8 @@ def upsert_conversation(
         .populate_existing()
         .one()
     )
+    if convo.deleted_through is not None and sent_at <= convo.deleted_through:
+        return None
     if convo.first_message_at is None or sent_at < convo.first_message_at:
         convo.first_message_at = sent_at
     if convo.last_message_at is None or sent_at > convo.last_message_at:
@@ -262,11 +265,13 @@ def _wipe_deleted(
         )
         .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
     )
-    convo_id = db.execute(
-        select(InstagramConversation.id).where(
+    convo_id, deleted_through = db.execute(
+        select(InstagramConversation.id, InstagramConversation.deleted_through).where(
             InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == participant_id
         )
-    ).scalar_one()
+    ).one()
+    if deleted_through is not None and sent_at <= deleted_through:
+        return  # already gone with the conversation, and it cannot come back
     db.execute(
         pg_insert(InstagramDmEvent.__table__)
         .values(
@@ -371,6 +376,8 @@ def ingest_messaging_event(
         db, org_id, participant_id=participant_id, sent_at=sent_at, inbound=not outbound,
         referral=referral, source_type=_source_type(referral, message), ig_account_id=ig_business_id,
     )
+    if convo is None:
+        return None
     text = message.get("text")
     text_encrypted = encrypt_token(text[:MAX_TEXT_CHARS]) if isinstance(text, str) and text else None
 

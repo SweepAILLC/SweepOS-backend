@@ -202,9 +202,10 @@ def reconcile_org(db: Session, org_id: uuid.UUID, *, max_threads: int = MAX_THRE
             .first()
         )
         updated = _parse_time(conv.get("updated_time"))
-        if ours is not None and updated is not None and ours.last_message_at is not None:
-            if updated <= _aware(ours.last_message_at):
-                continue  # nothing newer than what the webhook already gave us
+        # A conversation deleted in Sweep has no last message, only the point it was deleted up to.
+        seen = (ours.last_message_at or ours.deleted_through) if ours is not None else None
+        if updated is not None and seen is not None and updated <= _aware(seen):
+            continue  # nothing newer than what the webhook already gave us
         try:
             data = get(
                 conv["id"],
@@ -224,7 +225,7 @@ def reconcile_org(db: Session, org_id: uuid.UUID, *, max_threads: int = MAX_THRE
         row = ours or _thread(db, org_id, lead_id)
         if row is not None:
             username = (lead.get("username") or "").strip()
-            if username and not row.participant_username:
+            if username and not row.participant_username and row.last_message_at is not None:
                 row.participant_username = username[:255]
             row.history_checked_at = datetime.now(timezone.utc)
         db.commit()

@@ -35,6 +35,7 @@ from app.models.user import User
 from app.services import instagram_dm_pipeline as pipeline
 from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
+from app.services import instagram_dm_delete as deletion
 from app.services import instagram_dm_assignment as assignment
 from app.services import instagram_dm_link as linking
 from app.services.client_merge_service import lost_to_another_change
@@ -251,7 +252,7 @@ def _get_conv(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID) -> Instagram
         .filter(InstagramConversation.id == thread_id, InstagramConversation.org_id == org_id)
         .first()
     )
-    if conv is None:
+    if conv is None or deletion.is_deleted(conv):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv
 
@@ -521,6 +522,25 @@ def get_thread(
         has_more=has_more,
         attribution=_attribution(db, org_id, conv),
     )
+
+
+@router.delete("/threads/{thread_id}", status_code=204)
+def delete_thread(
+    thread_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete the conversation from Sweep for everyone in the org. Admins and owners only.
+    It stays on Instagram, and shows again here only if a new message arrives."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    if not user_can_manage_org_integrations(current_user, db):
+        raise HTTPException(status_code=403, detail="Only an admin can delete conversations.")
+    with _card_conflicts(db, org_id, thread_id):
+        deleted = deletion.delete_conversation(db, org_id, conv.id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return Response(status_code=204)
 
 
 def _attribution(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Optional[Attribution]:
@@ -915,7 +935,10 @@ def client_threads(
         )
     has_any = (
         bool(suggested)
-        or db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).first() is not None
+        or db.query(InstagramConversation.id)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.last_message_at.isnot(None))
+        .first()
+        is not None
     )
     return ClientThreadsResponse(
         linked=[], suggestions=_summaries(db, org_id, suggested), has_conversations=has_any

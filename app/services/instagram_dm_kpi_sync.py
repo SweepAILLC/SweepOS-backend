@@ -193,6 +193,7 @@ def compute_org_days(
             InstagramConversation.pitched_at,
             InstagramConversation.client_id,
             InstagramConversation.history_checked_at,
+            InstagramConversation.deleted_through,
         )
         .filter(
             InstagramConversation.org_id == org_id,
@@ -211,7 +212,8 @@ def compute_org_days(
         .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id.in_(ids))
         .all()
     )
-    known = {c.id for c in convs if c.history_checked_at is not None}
+    # A conversation deleted in Sweep that continues later did not start with what is stored now.
+    known = {c.id for c in convs if c.history_checked_at is not None and c.deleted_through is None}
     days = count_dm_days(events, {c.id: c.pitched_at for c in convs}, tz, start, end, known)
     clients = {c.client_id for c in convs if c.client_id}
     for d, n in _bookings_by_day(db, org_id, clients, tz, start, end).items():

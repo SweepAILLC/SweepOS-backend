@@ -79,7 +79,11 @@ def dm_activity(db: Session, org_id: uuid.UUID, client_id: uuid.UUID) -> Optiona
     """The lead's Instagram thread(s) in the SWEEP Setter inbox: who owned it and who replied."""
     convos = (
         db.query(InstagramConversation)
-        .filter(InstagramConversation.org_id == org_id, InstagramConversation.client_id == client_id)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.client_id == client_id,
+            InstagramConversation.last_message_at.isnot(None),  # not deleted in Sweep
+        )
         .all()
     )
     if not convos:
