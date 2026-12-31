@@ -49,6 +49,19 @@ from app.schemas.funnel import (
 )
 from sqlalchemy.orm.attributes import flag_modified
 from app.services.funnel_dashboard import is_video_tracking_event_name
+from app.services.funnel_tracking_rules import (
+    PAGE_HOST_KEY,
+    event_host,
+    hidden_test_event_count,
+    is_test_event,
+    load_steps,
+    lock_funnel,
+    real_events,
+    record_step_change,
+    step_signature,
+    steps_note,
+    steps_window_start,
+)
 
 router = APIRouter()
 
@@ -387,6 +400,30 @@ def get_funnel(
     return FunnelWithSteps(**funnel_dict)
 
 
+@router.get("/{funnel_id}/tracking-snippet")
+def get_funnel_tracking_snippet(
+    funnel_id: UUID,
+    kind: str = Query("visitor"),
+    video_selector: Optional[str] = Query(None, max_length=200),
+    event_prefix: Optional[str] = Query(None, max_length=20),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Tracking code to paste on the funnel's pages (visitor, video or steps)."""
+    from app.services.funnel_snippets import build_snippet
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    funnel = db.query(Funnel).filter(Funnel.id == funnel_id, Funnel.org_id == org_id).first()
+    if not funnel:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funnel not found")
+    try:
+        return build_snippet(
+            kind, funnel.id, load_steps(db, funnel), video_selector=video_selector, event_prefix=event_prefix
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
 @router.patch("/{funnel_id}", response_model=FunnelSchema)
 def update_funnel(
     funnel_id: UUID,
@@ -549,10 +586,7 @@ def create_funnel_step(
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     
     # Verify funnel exists and belongs to org
-    funnel = db.query(Funnel).filter(
-        Funnel.id == funnel_id,
-        Funnel.org_id == org_id
-    ).first()
+    funnel = lock_funnel(db, org_id, funnel_id)
     
     if not funnel:
         raise HTTPException(
@@ -564,8 +598,10 @@ def create_funnel_step(
     step_dict['org_id'] = org_id
     step_dict['funnel_id'] = funnel_id
     
+    before = step_signature(load_steps(db, funnel))
     step = FunnelStep(**step_dict)
     db.add(step)
+    record_step_change(db, funnel, before)
     db.commit()
     db.refresh(step)
     return step
@@ -583,23 +619,26 @@ def update_funnel_step(
     # Get selected org_id from user object (set by get_current_user)
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     
+    funnel = lock_funnel(db, org_id, funnel_id)
     step = db.query(FunnelStep).filter(
         FunnelStep.id == step_id,
         FunnelStep.funnel_id == funnel_id,
         FunnelStep.org_id == org_id
     ).first()
     
-    if not step:
+    if not funnel or not step:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Step not found"
         )
     
+    before = step_signature(load_steps(db, funnel))
     update_data = step_update.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(step, field, value)
     
     step.updated_at = datetime.utcnow()
+    record_step_change(db, funnel, before)
     db.commit()
     db.refresh(step)
     return step
@@ -616,19 +655,22 @@ def delete_funnel_step(
     # Get selected org_id from user object (set by get_current_user)
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     
+    funnel = lock_funnel(db, org_id, funnel_id)
     step = db.query(FunnelStep).filter(
         FunnelStep.id == step_id,
         FunnelStep.funnel_id == funnel_id,
         FunnelStep.org_id == org_id
     ).first()
     
-    if not step:
+    if not funnel or not step:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Step not found"
         )
     
+    before = step_signature(load_steps(db, funnel))
     db.delete(step)
+    record_step_change(db, funnel, before)
     db.commit()
     return None
 
@@ -656,6 +698,7 @@ def reorder_funnel_steps(
             detail="Funnel not found"
         )
     
+    before = step_signature(load_steps(db, funnel))
     # Update step orders
     for item in step_orders:
         step_id = UUID(item['step_id'])
@@ -671,6 +714,7 @@ def reorder_funnel_steps(
             step.step_order = new_order
             step.updated_at = datetime.utcnow()
     
+    record_step_change(db, funnel, before)
     db.commit()
     
     # Return updated steps
@@ -686,6 +730,7 @@ def reorder_funnel_steps(
 @router.post("/events", response_model=EventResponse, status_code=status.HTTP_202_ACCEPTED)
 def ingest_event(
     event_data: EventIn,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """
@@ -744,6 +789,11 @@ def ingest_event(
         event_metadata = dict(event_data.metadata or {})
         if event_data.idempotency_key:
             event_metadata["idempotency_key"] = event_data.idempotency_key
+        # Always the server's reading of the host, never one the page claims.
+        host = event_host(event_metadata, request.headers.get("origin"))
+        event_metadata.pop(PAGE_HOST_KEY, None)
+        if host:
+            event_metadata[PAGE_HOST_KEY] = host
 
         event = Event(
             org_id=org_id,
@@ -755,6 +805,7 @@ def ingest_event(
             session_id=event_data.session_id,
             event_metadata=event_metadata,
             payload=event_data.metadata,  # Store metadata in payload for backward compatibility
+            is_test=is_test_event(funnel, host),
             occurred_at=event_timestamp,
             received_at=datetime.utcnow()
         )
@@ -1275,7 +1326,7 @@ def get_funnel_health(
     # This is more reliable than occurred_at which depends on client clock
     last_event = db.query(Event).filter(
         Event.funnel_id == funnel_id,
-        Event.org_id == org_id
+        Event.org_id == org_id,
     ).order_by(desc(Event.received_at)).first()
     
     # Use received_at for last event time (when we actually received it)
@@ -1306,7 +1357,8 @@ def get_funnel_health(
     events_in_last_hour = db.query(Event).filter(
         Event.funnel_id == funnel_id,
         Event.org_id == org_id,
-        Event.received_at >= one_hour_ago
+        Event.received_at >= one_hour_ago,
+        real_events(),
     ).all()
     
     events_count = len(events_in_last_hour)
@@ -1368,7 +1420,8 @@ def get_funnel_health(
     # Total events - count all events for this funnel
     total_events = db.query(func.count(Event.id)).filter(
         Event.funnel_id == funnel_id,
-        Event.org_id == org_id
+        Event.org_id == org_id,
+        real_events(),
     ).scalar() or 0
     
     return FunnelHealth(
@@ -1441,6 +1494,26 @@ def get_funnel_analytics(
         FunnelStep.org_id == org_id
     ).order_by(asc(FunnelStep.step_order)).all()
     
+    # Calculate date range (explicit start/end from the shared date-range filter wins)
+    from app.services.date_window import explicit_window, org_tz
+
+    window = explicit_window(db, org_id, start, end)
+    if window is not None:
+        start_date, end_date = window
+    else:
+        end_date = datetime.utcnow()
+        start_date = end_date - timedelta(days=range_days)
+    # Step counts, conversions and the source tables start at the last step change; bookings
+    # and revenue don't depend on the step list, so they keep the full range.
+    steps_from = steps_window_start(funnel, start_date)
+    note, before_change = steps_note(funnel, start_date, end_date, org_tz(db, org_id))
+    reset_info = {
+        "steps_changed_at": funnel.steps_changed_at,
+        "steps_note": note,
+        "range_before_steps_change": before_change,
+        "hidden_test_events": hidden_test_event_count(db, org_id, funnel_id, start_date, end_date),
+    }
+
     if not steps:
         return FunnelAnalytics(
             funnel_id=funnel_id,
@@ -1452,18 +1525,9 @@ def get_funnel_analytics(
             bookings=0,
             revenue_cents=0,
             top_utm_sources=[],
-            top_referrers=[]
+            top_referrers=[],
+            **reset_info,
         )
-    
-    # Calculate date range (explicit start/end from the shared date-range filter wins)
-    from app.services.date_window import explicit_window
-
-    window = explicit_window(db, org_id, start, end)
-    if window is not None:
-        start_date, end_date = window
-    else:
-        end_date = datetime.utcnow()
-        start_date = end_date - timedelta(days=range_days)
     
     # Get step counts: one grouped query instead of one per step
     totals_rows = db.query(
@@ -1474,8 +1538,9 @@ def get_funnel_analytics(
         Event.funnel_id == funnel_id,
         Event.org_id == org_id,
         Event.event_name.in_({s.event_name for s in steps}),
-        Event.occurred_at >= start_date,
-        Event.occurred_at <= end_date
+        Event.occurred_at >= steps_from,
+        Event.occurred_at <= end_date,
+        real_events(),
     ).group_by(Event.event_name).all()
     step_counts = build_step_counts(
         steps, {name: (int(events), int(uniques)) for name, events, uniques in totals_rows}
@@ -1489,8 +1554,9 @@ def get_funnel_analytics(
             Event.funnel_id == funnel_id,
             Event.org_id == org_id,
             Event.event_name == first_step.event_name,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Event.visitor_id.isnot(None)
         ).scalar() or 0
     
@@ -1502,8 +1568,9 @@ def get_funnel_analytics(
             Event.funnel_id == funnel_id,
             Event.org_id == org_id,
             Event.event_name == last_step.event_name,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Event.visitor_id.isnot(None)
         ).scalar() or 0
     else:
@@ -1520,7 +1587,8 @@ def get_funnel_analytics(
         Event.org_id == org_id,
         Event.event_name == "payment_succeeded",
         Event.occurred_at >= start_date,
-        Event.occurred_at <= end_date
+        Event.occurred_at <= end_date,
+        real_events(),
     ).scalar() or 0
     
     # Revenue from metadata — aggregate in SQL (avoid loading every payment row into Python).
@@ -1534,6 +1602,7 @@ def get_funnel_analytics(
               AND event_name = 'payment_succeeded'
               AND occurred_at >= :start
               AND occurred_at <= :end
+              AND is_test IS NOT TRUE
               AND event_metadata IS NOT NULL
               AND (event_metadata::jsonb ? 'amount_cents')
             """
@@ -1561,8 +1630,9 @@ def get_funnel_analytics(
         .filter(
             Event.funnel_id == funnel_id,
             Event.org_id == org_id,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Session.utm.isnot(None),
         )
         .yield_per(2000)
@@ -1623,8 +1693,9 @@ def get_funnel_analytics(
         .filter(
             Event.funnel_id == funnel_id,
             Event.org_id == org_id,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Session.referrer.isnot(None),
         )
         .yield_per(2000)
@@ -1686,7 +1757,8 @@ def get_funnel_analytics(
         bookings=bookings,
         revenue_cents=revenue_cents,
         top_utm_sources=top_utm_sources,
-        top_referrers=top_referrers
+        top_referrers=top_referrers,
+        **reset_info,
     )
 
 
@@ -1800,7 +1872,7 @@ def explore_events(
             referrer_data = None
             if event.session_id:
                 session = db.query(Session).filter(
-                    Session.org_id == current_user.org_id,
+                    Session.org_id == org_id,
                     Session.session_id == event.session_id
                 ).first()
                 if session:
@@ -1817,6 +1889,7 @@ def explore_events(
                 "metadata": event.event_metadata,
                 "utm": utm_data,  # UTM parameters from session
                 "referrer": referrer_data,  # Referrer from session
+                "is_test": bool(event.is_test),
                 "occurred_at": event.occurred_at.isoformat() if event.occurred_at else None,
                 "received_at": event.received_at.isoformat() if event.received_at else None
             })

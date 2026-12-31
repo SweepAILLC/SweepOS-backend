@@ -73,6 +73,16 @@ def mcp_scopes() -> list[str]:
     return [s.strip() for s in (settings.MCP_SCOPES or "clients:read").split() if s.strip()]
 
 
+# Advertised so a client can ask for it, but not part of the default grant: a connection that
+# names no scope stays without it, and the org switches still decide whether a write runs.
+OPT_IN_SCOPES = ("funnels:write",)
+
+
+def advertised_scopes() -> list[str]:
+    scopes = mcp_scopes()
+    return scopes + [s for s in OPT_IN_SCOPES if s not in scopes]
+
+
 def assert_resource_allowed(resource: Optional[str]) -> str:
     """Validate Claude's RFC 8707 resource param (when present) against our MCP URL."""
     expected = mcp_resource()

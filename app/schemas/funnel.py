@@ -1,9 +1,11 @@
 import json
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import List, Literal, Optional, Dict, Any
 from datetime import date, datetime
 from uuid import UUID
+
+from app.services.funnel_tracking_rules import clean_test_hosts
 
 
 class FunnelStepBase(BaseModel):
@@ -39,6 +41,8 @@ class FunnelBase(BaseModel):
     slug: Optional[str] = None
     domain: Optional[str] = None
     env: Optional[str] = None
+    # Page hosts whose events are test traffic (localhost and private addresses always are).
+    test_hosts: Optional[List[str]] = None
 
 
 class FunnelCreate(FunnelBase):
@@ -51,6 +55,11 @@ class FunnelCreate(FunnelBase):
         if self.source == "ghl" and not self.ghl_funnel_id:
             raise ValueError("ghl_funnel_id is required when source is 'ghl'")
         return self
+
+    @field_validator("test_hosts")
+    @classmethod
+    def _valid_hosts(cls, value):
+        return clean_test_hosts(value) if value is not None else None
 
 
 class FunnelGhlPairIn(BaseModel):
@@ -73,6 +82,12 @@ class FunnelUpdate(BaseModel):
     slug: Optional[str] = None
     domain: Optional[str] = None
     env: Optional[str] = None
+    test_hosts: Optional[List[str]] = None
+
+    @field_validator("test_hosts")
+    @classmethod
+    def _valid_hosts(cls, value):
+        return clean_test_hosts(value) if value is not None else None
 
     @model_validator(mode="after")
     def _name_not_blank(self):
@@ -95,6 +110,7 @@ class Funnel(FunnelBase):
     ghl_config: Optional[Dict[str, Any]] = None
     # True when a custom webhook URL is live (Settings -> Integrations -> Funnel webhooks).
     webhook_enabled: bool = False
+    steps_changed_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     steps: List[FunnelStep] = []
@@ -258,6 +274,11 @@ class FunnelAnalytics(BaseModel):
     revenue_cents: int = 0
     top_utm_sources: List[UTMSourceStats] = []
     top_referrers: List[ReferrerStats] = []
+    # Step counts start at the last step change when it falls inside the range.
+    steps_changed_at: Optional[datetime] = None
+    steps_note: Optional[str] = None
+    range_before_steps_change: bool = False
+    hidden_test_events: int = 0
 
 
 class EventExplorerFilter(BaseModel):

@@ -63,6 +63,7 @@ from app.schemas.permission import (
 )
 from app.models.organization_tab_permission import OrganizationTabPermission
 from app.models.portal_todo import PortalTodo
+from app.services.funnel_tracking_rules import real_events, steps_window_start
 from app.services.kpi_org_totals import fold_org_daily_totals
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.models.org_kpi_benchmark import OrgKpiBenchmark
@@ -982,6 +983,7 @@ def get_global_health(
                 SELECT COUNT(e.id)::bigint AS cnt
                 FROM events e
                 INNER JOIN first_steps fs ON e.funnel_id = fs.funnel_id AND e.event_name = fs.event_name
+                WHERE e.is_test IS NOT TRUE
             """)
         ).fetchone()
         funnel_first_all = int(row_all[0] or 0) if row_all else 0
@@ -996,7 +998,7 @@ def get_global_health(
                 SELECT COUNT(e.id)::bigint AS cnt
                 FROM events e
                 INNER JOIN first_steps fs ON e.funnel_id = fs.funnel_id AND e.event_name = fs.event_name
-                WHERE e.occurred_at >= :thirty
+                WHERE e.occurred_at >= :thirty AND e.is_test IS NOT TRUE
             """),
             {"thirty": thirty_days_ago},
         ).fetchone()
@@ -1007,11 +1009,13 @@ def get_global_health(
         funnel_first_30d = 0
 
     unique_visitors_all = db.query(func.count(func.distinct(Event.visitor_id))).filter(
-        Event.visitor_id.isnot(None)
+        Event.visitor_id.isnot(None),
+        real_events(),
     ).scalar() or 0
     unique_visitors_30d = db.query(func.count(func.distinct(Event.visitor_id))).filter(
         Event.visitor_id.isnot(None),
         Event.occurred_at >= thirty_days_ago,
+        real_events(),
     ).scalar() or 0
 
     orgs_stripe = db.query(func.count(func.distinct(OAuthToken.org_id))).filter(
@@ -1393,7 +1397,8 @@ def get_organization_dashboard(
     
     total_visitors = db.query(func.count(func.distinct(Event.visitor_id))).filter(
         Event.org_id == org_id,
-        Event.visitor_id.isnot(None)
+        Event.visitor_id.isnot(None),
+        real_events(),
     ).scalar() or 0
     
     # Stripe stats (align with Stripe dashboard: active + trialing for MRR/subs; revenue from Treasury or Payment)
@@ -1474,6 +1479,7 @@ def get_organization_dashboard(
                 step_counts=[]
             ))
             continue
+        steps_from = steps_window_start(funnel, start_date)
         step_counts_list: List[FunnelStepConversion] = []
         previous_count: Optional[int] = None
         for step in steps:
@@ -1481,8 +1487,9 @@ def get_organization_dashboard(
                 Event.funnel_id == funnel.id,
                 Event.org_id == org_id,
                 Event.event_name == step.event_name,
-                Event.occurred_at >= start_date,
-                Event.occurred_at <= end_date
+                Event.occurred_at >= steps_from,
+                Event.occurred_at <= end_date,
+                real_events(),
             ).scalar() or 0
             conversion_rate = None
             if previous_count is not None and previous_count > 0:
@@ -1500,8 +1507,9 @@ def get_organization_dashboard(
             Event.funnel_id == funnel.id,
             Event.org_id == org_id,
             Event.event_name == first_step.event_name,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Event.visitor_id.isnot(None)
         ).scalar() or 0
         last_step = steps[-1]
@@ -1509,8 +1517,9 @@ def get_organization_dashboard(
             Event.funnel_id == funnel.id,
             Event.org_id == org_id,
             Event.event_name == last_step.event_name,
-            Event.occurred_at >= start_date,
+            Event.occurred_at >= steps_from,
             Event.occurred_at <= end_date,
+            real_events(),
             Event.visitor_id.isnot(None)
         ).scalar() or 0
         overall_conversion_rate = (total_conversions / total_visitors * 100.0) if total_visitors > 0 else 0.0

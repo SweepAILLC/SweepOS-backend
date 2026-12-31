@@ -13,6 +13,7 @@ from app.models.event import Event
 from app.models.funnel import Funnel, FunnelStep
 from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
+from app.services.funnel_tracking_rules import real_events, steps_window_start
 from app.services.kpi_org_totals import fold_org_daily_totals
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.schemas.kpi import capped_pct, safe_avg, safe_pct
@@ -203,8 +204,13 @@ def _new_lead_universe(
     funnel_ids: Sequence[uuid.UUID],
     start: datetime,
     end: datetime,
+    starts: Optional[Dict[uuid.UUID, datetime]] = None,
 ) -> List[Tuple[uuid.UUID, datetime]]:
-    """Unique first-touch funnel leads in window: (client_id, captured_at)."""
+    """Unique first-touch funnel leads in window: (client_id, captured_at).
+
+    `starts` gives funnels a later start of their own (steps changed inside the window).
+    """
+    floor = {str(fid): _as_utc(at) for fid, at in (starts or {}).items()}
     if not funnel_ids:
         return []
 
@@ -229,6 +235,8 @@ def _new_lead_universe(
         if n.client_id is None:
             continue
         captured = _as_utc(n.created_at) or start
+        if captured < floor.get(str(n.funnel_id), start):
+            continue
         prev = by_client.get(n.client_id)
         if prev is None or captured < prev:
             by_client[n.client_id] = captured
@@ -245,7 +253,7 @@ def _new_lead_universe(
         if fid not in funnel_id_strs:
             continue
         captured = _parse_captured_at(prospect.get("captured_at")) or _as_utc(c.created_at)
-        if captured is None or captured < start or captured > end:
+        if captured is None or captured < floor.get(fid, start) or captured > end:
             continue
         created = _as_utc(c.created_at)
         if created is not None and abs((created - captured).total_seconds()) > 86400:
@@ -311,6 +319,12 @@ def _lp_conversion(
     visitor_ids: Set[str] = set()
     any_steps = False
 
+    # Visitors count from the last step change, so leads must too: both halves of a rate
+    # have to cover the same days.
+    starts = {f.id: at for f in funnels if (at := steps_window_start(f, start_naive)) > start_naive}
+    if starts:
+        new_lead_count = len(_new_lead_universe(db, org_id, [f.id for f in funnels], start, end, starts))
+
     for funnel in funnels:
         first = (
             db.query(FunnelStep)
@@ -327,8 +341,9 @@ def _lp_conversion(
                 Event.org_id == org_id,
                 Event.funnel_id == funnel.id,
                 Event.event_name == first.event_name,
-                Event.occurred_at >= start_naive,
+                Event.occurred_at >= steps_window_start(funnel, start_naive),
                 Event.occurred_at <= end_naive,
+                real_events(),
                 Event.visitor_id.isnot(None),
             )
             .distinct()

@@ -34,6 +34,9 @@ class Organization(Base):
     # Off by default; a human must opt the org in before any MCP agent can write
     # scorecard numbers (ad spend / scorecard override tools).
     mcp_scorecard_write_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Same idea for funnel building (create funnels, replace steps, mark test events):
+    # its own switch, because allowing scorecard writes didn't agree to this.
+    mcp_funnel_build_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
     # New-org Intelligence setup modal. Existing rows got false from the migration's server
     # default; orgs created from now on get True here, so only new orgs see the modal.
     intelligence_setup_required = Column(Boolean, nullable=False, default=True, server_default="false")

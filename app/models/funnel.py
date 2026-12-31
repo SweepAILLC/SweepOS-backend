@@ -16,6 +16,10 @@ class Funnel(Base):
     slug = Column(String, nullable=True, unique=True)  # Optional unique slug for URL matching
     domain = Column(String, nullable=True)  # Domain for URL-based funnel detection
     env = Column(String, nullable=True)  # Environment: production, staging, etc.
+    # Step analytics count from here (naive UTC); NULL = steps never changed. Test hosts are
+    # extra page hosts whose events are test traffic. See app.services.funnel_tracking_rules.
+    steps_changed_at = Column(DateTime, nullable=True)
+    test_hosts = Column(JSONB, nullable=True)
     # "sweep" (NULL on legacy rows) = Sweep-tracked page; "ghl" = paired to a GoHighLevel funnel.
     source = Column(String(16), nullable=True, default="sweep")
     # GHL pairing + sync state: ghl_funnel_id, name, domain, page paths, extra form ids, sync cursor.

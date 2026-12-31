@@ -4871,3 +4871,43 @@ def set_mcp_scorecard_write_enabled(
     db.commit()
     return {"enabled": org.mcp_scorecard_write_enabled}
 
+
+@router.get("/mcp/funnel-build")
+def get_mcp_funnel_build_enabled(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Whether this org lets an MCP agent create funnels, replace steps and mark test events."""
+    from app.models.organization import Organization
+
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    return {"enabled": bool(org.mcp_funnel_build_enabled)}
+
+
+@router.patch("/mcp/funnel-build")
+def set_mcp_funnel_build_enabled(
+    body: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Admin/owner only. Body: {"enabled": bool}. Off by default, separate from scorecard writes."""
+    from app.models.organization import Organization
+    from app.services.org_user_context import user_can_manage_org_integrations
+
+    if not user_can_manage_org_integrations(current_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization admins and owners can change this setting.",
+        )
+    org_id = getattr(current_user, "selected_org_id", current_user.org_id)
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    org.mcp_funnel_build_enabled = body.get("enabled") is True
+    org.updated_at = datetime.utcnow()
+    db.commit()
+    return {"enabled": org.mcp_funnel_build_enabled}
+

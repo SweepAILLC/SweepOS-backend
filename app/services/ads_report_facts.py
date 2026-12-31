@@ -26,6 +26,7 @@ from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
 from app.models.meta_ad_set import MetaAdSet
 from app.models.meta_campaign import MetaCampaign
 from app.models.organization import Organization
+from app.services.funnel_tracking_rules import real_events
 
 LOG = logging.getLogger(__name__)
 
@@ -678,7 +679,7 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Optional[Stru
     funnels = db.query(Funnel.id).filter(Funnel.org_id == org.id)
     visitors = int(db.query(func.count(func.distinct(Event.visitor_id))).filter(
         Event.org_id == org.id, Event.funnel_id.in_(funnels), Event.visitor_id.isnot(None),
-        Event.occurred_at >= lo, Event.occurred_at < hi).scalar() or 0)
+        Event.occurred_at >= lo, Event.occurred_at < hi, real_events()).scalar() or 0)
     convos = sum(int(d.new_conversations or 0) for d in fold_org_daily_totals(
         db.query(OrgKpiDailyEntry).filter(
             OrgKpiDailyEntry.org_id == org.id, OrgKpiDailyEntry.entry_date >= start,
