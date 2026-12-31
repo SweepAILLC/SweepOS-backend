@@ -116,8 +116,12 @@ def event_host(metadata: Any, origin: Optional[str]) -> Optional[str]:
     return page_host(sent) or page_host(origin)
 
 
+def is_test_stage(funnel: Any) -> bool:
+    return (getattr(funnel, "env", None) or "").strip().lower() in TEST_STAGES
+
+
 def is_test_event(funnel: Any, host: Optional[str]) -> bool:
-    if (getattr(funnel, "env", None) or "").strip().lower() in TEST_STAGES:
+    if is_test_stage(funnel):
         return True
     if is_local_host(host):
         return True
@@ -272,19 +276,35 @@ def step_signature(steps: Sequence[Any]) -> List[str]:
     return [s.event_name for s in steps]
 
 
+def _change_resets(db: Session, funnel: Funnel, before: List[str]) -> bool:
+    """Whether changing the `before` list needs a reset date: only if there is something to separate.
+
+    A funnel still being set up has no events for its steps, so building it isn't a reset.
+    """
+    if funnel.steps_changed_at:
+        return True
+    if not before:
+        return False
+    return (
+        db.query(Event.id)
+        .filter(Event.org_id == funnel.org_id, Event.funnel_id == funnel.id, Event.event_name.in_(before))
+        .first()
+        is not None
+    )
+
+
 def record_step_change(
     db: Session, funnel: Funnel, before: List[str], changed_at: Optional[datetime] = None
 ) -> bool:
     """Set the reset date if the step list differs from `before`. Flushes; caller commits.
 
-    The first steps of a funnel that never had any are not a change: there are no earlier
-    counts to separate them from.
+    Steps that never received an event are not a change: see `_change_resets`.
     """
     db.flush()
     changed = step_signature(load_steps(db, funnel)) != before
     if changed_at is not None:
         funnel.steps_changed_at = changed_at
-    elif changed and (before or funnel.steps_changed_at):
+    elif changed and _change_resets(db, funnel, before):
         funnel.steps_changed_at = datetime.utcnow()
     return changed
 
@@ -358,7 +378,7 @@ def replace_steps(
     relabeled = [
         w["event_name"] for w, s in zip(wanted, kept) if s and not w["keep_label"] and (s.label or None) != w["label"]
     ]
-    resets = (names != before and bool(before or funnel.steps_changed_at)) or changed_at is not None
+    resets = changed_at is not None or (names != before and _change_resets(db, funnel, before))
     result = {
         "changed": names != before or bool(relabeled),
         "resets_step_analytics": resets,

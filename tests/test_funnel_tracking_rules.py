@@ -1,4 +1,6 @@
 """Test-event detection, step reset rules and snippets (no database)."""
+import shutil
+import subprocess
 from datetime import datetime, timedelta
 from types import SimpleNamespace as NS
 from zoneinfo import ZoneInfo
@@ -125,3 +127,28 @@ def test_snippet_values_cannot_break_out():
     assert v.count("</script>") == 1 and v.count("<script>") == 1
     with pytest.raises(ValueError):
         build_snippet("video", "f", event_prefix="x'+alert(1)+'")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+@pytest.mark.parametrize("kind", ["visitor", "video", "steps"])
+def test_snippets_survive_blocked_storage(kind):
+    """With cookies blocked, reading window.localStorage throws; the page must keep working."""
+    code = build_snippet(kind, "f", [_step("q1")])["snippet"]
+    code = code[code.index("<script>") + len("<script>") : code.rindex("</script>")]
+    page = """
+    const sent = [];
+    const blocked = { get() { throw new Error('SecurityError'); }, configurable: true };
+    globalThis.window = globalThis;
+    Object.defineProperty(globalThis, 'localStorage', blocked);
+    Object.defineProperty(globalThis, 'sessionStorage', blocked);
+    globalThis.location = { origin: 'https://a.co', pathname: '/p', search: '' };
+    globalThis.document = { referrer: '', readyState: 'complete', querySelector: () => null,
+      querySelectorAll: () => [], addEventListener() {} };
+    globalThis.fetch = (u, o) => { sent.push(JSON.parse(o.body).event_name); return Promise.resolve(); };
+    """
+    check = {"visitor": "sent[0] === 'view:/p'", "video": "true", "steps": "(sweepStep('q1'), sent[0] === 'q1')"}[kind]
+    run = subprocess.run(
+        ["node", "-e", f"{page}\n{code}\nif (!({check})) throw new Error('not sent'); process.exit(0);"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr[-800:]

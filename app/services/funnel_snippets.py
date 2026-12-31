@@ -36,15 +36,16 @@ def api_base() -> str:
 
 _COMMON = """  var FUNNEL_ID = %(funnel_id)s;
   var API = %(api)s;
-  function sid(store, key) {
+  function sid(storeName, key) {
     try {
+      var store = window[storeName];  // reading it throws when the browser blocks storage
       var v = store.getItem(key);
       if (!v) { v = crypto.randomUUID(); store.setItem(key, v); }
       return v;
     } catch (e) { return null; }
   }
-  var visitorId = sid(localStorage, 'sweep_vid');
-  var sessionId = sid(sessionStorage, 'sweep_sid');
+  var visitorId = sid('localStorage', 'sweep_vid');
+  var sessionId = sid('sessionStorage', 'sweep_sid');
   function send(eventName, metadata) {
     metadata.page_url = location.origin + location.pathname;
     fetch(API + '/funnels/events', {

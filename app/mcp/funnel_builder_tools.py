@@ -170,7 +170,7 @@ def _setup(db: Session, org_id: uuid.UUID, funnel: Any) -> Dict[str, Any]:
     return {
         **_summary(funnel),
         "source": funnel.source,
-        "counts_new_events": (funnel.env or "") not in rules.TEST_STAGES,
+        "counts_new_events": not rules.is_test_stage(funnel),
         "steps_changed_at": _iso(funnel.steps_changed_at),
         "steps": [
             {
@@ -239,7 +239,7 @@ def _save(db: Session, org_id: uuid.UUID, args: dict) -> Dict[str, Any]:
     if before is not None:
         _note_before(before)
     out = {"created": created, **_summary(funnel)}
-    if (funnel.env or "") in rules.TEST_STAGES:
+    if rules.is_test_stage(funnel):
         out["warning"] = f"Stage is {funnel.env}: new events are stored as test events and don't count."
     return out
 
@@ -285,6 +285,9 @@ def _mark(db: Session, org_id: uuid.UUID, args: dict) -> Dict[str, Any]:
     funnel_id = uuid.UUID(str(args.get("funnel_id")))
     _require_org_funnel(db, org_id, funnel_id)
     host = rules.clean_host_pattern(args["host"]) if args.get("host") else None
+    for key in ("start", "end"):
+        if args.get(key) is not None and not isinstance(args[key], str):
+            raise ValueError(f"{key} must be a YYYY-MM-DD string")
     lo = hi = None
     if args.get("end"):
         lo, hi = explicit_window(db, org_id, args.get("start"), args["end"])

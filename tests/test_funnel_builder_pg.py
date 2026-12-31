@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -136,6 +137,7 @@ def test_analytics_hide_test_events_and_count_from_step_change(db, org):
 # ------------------------------------------------------------------ REST step edits
 def test_rest_step_edits_reset_only_when_the_list_changes(db, org):
     f = _funnel(db, org)
+    _event(db, f, "q1", datetime.utcnow())
     first = rules.load_steps(db, f)[0]
     edit = lambda **kw: api.update_funnel_step(f.id, first.id, FunnelStepUpdate(**kw), db=db, current_user=_user(org))
     edit(label="New label")
@@ -147,10 +149,104 @@ def test_rest_step_edits_reset_only_when_the_list_changes(db, org):
     assert f.steps_changed_at == changed
 
 
-def test_first_step_of_a_new_funnel_is_not_a_reset(db, org):
+def test_building_a_new_funnel_step_by_step_is_not_a_reset(db, org):
     f = _funnel(db, org, steps=())
-    api.create_funnel_step(f.id, FunnelStepCreate(step_order=1, event_name="q1"), db=db, current_user=_user(org))
+    add = lambda n: api.create_funnel_step(
+        f.id, FunnelStepCreate(step_order=n, event_name=f"q{n}"), db=db, current_user=_user(org)
+    )
+    add(1)
+    add(2)
     assert f.steps_changed_at is None
+    _event(db, f, "q1", datetime.utcnow())
+    add(3)
+    assert f.steps_changed_at is not None
+
+
+@pytest.mark.parametrize("edit", ["reorder", "delete"])
+def test_rest_reorder_and_delete_reset(db, org, edit):
+    f = _funnel(db, org)
+    _event(db, f, "q1", datetime.utcnow())
+    one, two = rules.load_steps(db, f)
+    if edit == "reorder":
+        orders = [{"step_id": str(one.id), "step_order": 2}, {"step_id": str(two.id), "step_order": 1}]
+        api.reorder_funnel_steps(f.id, orders, db=db, current_user=_user(org))
+        assert _names(db, f) == ["q2", "q1"]
+    else:
+        api.delete_funnel_step(f.id, one.id, db=db, current_user=_user(org))
+        assert _names(db, f) == ["q2"]
+    assert f.steps_changed_at is not None
+
+
+# ------------------------------------------------------------------ REST settings and snippets
+def test_tracking_snippet_endpoint_errors(db, org):
+    f = _funnel(db, org)
+    get = lambda who, kind: api.get_funnel_tracking_snippet(
+        f.id, kind=kind, video_selector=None, event_prefix=None, db=db, current_user=_user(who)
+    )
+    assert "q1" in get(org, "steps")["snippet"]
+    for who, kind, code in ((org, "nope", 400), (_org(db), "steps", 404)):
+        with pytest.raises(HTTPException) as err:
+            get(who, kind)
+        assert err.value.status_code == code
+
+
+def test_build_switch_needs_an_admin_and_a_real_true(db, org, monkeypatch):
+    from app.api import integrations
+    from app.services import org_user_context
+
+    save = lambda value: integrations.set_mcp_funnel_build_enabled({"enabled": value}, db=db, current_user=_user(org))
+    monkeypatch.setattr(org_user_context, "user_can_manage_org_integrations", lambda *a: False)
+    with pytest.raises(HTTPException) as err:
+        save(False)
+    assert err.value.status_code == 403 and org.mcp_funnel_build_enabled is True
+    monkeypatch.setattr(org_user_context, "user_can_manage_org_integrations", lambda *a: True)
+    assert save("true") == {"enabled": False}
+    assert save(True) == {"enabled": True}
+
+
+def test_funnels_write_is_advertised_but_not_granted_by_default():
+    from app.services.mcp_oauth_service import advertised_scopes, mcp_scopes
+
+    assert "funnels:write" in advertised_scopes() and "funnels:write" not in mcp_scopes()
+
+
+# ------------------------------------------------------------------ other funnel numbers
+def test_scorecard_visitors_leave_out_test_events(db, org):
+    from app.services.funnel_scorecard import weekly_metric_values
+
+    f = _funnel(db, org)
+    now = datetime.utcnow()
+    _event(db, f, "q1", now, "real")
+    _event(db, f, "q1", now, "dev", is_test=True)
+    week = now.date() - timedelta(days=now.weekday())
+    values, _ = weekly_metric_values(db, org.id, [week], None, f.id, {f.id}, include_ads=True)
+    assert values["visitors"] == [1]
+
+
+def test_simulator_conversion_counts_both_sides_from_the_step_change(db, org):
+    from app.models.client import Client
+    from app.services.funnel_simulator import _lp_conversion, _new_lead_universe
+
+    f = _funnel(db, org)
+    now = datetime.now(timezone.utc)
+    start, end = now - timedelta(days=20), now + timedelta(minutes=5)
+    for days, who in ((10, "old"), (1, "new")):
+        at = now - timedelta(days=days)
+        _event(db, f, "q1", at.replace(tzinfo=None), who)
+        db.add(Client(
+            id=uuid.uuid4(), org_id=org.id, first_name=who, created_at=at.replace(tzinfo=None),
+            meta={"prospect": {"funnel_id": str(f.id), "captured_at": at.isoformat()}},
+        ))
+    _event(db, f, "q1", (now - timedelta(days=1)).replace(tzinfo=None), "dev", is_test=True)
+    db.commit()
+    leads = len(_new_lead_universe(db, org.id, [f.id], start, end))
+    assert leads == 2
+    before = _lp_conversion(db, org.id, [f], leads, start, end)
+    assert (before["sample_n"], before["sample_d"]) == (2, 2)
+    f.steps_changed_at = (now - timedelta(days=5)).replace(tzinfo=None)
+    db.commit()
+    after = _lp_conversion(db, org.id, [f], leads, start, end)
+    assert (after["sample_n"], after["sample_d"]) == (1, 1)
 
 
 # ------------------------------------------------------------------ MCP tools
@@ -167,6 +263,7 @@ def test_writes_need_scope_and_their_own_switch(db, org):
 
 def test_replace_steps_previews_then_applies_and_keeps_ids(db, org):
     f = _funnel(db, org)
+    _event(db, f, "q1", datetime.utcnow())
     q2 = rules.load_steps(db, f)[1].id
     args = {"funnel_id": str(f.id), "steps": [{"event_name": "q2"}, {"event_name": "q3", "label": "Three"}]}
     preview = _call(db, org, "replace_funnel_steps", **args)
@@ -277,3 +374,17 @@ def test_scorecard_list_is_all_or_nothing(db, org):
     assert out["saved"] == 2 and count() == 2
     out = _call(db, org, "set_funnel_scorecard_metric", funnel_id=fid, edits=[{**e, "value": None} for e in good])
     assert out["saved"] == 2 and count() == 0
+
+
+def test_mark_rejects_dates_that_are_not_strings(db, org):
+    f = _funnel(db, org)
+    old = _event(db, f, "q1", datetime.utcnow() - timedelta(days=400))
+    out = _call(db, org, "mark_funnel_test_events", funnel_id=str(f.id), start=20261201, end="2026-12-31", apply=True)
+    assert out["error"] == "invalid_input" and old.is_test is None
+
+
+def test_stage_is_read_the_same_way_everywhere(db, org):
+    f = _funnel(db, org, env="Staging")
+    assert rules.is_test_event(f, "go.example.com") is True
+    assert _call(db, org, "get_funnel_setup", funnel_id=str(f.id))["counts_new_events"] is False
+    assert "warning" in _call(db, org, "save_funnel", funnel_id=str(f.id), name="G")

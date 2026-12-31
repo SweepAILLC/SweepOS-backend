@@ -903,9 +903,10 @@ def get_global_health(
     ).scalar() or 0
 
     total_funnels = db.query(func.count(Funnel.id)).scalar() or 0
-    total_events = db.query(func.count(Event.id)).scalar() or 0
+    total_events = db.query(func.count(Event.id)).filter(real_events()).scalar() or 0
     total_events_30d = db.query(func.count(Event.id)).filter(
-        Event.occurred_at >= thirty_days_ago
+        Event.occurred_at >= thirty_days_ago,
+        real_events(),
     ).scalar() or 0
 
     total_payments = db.query(func.count(StripePayment.id)).scalar() or 0
@@ -1388,11 +1389,13 @@ def get_organization_dashboard(
     active_funnels = db.query(func.count(func.distinct(Event.funnel_id))).filter(
         Event.org_id == org_id,
         Event.funnel_id.isnot(None),
-        Event.received_at >= seven_days_ago
+        Event.received_at >= seven_days_ago,
+        real_events(),
     ).scalar() or 0
     
     total_events = db.query(func.count(Event.id)).filter(
-        Event.org_id == org_id
+        Event.org_id == org_id,
+        real_events(),
     ).scalar() or 0
     
     total_visitors = db.query(func.count(func.distinct(Event.visitor_id))).filter(

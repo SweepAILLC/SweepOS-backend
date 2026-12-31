@@ -687,10 +687,7 @@ def reorder_funnel_steps(
     org_id = getattr(current_user, 'selected_org_id', current_user.org_id)
     
     # Verify funnel exists
-    funnel = db.query(Funnel).filter(
-        Funnel.id == funnel_id,
-        Funnel.org_id == org_id
-    ).first()
+    funnel = lock_funnel(db, org_id, funnel_id)
     
     if not funnel:
         raise HTTPException(
