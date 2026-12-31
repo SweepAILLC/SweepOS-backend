@@ -1,0 +1,469 @@
+"""Daily ads report against Postgres: what the facts say, what gets flagged, how it is
+rendered, and that each channel is sent once. One rolled-back transaction per test; no
+network call leaves the test."""
+import os
+import uuid
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from app.services import ads_report_facts as F
+from app.services import ads_report_render as V
+
+PG_URL = os.environ.get("TEST_POSTGRES_URL")
+needs_pg = pytest.mark.skipif(not PG_URL, reason="TEST_POSTGRES_URL not set")
+
+NOW = datetime(2026, 12, 30, 15, 0)  # 9:00 AM in Chicago
+TODAY = date(2026, 12, 30)
+DAY = date(2026, 12, 29)
+
+
+# ----- pure ---------------------------------------------------------------------------------
+
+
+def test_event_counts_take_one_action_type_per_event():
+    from app.services.meta_ads_sync_service import _extract_event_counts
+
+    got = _extract_event_counts({"actions": [
+        {"action_type": "lead", "value": "4"},
+        {"action_type": "offsite_conversion.fb_pixel_lead", "value": "4"},
+        {"action_type": "link_click", "value": "90"},
+    ]})
+    assert got["leads"] == 4 and got["link_clicks"] == 90
+    assert got["registrations"] == 0  # synced and did not happen, which is not "unknown"
+    assert set(_extract_event_counts({}).values()) == {0}
+
+
+def _meta(**kw):
+    base = {"spend_cents": 0, "impressions": 0, "clicks": 0, "results": 0, "link_clicks": 0, "landing_page_views": 0,
+            "leads": 0, "registrations": 0, "schedules": 0, "messaging_conversations": 0}
+    return {**base, **kw}
+
+
+def test_metrics_never_show_zero_for_unknown():
+    m = F.metrics_for(_meta(spend_cents=10000, impressions=5000, clicks=100, results=5, link_clicks=50,
+                            registrations=None), None, "meta")["values"]
+    assert m["cpm"] == 2000 and m["ctr"] == 2.0 and m["conversion"] == 10.0 and m["cost_per_result"] == 2000
+    assert m["cost_per_registration"] is None and m["cpl"] is None and m["cpa"] is None
+    assert F.metrics_for(_meta(spend_cents=100, results=9, link_clicks=3), None, "meta")["values"]["conversion"] is None
+    assert all(v is None for v in F.metrics_for(_meta(), None, "meta")["values"].values())
+
+
+def test_cpl_and_cost_per_call_follow_the_chosen_source():
+    meta = _meta(spend_cents=10000, leads=10, schedules=5)
+    counts = {"leads": 4, "booked_calls": 2, "live_calls": 1, "deals_closed": 1, "cash_cents": 0}
+    sweep = F.metrics_for(meta, counts, "sweep")["values"]
+    assert (sweep["cpl"], sweep["cost_per_schedule"], sweep["cpa"]) == (2500, 5000, 10000)
+    from_meta = F.metrics_for(meta, counts, "meta")["values"]
+    assert (from_meta["cpl"], from_meta["cost_per_schedule"]) == (1000, 2000)
+
+
+def test_best_and_worst_need_enough_spend_and_events():
+    def row(spend, results):
+        return {"spend_cents": spend, **F.metrics_for(_meta(spend_cents=spend, impressions=1000, results=results), None, "meta")}
+
+    rows = [row(10000, 10), row(10000, 4), row(10000, 1), row(300, 3)]
+    F.mark_best_worst(rows)
+    assert rows[0]["marks"]["cost_per_result"] == "best"
+    assert rows[1]["marks"]["cost_per_result"] == "worst"
+    assert "cost_per_result" not in rows[2]["marks"]  # one result is luck
+    assert rows[3]["marks"] == {}  # three dollars of spend
+
+
+def test_money():
+    assert [F.money(c) for c in (None, 0, 850, 800, 124000)] == ["-", "$0", "$8.50", "$8", "$1,240"]
+    assert F.money(850, "EUR") == "EUR 8.50"
+
+
+def test_pack_embeds_respects_discord_limits_and_loses_nothing():
+    lines = [f"line {i} " + "x" * 300 for i in range(60)]
+    messages = V.pack_embeds([("A", lines), ("Empty", []), ("B", ["short"])])
+    for m in messages:
+        assert len(m) <= 10 and sum(len(e["title"]) + len(e["description"]) for e in m) <= 6000
+        assert all(0 < len(e["description"]) <= 4096 for e in m)
+    text = "\n".join(e["description"] for m in messages for e in m)
+    assert all(ln in text for ln in lines) and "short" in text
+    assert "Empty" not in {e["title"] for m in messages for e in m}
+
+
+# ----- Postgres -----------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def db(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    if not PG_URL:
+        pytest.skip("TEST_POSTGRES_URL not set")
+    engine = create_engine(PG_URL)
+    conn = engine.connect()
+    outer = conn.begin()
+    session = Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
+    monkeypatch.setattr(session, "commit", session.flush)
+    monkeypatch.setattr(session, "rollback", lambda: None)
+    try:
+        yield session
+    finally:
+        session.close()
+        outer.rollback()
+        conn.close()
+        engine.dispose()
+
+
+class World:
+    """One org with a connected account: a campaign that sells and one that only collects leads."""
+
+    def __init__(self, db, settings=None):
+        from app.models.meta_ad import MetaAd
+        from app.models.meta_ad_account import MetaAdAccount
+        from app.models.meta_ad_set import MetaAdSet
+        from app.models.meta_campaign import MetaCampaign
+        from app.models.oauth_token import OAuthProvider, OAuthToken
+        from app.models.organization import Organization
+
+        self.db = db
+        self.org = Organization(id=uuid.uuid4(), name="Rep & Co", timezone="America/Chicago",
+                                notification_settings={"ads_report": settings} if settings else None)
+        db.add(self.org)
+        db.flush()
+        oid = self.org.id
+        db.add(OAuthToken(org_id=oid, provider=OAuthProvider.META_ADS, account_id="act_1", access_token="x"))
+        self.account = MetaAdAccount(org_id=oid, meta_ad_account_id="act_1", account_name="Acct", currency="USD",
+                                     last_synced_at=NOW, targets_follow_planner=False)
+        db.add(self.account)
+        db.flush()
+        self.ids = {}
+        for key, name in (("win", "Winner <b>"), ("lose", "Loser_1")):
+            c = MetaCampaign(org_id=oid, ad_account_id=self.account.id, meta_campaign_id=f"c-{key}", name=name,
+                             status="ACTIVE", effective_status="ACTIVE", daily_budget_cents=5000)
+            db.add(c)
+            db.flush()
+            s = MetaAdSet(org_id=oid, campaign_id=c.id, meta_adset_id=f"s-{key}", name=f"{key} set", effective_status="ACTIVE")
+            db.add(s)
+            db.flush()
+            ad_id = f"12021000000000{len(self.ids)}"
+            db.add(MetaAd(org_id=oid, ad_set_id=s.id, meta_ad_id=ad_id, name=f"{key} ad",
+                          effective_status="ACTIVE"))
+            self.ids[key] = ad_id
+        db.flush()
+
+    def spend(self, key, day, cents, **counts):
+        from app.models.meta_ad_insight_daily import MetaAdInsightDaily
+
+        counts = {**_meta(), "impressions": 1000, "clicks": 50, **counts, "spend_cents": cents}
+        for level, eid in (("campaign", f"c-{key}"), ("adset", f"s-{key}"), ("ad", self.ids[key])):
+            self.db.add(MetaAdInsightDaily(org_id=self.org.id, level=level, entity_id=eid,
+                                           date=day, **counts))
+        self.db.flush()
+
+    def lead(self, key, day, name="Lee", **kw):
+        from app.models.client import Client
+
+        at = datetime(day.year, day.month, day.day, 18)
+        c = Client(id=uuid.uuid4(), org_id=self.org.id, first_name=name, last_name="Test", source_channel="paid",
+                   email=f"{uuid.uuid4().hex[:8]}@example.test", created_at=at, opted_in_at=at,
+                   meta={"prospect": {"utm": {"content": self.ids[key]}}} if key else {},
+                   **{"lifecycle_state": "engaged", **kw})
+        self.db.add(c)
+        self.db.flush()
+        return c
+
+    def call(self, client, at, **kw):
+        from app.models.client_checkin import ClientCheckIn
+
+        row = ClientCheckIn(org_id=self.org.id, client_id=client.id, event_id=uuid.uuid4().hex, provider="calcom",
+                            start_time=at.replace(tzinfo=timezone.utc), attendee_email=client.email, is_sales_call=True,
+                            **{"completed": False, "cancelled": False, "no_show": False, **kw})
+        self.db.add(row)
+        self.db.flush()
+
+    def build(self, day=TODAY):
+        return F.build_facts(self.db, self.org, day, now=NOW)
+
+
+@needs_pg
+def test_no_account_or_no_spend(db):
+    w = World(db)
+    assert w.build()["has_spend"] is False
+    from app.models.oauth_token import OAuthToken
+
+    db.query(OAuthToken).filter(OAuthToken.org_id == w.org.id).delete()
+    assert w.build() is None
+
+
+@needs_pg
+def test_turn_off_blames_the_campaign_once_and_keeps_the_seller(db):
+    w = World(db)
+    w.account.target_cpr_cents = 5000
+    for i in range(4):
+        w.spend("win", DAY - timedelta(days=i), 10000, results=5, leads=5, registrations=5)
+        w.spend("lose", DAY - timedelta(days=i), 90000, results=5, leads=5, registrations=5)
+    for i in range(3):
+        c = w.lead("win", DAY - timedelta(days=2), name=f"Buyer{i}")
+        w.call(c, datetime(2026, 12, 29, 16 + i), completed=i == 0, no_show=i == 1)
+        w.lead("lose", DAY - timedelta(days=2), name=f"Quiet{i}")
+    f = w.build()
+    assert f["source"] == "sweep"
+    assert [(x["level"], x["id"]) for x in f["turn_off"]] == [("campaign", "c-lose")]
+    # The typed target is per result, so the bar is the selling campaign's cost per call: $400 / 3.
+    assert f["turn_off"][0]["why"] == "3 leads and not one call, at 27.0x what a call costs in the campaigns that book them"
+    assert [c["id"] for c in f["staying_on"]] == ["c-win"]
+    calls = f["calls_yesterday"]
+    assert (calls["booked"], calls["showed"], calls["no_show"], calls["unmarked"], calls["from_ads"]) == (3, 1, 1, 1, 3)
+    assert calls["no_shows"][0]["name"].startswith("Buyer1")
+    assert calls["no_shows"][0]["note"] is None  # this org has no Fathom, so nothing is claimed
+    assert {lv["level"]: len(lv["rows"]) for lv in f["levels"]} == {"campaign": 2, "adset": 2, "ad": 2}
+    names = [x["name"] for x in f["follow_ups"]["items"]]
+    assert any(n.startswith("Quiet") for n in names)
+    assert f["lead_quality"]["total"] == 6 and f["lead_quality"]["booked"] == 3
+
+
+@needs_pg
+def test_leads_without_ad_tags_never_flag_an_ad_for_no_calls(db):
+    w = World(db)
+    for i in range(4):
+        w.spend("win", DAY - timedelta(days=i), 90000, results=5, leads=5)
+    for _ in range(4):
+        w.call(w.lead(None, DAY - timedelta(days=1)), datetime(2026, 12, 29, 17), completed=True)
+    f = w.build()
+    assert f["source"] == "meta" and f["turn_off"] == []
+    assert f["campaigns"][0]["roas"] is None  # unknown, not 0.00x
+
+
+@needs_pg
+def test_event_totals_are_unknown_when_part_of_the_window_predates_them(db):
+    w = World(db)
+    w.spend("win", DAY, 10000, registrations=5, results=5)
+    w.spend("win", DAY - timedelta(days=1), 10000, results=5, link_clicks=None, landing_page_views=None, leads=None,
+            registrations=None, schedules=None, messaging_conversations=None)
+    row = w.build()["levels"][0]["rows"][0]
+    assert row["values"]["cost_per_registration"] is None and row["values"]["cost_per_result"] == 2000
+
+
+@needs_pg
+def test_other_orgs_numbers_never_leak_in(db):
+    a, b = World(db), World(db)
+    b.spend("win", DAY, 77700, results=3)
+    b.lead("win", DAY)
+    assert a.build()["has_spend"] is False
+    a.spend("win", DAY, 100, results=1)
+    f = a.build()
+    assert f["scoreboard"]["spend_cents"] == 100 and f["lead_quality"]["total"] == 0 and f["month"]["spend_cents"] == 100
+
+
+@needs_pg
+def test_a_previous_ad_account_stays_out_of_every_number(db):
+    from app.models.meta_ad_account import MetaAdAccount
+    from app.models.meta_campaign import MetaCampaign
+
+    w = World(db)
+    old = MetaAdAccount(org_id=w.org.id, meta_ad_account_id="act_old", currency="EUR")
+    db.add(old)
+    db.flush()
+    db.query(MetaCampaign).filter(MetaCampaign.org_id == w.org.id, MetaCampaign.meta_campaign_id == "c-lose").update(
+        {MetaCampaign.ad_account_id: old.id})
+    w.spend("lose", DAY - timedelta(days=5), 99900, results=9)
+    w.spend("win", DAY, 1000, results=1)
+    f = w.build()
+    assert f["since"] == DAY.isoformat() and f["currency"] == "USD"
+    assert f["scoreboard"]["spend_cents"] == f["month"]["spend_cents"] == 1000
+    assert all([r["id"] for r in lv["rows"]] == [x] for lv, x in zip(f["levels"], ("c-win", "s-win", w.ids["win"])))
+
+
+@needs_pg
+def test_month_to_date_on_the_first_covers_the_finished_month(db):
+    w = World(db)
+    w.spend("win", date(2026, 11, 30), 5000, results=1)
+    w.spend("win", date(2026, 12, 1), 900, results=1)
+    m = w.build(date(2026, 12, 1))["month"]
+    assert (m["start"], m["end"], m["spend_cents"]) == ("2026-11-01", "2026-11-30", 5000)
+    assert m["show_up_pct"] is None and m["aov_cents"] is None and m["conversion_pct"] is None
+
+
+@needs_pg
+def test_render_escapes_names_and_keeps_contact_details_out_of_discord(db):
+    w = World(db)
+    w.spend("win", DAY, 10000, results=5, leads=5)
+    lead = w.lead("win", DAY, name="<i>Mo</i> @everyone", phone="+15550001111", instagram="mo_ig")
+    f = w.build()
+    subject, body = V.render_email(f, w.org.name)
+    assert "Winner &lt;b&gt;" in body and "<i>Mo" not in body
+    assert lead.email in body and "Rep & Co Ads Recap: Wed, Dec 30" in subject
+    text = "\n".join(e["description"] for m in V.render_discord(f, w.org.name) for e in m)
+    assert "\\@everyone" in text and str(lead.id) in text
+    for secret in (lead.email, "5550001111", "mo_ig", "mo\\_ig"):
+        assert secret not in text
+
+
+# ----- settings and sending -------------------------------------------------------------------
+
+
+@needs_pg
+def test_off_by_default_and_turning_on_late_starts_tomorrow(db):
+    from app.services import ads_report as R
+
+    org = World(db).org
+    assert R.get_settings(org)["enabled"] is False and R.due_date(org, NOW) is None
+    R.merge_settings(org, {"enabled": True}, now=NOW)  # 9 AM, after the 8 AM send
+    assert R.due_date(org, NOW) is None
+    assert R.due_date(org, NOW + timedelta(days=1)) == TODAY + timedelta(days=1)
+    assert R.due_date(org, NOW + timedelta(hours=22)) is None  # 7 AM tomorrow
+    with pytest.raises(ValueError):
+        R.merge_settings(org, {"recipients": ["not an email"]}, now=NOW)
+    assert R.merge_settings(org, {"recipients": [" A@b.test", "a@b.test"]}, now=NOW)["recipients"] == ["a@b.test"]
+
+
+@pytest.fixture()
+def sending(db, monkeypatch):
+    """An enabled org with spend, a Discord channel, and fakes in place of Brevo and Discord."""
+    from app.models.ads_daily_report import AdsDailyReport
+    from app.services import ads_report as R
+    from app.services import discord_notify, funnel_lead_notifications
+
+    w = World(db, {"enabled": True, "send_hour": 8, "recipients": ["a@b.test"]})
+    w.spend("win", DAY, 10000, results=5)
+    w.R, w.emails, w.posts, w.discord_ok, w.email_ok = R, [], [], [], True
+    monkeypatch.setattr(funnel_lead_notifications, "_brevo_configured", lambda: True)
+    monkeypatch.setattr(R, "send_html", lambda s, b, to: w.emails.append(to) or (len(to) if w.email_ok else 0))
+    monkeypatch.setattr(discord_notify, "get_channel_mapping", lambda *_a: object())
+
+    def post(_db, _org, _event, embeds):
+        result = w.discord_ok.pop(0) if w.discord_ok else (True, None)
+        if result[0]:
+            w.posts.append(embeds)
+        return result
+
+    monkeypatch.setattr(discord_notify, "send_discord_embeds", post)
+    w.queue = []
+
+    def flush(now):
+        w.queue.clear()
+        R.flush_due_ads_reports(db, now=now, schedule=lambda rid, n: w.queue.append((rid, n)))
+        return [q for q in w.queue if db.get(AdsDailyReport, q[0]).org_id == w.org.id]
+
+    w.flush = flush
+    w.row = lambda: db.query(AdsDailyReport).filter(AdsDailyReport.org_id == w.org.id).populate_existing().one()
+    return w
+
+
+@needs_pg
+def test_claimed_once_and_a_job_queued_twice_sends_once(db, sending):
+    w = sending
+    (job,) = w.flush(NOW)
+    assert w.flush(NOW + timedelta(minutes=1)) == []
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    assert w.R.run_report(db, *job, now=NOW) is None
+    row = w.row()
+    assert (row.email_status, row.discord_status, row.status) == ("sent", "sent", "sent")
+    assert w.emails == [["a@b.test"]] and len(w.posts) == len(row.discord_messages)
+    assert w.flush(NOW + timedelta(hours=2)) == []
+
+
+@needs_pg
+def test_discord_retry_continues_without_a_second_email(db, sending):
+    w = sending
+    w.discord_ok = [(False, "HTTP 503")]
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "generated"
+    assert w.emails and not w.posts and w.row().discord_status == "pending"
+    (job,) = w.flush(NOW + timedelta(minutes=10))
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    assert len(w.emails) == 1 and len(w.posts) == len(w.row().discord_messages)
+
+
+@needs_pg
+def test_lost_channel_does_not_retry_and_email_still_goes(db, sending):
+    w = sending
+    w.discord_ok = [(False, "HTTP 403")]
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    row = w.row()
+    assert row.discord_status == "failed" and "HTTP 403" in row.error and len(w.emails) == 1
+
+
+@needs_pg
+def test_gives_up_after_the_last_try(db, sending):
+    w = sending
+    w.email_ok = False
+    (job,) = w.flush(NOW)
+    now = NOW
+    for _ in range(w.R.MAX_RUNS):
+        w.R.run_report(db, *job, now=now)
+        now += timedelta(hours=1)
+        got = w.flush(now)
+        job = got[0] if got else job
+    row = w.row()
+    assert row.email_status == "failed" and row.discord_status == "sent" and row.run_no == w.R.MAX_RUNS
+    assert len(w.posts) == len(row.discord_messages)
+
+
+@needs_pg
+def test_stale_numbers_are_synced_or_dated(db, sending, monkeypatch):
+    from app.services import meta_ads_sync_service
+
+    w = sending
+    w.account.last_synced_at = datetime(2026, 12, 29, 12, 10)
+    db.flush()
+
+    def fail(*_a, **_k):
+        raise RuntimeError("meta down")
+
+    monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org", fail)
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    assert "as of Dec 29, 6:10 AM" in w.row().html
+
+
+@needs_pg
+def test_quiet_account_is_skipped(db, sending):
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily
+
+    w = sending
+    db.query(MetaAdInsightDaily).filter(MetaAdInsightDaily.org_id == w.org.id).update(
+        {MetaAdInsightDaily.date: DAY - timedelta(days=20)})
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "skipped"
+    assert not w.emails and not w.posts and w.row().error == "no ad spend in the last 7 days"
+
+
+# ----- API ------------------------------------------------------------------------------------
+
+
+def _client(db, org, role):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import ads_reports
+    from app.api.deps import get_current_user
+    from app.db.session import get_db
+    from app.models.user import User, UserRole
+
+    u = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test", role=getattr(UserRole, role))
+    db.add(u)
+    db.flush()
+    app = FastAPI()
+    app.include_router(ads_reports.router, prefix="/ads-reports")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: u
+    return TestClient(app)
+
+
+@needs_pg
+def test_api_roles_validation_and_merge(db):
+    w = World(db)
+    w.org.notification_settings = {"funnel_leads": {"recipients": ["keep@b.test"]}}
+    db.flush()
+    member, admin = _client(db, w.org, "MEMBER"), _client(db, w.org, "ADMIN")
+    r = member.get("/ads-reports/settings")
+    assert r.status_code == 200 and r.json()["enabled"] is False and r.json()["ads_connected"] is True
+    assert member.patch("/ads-reports/settings", json={"enabled": True}).status_code == 403
+    assert member.post("/ads-reports/test").status_code == 403
+    assert member.get("/ads-reports/latest").status_code == 403
+    r = admin.patch("/ads-reports/settings", json={"enabled": True, "send_hour": 7, "recipients": ["X@b.test"]})
+    assert r.status_code == 200, r.text
+    assert (r.json()["enabled"], r.json()["send_hour"], r.json()["recipients"]) == (True, 7, ["x@b.test"])
+    assert w.org.notification_settings["funnel_leads"] == {"recipients": ["keep@b.test"]}
+    assert admin.patch("/ads-reports/settings", json={"send_hour": 24}).status_code == 422
+    assert admin.patch("/ads-reports/settings", json={"recipients": ["nope"]}).status_code == 400
+    assert admin.get("/ads-reports/latest").json() is None

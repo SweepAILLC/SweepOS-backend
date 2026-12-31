@@ -300,6 +300,28 @@ def _first_action_count(raw: Dict[str, Any], key: str) -> Optional[int]:
     return None
 
 
+# One action type per metric, first match wins: Meta repeats the same event under several
+# types (total, pixel, on-Facebook), so adding them up would double count.
+_EVENT_ACTION_TYPES: Dict[str, List[str]] = {
+    "link_clicks": ["link_click"],
+    "landing_page_views": ["landing_page_view", "omni_landing_page_view"],
+    "leads": ["lead", "offsite_conversion.fb_pixel_lead", "onsite_conversion.lead_grouped"],
+    "registrations": [
+        "complete_registration",
+        "omni_complete_registration",
+        "offsite_conversion.fb_pixel_complete_registration",
+    ],
+    "schedules": ["schedule_total", "schedule", "schedule_website", "offsite_conversion.fb_pixel_schedule"],
+    "messaging_conversations": ["onsite_conversion.messaging_conversation_started_7d"],
+}
+
+
+def _extract_event_counts(raw: Dict[str, Any]) -> Dict[str, int]:
+    """Counts per event. Meta leaves out events that did not happen, so a synced row is 0, never None."""
+    actions = raw.get("actions")
+    return {key: _as_int(_pick_action_value(actions, types)) or 0 for key, types in _EVENT_ACTION_TYPES.items()}
+
+
 def _upsert_insight_row(
     db: Session,
     org_id: uuid.UUID,
@@ -342,6 +364,8 @@ def _upsert_insight_row(
     row.link_ctr = _as_float(raw.get("inline_link_click_ctr"))
     row.video_3s_views = _first_action_count(raw, "video_play_actions")
     row.thruplays = _first_action_count(raw, "video_thruplay_watched_actions")
+    for key, count in _extract_event_counts(raw).items():
+        setattr(row, key, count)
     try:
         db.flush()
     except IntegrityError:

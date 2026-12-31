@@ -43,6 +43,14 @@ class MetaAdInsightDaily(Base):
     link_ctr = Column(Float, nullable=True)
     video_3s_views = Column(BigInteger, nullable=True)
     thruplays = Column(BigInteger, nullable=True)
+    # Meta-reported counts per event, so costs can be compared side by side. NULL = not
+    # synced yet (rows from before these columns), which is not the same as zero.
+    link_clicks = Column(BigInteger, nullable=True)
+    landing_page_views = Column(BigInteger, nullable=True)
+    leads = Column(BigInteger, nullable=True)
+    registrations = Column(BigInteger, nullable=True)
+    schedules = Column(BigInteger, nullable=True)
+    messaging_conversations = Column(BigInteger, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

@@ -364,6 +364,18 @@ def _dispatcher_loop() -> None:
                             db.rollback()
                         except Exception:
                             pass
+                    try:
+                        from app.services.ads_report import flush_due_ads_reports
+
+                        n = flush_due_ads_reports(db)
+                        if n:
+                            LOG.info("ads reports: queued %d job(s)", n)
+                    except Exception:
+                        LOG.exception("ads report pass failed")
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
                     last_follow_up_sweep = now
                 if stripe_catchup_interval > 0 and now - last_stripe_catchup >= stripe_catchup_interval:
                     try:

@@ -1,0 +1,400 @@
+"""Daily ads report, sent by email and to a Discord channel. Off until an org turns it on.
+
+Per org, once a day at its send hour (org-local):
+
+  1. the worker claims the day (one ads_daily_reports row per org and date) and queues a job
+  2. the job refreshes the ad numbers if they predate today, builds the facts
+     (ads_report_facts), renders them (ads_report_render) and stores both versions
+  3. email and Discord are sent and recorded apart, so retrying one never repeats the other
+
+Numbers come from the database only; there is no AI here. The report suggests what to scale
+or turn off and never changes an ad.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import or_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.models.ads_daily_report import AdsDailyReport, AdsReportStatus as S
+from app.models.organization import Organization
+from app.services import ads_report_facts as facts_mod
+from app.services import ads_report_render as render
+from app.services.org_report import _bag, org_local_now, send_html
+
+LOG = logging.getLogger(__name__)
+
+SETTINGS_KEY = "ads_report"
+EVENT_TYPE = "ads_daily_report"
+DEFAULTS: Dict[str, Any] = {"enabled": False, "send_hour": 8, "email_enabled": True, "recipients": []}
+MAX_RECIPIENTS = 20
+MAX_RUNS = 5
+RUN_LEASE_MINUTES = 30  # a run that crashed is picked up again after this
+NEW_CLAIMS_PER_PASS = 5
+RETENTION_DAYS = 90
+_OPEN = (S.PENDING, S.GENERATED)
+_EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+$")
+
+
+# ----- settings ---------------------------------------------------------------------------
+
+
+def clean_recipients(raw: Any) -> List[str]:
+    """Lowercased, de-duplicated addresses. Raises ValueError on a bad one or too many."""
+    out: List[str] = []
+    for item in raw or []:
+        addr = str(item).strip().lower()
+        if not addr:
+            continue
+        if len(addr) > 254 or not _EMAIL_RE.match(addr):
+            raise ValueError(f"'{addr[:80]}' is not a valid email address")
+        if addr not in out:
+            out.append(addr)
+    if len(out) > MAX_RECIPIENTS:
+        raise ValueError(f"At most {MAX_RECIPIENTS} recipients")
+    return out
+
+
+def _stored(org: Optional[Organization]) -> Dict[str, Any]:
+    raw = _bag(org).get(SETTINGS_KEY)
+    return raw if isinstance(raw, dict) else {}
+
+
+def get_settings(org: Optional[Organization]) -> Dict[str, Any]:
+    raw = _stored(org)
+    cfg = dict(DEFAULTS, recipients=[])
+    for key in ("enabled", "email_enabled"):
+        if isinstance(raw.get(key), bool):
+            cfg[key] = raw[key]
+    if isinstance(raw.get("send_hour"), int):
+        cfg["send_hour"] = max(0, min(23, raw["send_hour"]))
+    try:
+        cfg["recipients"] = clean_recipients(raw.get("recipients"))
+    except (TypeError, ValueError):
+        LOG.warning("ads report: stored recipients unreadable org=%s", getattr(org, "id", None))
+    return cfg
+
+
+def merge_settings(org: Organization, patch: Dict[str, Any], *, now: datetime) -> Dict[str, Any]:
+    cfg = get_settings(org)
+    turning_on = bool(patch.get("enabled")) and not cfg["enabled"]
+    for key in ("enabled", "email_enabled"):
+        if patch.get(key) is not None:
+            cfg[key] = bool(patch[key])
+    if patch.get("send_hour") is not None:
+        hour = int(patch["send_hour"])
+        if not 0 <= hour <= 23:
+            raise ValueError("send_hour must be between 0 and 23")
+        cfg["send_hour"] = hour
+    if patch.get("recipients") is not None:
+        cfg["recipients"] = clean_recipients(patch["recipients"])
+    stored = {**_stored(org), **cfg}
+    if turning_on:
+        # Turned on after today's send time: start tomorrow instead of sending right away.
+        local = org_local_now(org, now)
+        late = local.hour >= cfg["send_hour"]
+        stored["starts_on"] = (local.date() + timedelta(days=1 if late else 0)).isoformat()
+    org.notification_settings = {**_bag(org), SETTINGS_KEY: stored}
+    return cfg
+
+
+def due_date(org: Organization, now_utc: datetime) -> Optional[date]:
+    """The org-local date a report is due for right now, or None."""
+    cfg = get_settings(org)
+    if not cfg["enabled"]:
+        return None
+    local = org_local_now(org, now_utc)
+    if local.hour < cfg["send_hour"]:
+        return None
+    starts = _stored(org).get("starts_on")
+    if isinstance(starts, str) and local.date().isoformat() < starts:
+        return None
+    return local.date()
+
+
+def recipients_for(db: Session, org: Organization) -> List[str]:
+    """The report's own list, or the shared notification recipients when it is empty."""
+    from app.services.org_report import recipients_for as shared
+
+    return get_settings(org)["recipients"] or shared(db, org)
+
+
+# ----- build ------------------------------------------------------------------------------
+
+
+def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[str]:
+    """Sync the ad numbers when the last sync predates the report's day. Returns a note for the
+    report when they are still old. Commits (the sync does)."""
+    from app.services.meta_ads_sync_service import sync_meta_ads_for_org
+
+    account = facts_mod.account_for(db, org.id)
+    if account is None:
+        return None
+    org_id = org.id
+
+    def fresh(at: Optional[datetime]) -> bool:
+        return at is not None and org_local_now(org, at).date() >= report_date
+
+    if fresh(account.last_synced_at):
+        return None
+    try:
+        sync_meta_ads_for_org(db, org_id)
+    except Exception as exc:  # the report still goes out, saying how old the numbers are
+        LOG.warning("ads report: sync failed org=%s: %s", org_id, type(exc).__name__)
+        db.rollback()
+    account = facts_mod.account_for(db, org_id)
+    if account is None or fresh(account.last_synced_at):
+        return None
+    synced = account.last_synced_at.isoformat() if account.last_synced_at else None
+    when = render.as_of(synced, org_local_now(org, datetime.utcnow()).tzinfo)
+    return f"Meta could not be reached, so ad numbers are as of {when}."
+
+
+def build(db: Session, org: Organization, report_date: date, *, now: datetime,
+          sync_note: Optional[str] = None) -> Dict[str, Any]:
+    """{facts, subject, html, messages, skip}. `skip` says why there is nothing to report."""
+    facts = facts_mod.build_facts(db, org, report_date, now=now)
+    if facts is None:
+        return {"facts": None, "skip": "no ad account connected"}
+    if not facts["has_spend"]:
+        return {"facts": facts, "skip": "no ad spend yet"}
+    subject, body = render.render_email(facts, org.name or "", sync_note)
+    return {"facts": facts, "subject": subject, "html": body,
+            "messages": render.render_discord(facts, org.name or "", sync_note),
+            "skip": None if facts["recent_spend_cents"] else "no ad spend in the last 7 days"}
+
+
+# ----- one report, end to end -------------------------------------------------------------
+
+
+def _backoff(runs: int) -> timedelta:
+    return timedelta(minutes=min(240, 5 * (2 ** max(0, runs - 1))))
+
+
+def _take_run(db: Session, report_id: uuid.UUID, run_no: int, now: datetime) -> bool:
+    """Only one job wins each run number, so a report queued twice is sent once."""
+    won = db.execute(
+        update(AdsDailyReport)
+        .where(AdsDailyReport.id == report_id, AdsDailyReport.run_no == run_no, AdsDailyReport.status.in_(_OPEN))
+        .values(run_no=run_no + 1, next_attempt_at=now + timedelta(minutes=RUN_LEASE_MINUTES), updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount == 1
+    db.commit()
+    return won
+
+
+def _send_email(db: Session, row: AdsDailyReport, org: Organization) -> Optional[str]:
+    from app.services.funnel_lead_notifications import _brevo_configured
+
+    if row.email_status != S.PENDING:
+        return None
+    recipients = recipients_for(db, org) if get_settings(org)["email_enabled"] else []
+    if not recipients or not _brevo_configured():
+        row.email_status = S.SKIPPED
+        db.commit()
+        return None
+    sent = send_html(row.subject or "", row.html or "", recipients)
+    if sent:
+        row.email_status = S.SENT
+    db.commit()
+    return None if sent else "email send failed"
+
+
+def _send_discord(db: Session, row: AdsDailyReport, org: Organization) -> Optional[str]:
+    from app.services.auto_eod import _worth_retrying
+    from app.services.discord_notify import get_channel_mapping, send_discord_embeds
+
+    if row.discord_status != S.PENDING:
+        return None
+    if get_channel_mapping(db, org.id, EVENT_TYPE) is None:
+        row.discord_status = S.SKIPPED
+        db.commit()
+        return None
+    messages = row.discord_messages or []
+    while row.discord_sent_count < len(messages):
+        ok, reason = send_discord_embeds(db, org.id, EVENT_TYPE, messages[row.discord_sent_count])
+        if not ok:
+            if not _worth_retrying(reason):
+                row.discord_status = S.FAILED
+            db.commit()
+            return f"discord: {reason}"[:300]
+        row.discord_sent_count += 1  # saved per message: a retry continues where it stopped
+        db.commit()
+    row.discord_status = S.SENT
+    db.commit()
+    return None
+
+
+def _finish(db: Session, row: AdsDailyReport, errors: List[str], now: datetime) -> str:
+    states = (row.email_status, row.discord_status)
+    row.error = "; ".join(errors)[:1000] or None
+    if S.PENDING in states and row.run_no < MAX_RUNS:
+        row.next_attempt_at = now + _backoff(row.run_no)
+        db.commit()
+        return row.status
+    if row.email_status == S.PENDING:
+        row.email_status = S.FAILED
+    if row.discord_status == S.PENDING:
+        row.discord_status = S.FAILED
+    states = (row.email_status, row.discord_status)
+    row.status = S.SENT if S.SENT in states else S.FAILED if S.FAILED in states else S.SKIPPED
+    if row.status == S.SENT:
+        row.sent_at = now
+    elif row.status == S.SKIPPED:
+        row.error = "nowhere to send it: no email recipients and no Discord channel"
+    row.next_attempt_at = None
+    db.commit()
+    return row.status
+
+
+def run_report(db: Session, report_id: uuid.UUID, run_no: int, *, now: Optional[datetime] = None) -> Optional[str]:
+    """Build (once) and send one claimed report. None when another job has this run."""
+    now = now or datetime.utcnow()
+    if not _take_run(db, report_id, run_no, now):
+        return None
+    row = db.query(AdsDailyReport).filter(AdsDailyReport.id == report_id).first()
+    org = db.query(Organization).filter(Organization.id == row.org_id).first()
+    if org is None:
+        return None
+    org_id = org.id
+    if row.status == S.PENDING:
+        try:
+            note = refresh_ads(db, org, row.report_date)
+            built = build(db, org, row.report_date, now=now, sync_note=note)
+        except Exception as exc:
+            LOG.exception("ads report build failed org=%s", org_id)
+            db.rollback()
+            row = db.query(AdsDailyReport).filter(AdsDailyReport.id == report_id).first()
+            row.error = f"build failed: {type(exc).__name__}"
+            if row.run_no >= MAX_RUNS:
+                row.status, row.next_attempt_at = S.FAILED, None
+            else:
+                row.next_attempt_at = now + _backoff(row.run_no)
+            db.commit()
+            return row.status
+        row.facts = built["facts"]
+        if built["skip"]:
+            row.status, row.error, row.next_attempt_at = S.SKIPPED, built["skip"], None
+            row.email_status = row.discord_status = S.SKIPPED
+            db.commit()
+            return row.status
+        row.subject, row.html, row.discord_messages = built["subject"], built["html"], built["messages"]
+        row.status = S.GENERATED
+        db.commit()
+    # Discord trouble must not stop the email, and the other way round.
+    errors = []
+    for send in (_send_email, _send_discord):
+        try:
+            err = send(db, row, org)
+        except Exception as exc:
+            LOG.exception("ads report send failed org=%s", org_id)
+            db.rollback()
+            err = f"send error: {type(exc).__name__}"
+        if err:
+            errors.append(err)
+    return _finish(db, row, errors, now)
+
+
+def run_report_job(report_id: str, run_no: int) -> None:
+    """RQ / thread entry point."""
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        run_report(db, uuid.UUID(report_id), run_no)
+    except Exception:
+        LOG.exception("ads report job failed report=%s", report_id)
+        db.rollback()
+    finally:
+        db.close()
+
+
+# ----- worker pass ------------------------------------------------------------------------
+
+
+def _default_schedule(report_id: uuid.UUID, run_no: int) -> None:
+    from app.long_jobs import schedule_background_work
+
+    schedule_background_work(run_report_job, None, str(report_id), run_no, job_timeout=900)
+
+
+def _claim(db: Session, org_id: uuid.UUID, day: date, now: datetime) -> Optional[uuid.UUID]:
+    stmt = (pg_insert(AdsDailyReport.__table__)
+            .values(id=uuid.uuid4(), org_id=org_id, report_date=day, status=S.PENDING, email_status=S.PENDING,
+                    discord_status=S.PENDING, discord_sent_count=0, run_no=0,
+                    next_attempt_at=now + timedelta(minutes=RUN_LEASE_MINUTES), created_at=now, updated_at=now)
+            .on_conflict_do_nothing(constraint="uq_ads_daily_reports_org_date")
+            .returning(AdsDailyReport.__table__.c.id))
+    got = db.execute(stmt).scalar()
+    db.commit()
+    return got
+
+
+def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedule=None) -> int:
+    """Worker entry point: claims reports that are due, queues unfinished ones again, prunes old
+    rows. Returns how many jobs were queued. Never raises."""
+    now = now or datetime.utcnow()
+    schedule = schedule or _default_schedule
+    queued = 0
+    try:
+        orgs = [
+            o for o in db.query(Organization).filter(Organization.notification_settings.isnot(None)).all()
+            if get_settings(o)["enabled"]]
+        due = {o.id: d for o in orgs if (d := due_date(o, now)) is not None}
+        done = {(r.org_id, r.report_date) for r in db.query(AdsDailyReport.org_id, AdsDailyReport.report_date).filter(
+            AdsDailyReport.org_id.in_(list(due)), AdsDailyReport.report_date.in_(set(due.values())))} if due else set()
+    except Exception:
+        LOG.exception("ads report: org scan failed")
+        db.rollback()
+        return 0
+    for org_id, day in due.items():
+        if queued >= NEW_CLAIMS_PER_PASS:
+            break  # the rest are still due on the next pass
+        if (org_id, day) in done:
+            continue
+        try:
+            report_id = _claim(db, org_id, day, now)
+            if report_id:
+                schedule(report_id, 0)
+                queued += 1
+        except Exception:
+            LOG.exception("ads report claim failed org=%s", org_id)
+            db.rollback()
+    try:
+        retries = db.query(AdsDailyReport.id, AdsDailyReport.run_no, AdsDailyReport.report_date).filter(
+            AdsDailyReport.status.in_(_OPEN),
+            or_(AdsDailyReport.next_attempt_at.is_(None), AdsDailyReport.next_attempt_at <= now),
+        ).order_by(AdsDailyReport.next_attempt_at).limit(20).all()
+        for report_id, run_no, day in retries:
+            # Out of tries, or so late that the numbers are yesterday's news.
+            if run_no >= MAX_RUNS or day < (now - timedelta(days=2)).date():
+                db.execute(update(AdsDailyReport).where(
+                    AdsDailyReport.id == report_id, AdsDailyReport.run_no == run_no, AdsDailyReport.status.in_(_OPEN)
+                ).values(status=S.FAILED, next_attempt_at=None, updated_at=now)
+                    .execution_options(synchronize_session=False))
+                db.commit()
+                continue
+            db.execute(update(AdsDailyReport).where(AdsDailyReport.id == report_id, AdsDailyReport.run_no == run_no)
+                       .values(next_attempt_at=now + timedelta(minutes=RUN_LEASE_MINUTES))
+                       .execution_options(synchronize_session=False))
+            db.commit()
+            schedule(report_id, run_no)
+            queued += 1
+    except Exception:
+        LOG.exception("ads report retry pass failed")
+        db.rollback()
+    try:
+        db.query(AdsDailyReport).filter(
+            AdsDailyReport.report_date < (now - timedelta(days=RETENTION_DAYS)).date()
+        ).delete(synchronize_session=False)
+        db.commit()
+    except Exception:
+        LOG.exception("ads report prune failed")
+        db.rollback()
+    return queued
