@@ -78,6 +78,7 @@ def build_week(db: Session, org: Organization, org_today: date, *, now: datetime
 # ----- render -----------------------------------------------------------------------------
 
 _e = html.escape
+_ROADMAP_TEXT = ("pacing", "week_targets", "week_focus")  # shown as written, above the tasks
 _SHOWN = (F.OK, F.PARTIAL)  # any other section has nothing to show and is left out
 _FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;"
 _MUTED = "color:#6b7280;font-size:13px;"
@@ -272,7 +273,7 @@ def _render_roadmap(s: F.Section, output: Optional[Dict[str, Any]], facts: Dict[
         return ""
     out = _section_head("Roadmap focus")
     for f in s.facts:
-        if f.kind in ("pacing", "week_targets", "week_focus"):
+        if f.kind in _ROADMAP_TEXT:
             out += f"<p style='font-size:14px;margin:6px 0;'>{_e(f.text)}</p>"
     picks = (output or {}).get("roadmap") or [
         {"fact": f.id, "why": "", "sop": f.data.get("sop")} for f in s.facts if f.kind == "task"]
@@ -316,7 +317,8 @@ def _week_lines(sections: List[F.Section], output: Optional[Dict[str, Any]],
     picks = [(facts[x["fact"]], x["why"]) for x in ((output or {}).get("content") or {}).get("double_down") or []
              if x["fact"] in facts] or [(f, "") for f in by["content"].facts if f.data.get("role") in ("winning", "top")][:3]
     out.append(("Content to double down on", [_content_label(f) + (f": {why}" if why else "") for f, why in picks]))
-    out.append(("Roadmap focus", [str(f.data.get("title") or "") for f in by["roadmap"].facts if f.kind == "task"]))
+    out.append(("Roadmap focus", [f.text for f in by["roadmap"].facts if f.kind in _ROADMAP_TEXT]
+                + [str(f.data.get("title") or "") for f in by["roadmap"].facts if f.kind == "task"]))
     return [(head, lines) for head, lines in out if lines]
 
 

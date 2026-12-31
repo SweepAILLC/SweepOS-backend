@@ -217,7 +217,9 @@ def quality_group_line(g: Dict[str, Any]) -> str:
 def has_content(f: Dict[str, Any], sync_note: Optional[str] = None) -> bool:
     """False when every section of the daily part would be left out."""
     return bool(f["has_ads"] or scoreboard_lines(f) or f["calls_yesterday"]["no_shows"] or f["follow_ups"]["items"]
-                or month_lines(f, sync_note)[1])
+                or month_lines(f, sync_note)[1]
+                # Spend this month but no fresh ad data: the note about the connection is the news.
+                or (sync_note and f["month"]["spend_cents"]))
 
 
 def data_notes(f: Dict[str, Any], sync_note: Optional[str] = None) -> List[str]:
@@ -501,8 +503,8 @@ def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] 
         out += [(h, [_d(line) for line in lines]) for h, lines in week["lines"]]
     link = _dl(ADS_PATH, "Full details in the Ads tab") if f["has_ads"] else _dl(PIPELINE_PATH, "Open your pipeline")
     notes = data_notes(f, sync_note)
-    out = [(h, lines) for h, lines in out if lines]
-    if not first:  # no scoreboard, so the report's title goes on the first section there is
+    out = [(h, lines) for h, lines in out if lines] or [(title(f, org_name), first)]
+    if not first and out[0][1] is not first:  # no scoreboard, so the report's title goes on the first section there is
         out[0] = (f"{title(f, org_name)} · {out[0][0]}", out[0][1])
     out[-1][1].extend([link] + (["-# " + _d(" ".join(notes))] if notes else []))
     return out

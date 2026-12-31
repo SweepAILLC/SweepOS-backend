@@ -1,7 +1,7 @@
 """The one daily report per org, sent by email and to a Discord channel.
 
 It replaced three emails: the daily ads recap, the daily pipeline follow-ups and the weekly
-report. It is on for every org that had not turned the weekly report off, and an org without
+report. It is on for every org until its own switch turns it off, and an org without
 recent ad spend gets it without the ad parts.
 
 Per org, once a day at its send hour (org-local):
@@ -194,6 +194,12 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     return f"{problem}, so ad numbers are as of {when}."
 
 
+def _had_old_weekly(db: Session, org_id: uuid.UUID, ended_since: date) -> bool:
+    """Whether the weekly email this replaced already covered a week that ended on or after this date."""
+    return db.query(OrgReport.id).filter(
+        OrgReport.org_id == org_id, OrgReport.status == "sent", OrgReport.period_end >= ended_since).first() is not None
+
+
 def _had_week(db: Session, org_id: uuid.UUID, report_date: date) -> bool:
     """Whether the weekly part, or the weekly email it replaced, went out in the 6 days before.
     One still being sent counts; one that failed does not."""
@@ -202,8 +208,7 @@ def _had_week(db: Session, org_id: uuid.UUID, report_date: date) -> bool:
         AdsDailyReport.org_id == org_id, AdsDailyReport.report_date >= since,
         AdsDailyReport.report_date < report_date, AdsDailyReport.facts.has_key("week"),
         AdsDailyReport.status.in_((*_OPEN, S.SENT)),
-    ).first() is not None or db.query(OrgReport.id).filter(
-        OrgReport.org_id == org_id, OrgReport.status == "sent", OrgReport.period_end >= since - timedelta(days=1)).first() is not None
+    ).first() is not None or _had_old_weekly(db, org_id, since - timedelta(days=1))
 
 
 def _week(db: Session, org: Organization, report_date: date, cfg: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
@@ -214,7 +219,8 @@ def _week(db: Session, org: Organization, report_date: date, cfg: Dict[str, Any]
         return None
     org_id = org.id
     try:
-        if days_late and _had_week(db, org_id, report_date):
+        if _had_week(db, org_id, report_date) if days_late else _had_old_weekly(
+                db, org_id, report_date - timedelta(days=1)):
             return None
         week = weekly.build_week(db, org, report_date, now=now, high_only=cfg["high_priority_only"])
         return week if week["has_anything"] else None
@@ -452,11 +458,12 @@ def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedu
         LOG.exception("ads report: org scan failed")
         db.rollback()
         return 0
-    for org_id, day in due.items():
+    waiting = [(org_id, day) for org_id, day in due.items() if (org_id, day) not in done]
+    if len(waiting) > limit:  # still due on the next pass, but only until LATE_HOURS runs out
+        LOG.warning("daily report: %d orgs due, %d claimed this pass", len(waiting), limit)
+    for org_id, day in waiting:
         if queued >= limit:
-            break  # the rest are still due on the next pass
-        if (org_id, day) in done:
-            continue
+            break
         try:
             report_id = _claim(db, org_id, day, now)
             if report_id:

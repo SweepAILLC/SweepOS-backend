@@ -999,6 +999,39 @@ def test_empty_sections_are_left_out(db, sending):
 
 
 @needs_pg
+def test_a_report_with_only_a_note_or_a_week_still_renders(db, sending, monkeypatch):
+    from app.services import ads_report_render as render
+
+    w = sending
+    _no_recent_spend(w)
+    f = w.R.facts_mod.build_facts(db, w.org, TODAY, now=NOW)
+    assert not render.has_content(f)
+    week = {"html": "<p>Roadmap starts Jan 5.</p>", "lines": []}
+    ((embed,),) = render.render_discord(f, "Acme", None, week)
+    assert "Acme Daily Recap" in embed["title"] and "Open your pipeline" in embed["description"]
+
+    w.spend("win", date(2026, 12, 2), 50000)  # older than a week: only the note is news
+    monkeypatch.setattr(w.R, "refresh_ads", lambda *_a: "The Meta connection has expired.")
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    assert "connection has expired" in w.row().html
+    assert "connection has expired" in w.row().discord_messages[0][0]["description"]
+
+
+@needs_pg
+def test_the_old_weekly_email_of_the_same_morning_is_not_repeated(db, sending, weekly_llm):
+    from app.models.org_report import OrgReport
+
+    w = sending
+    w.R.merge_settings(w.org, {"weekday": TODAY.weekday()}, now=NOW)
+    db.flush()
+    assert "This week (" in w.R.build(db, w.org, TODAY, now=NOW)["html"]
+    db.add(OrgReport(org_id=w.org.id, period_start=TODAY - timedelta(days=7), period_end=TODAY - timedelta(days=1), status="sent"))
+    db.flush()
+    assert "This week (" not in (w.R.build(db, w.org, TODAY, now=NOW).get("html") or "")
+
+
+@needs_pg
 def test_without_recent_ads_the_rest_still_goes_out(db, sending):
     w = sending
     _no_recent_spend(w)

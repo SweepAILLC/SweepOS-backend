@@ -82,6 +82,13 @@ def test_a_week_without_anything_to_show_is_empty():
     assert R.render_week(PERIOD, none, None, ai_attempted=False)[0] == ""
 
 
+def test_a_roadmap_with_only_pacing_reaches_discord_too():
+    none = [Section(k, INSUFFICIENT) for k in ("kpis", "leads", "content")]
+    road = Section("roadmap", OK, facts=[Fact("R1", "pacing", "Roadmap starts Jan 5.", {})])
+    body, lines = R.render_week(PERIOD, [*none, road], None, ai_attempted=False)
+    assert "Roadmap starts Jan 5." in body and lines == [("Roadmap focus", ["Roadmap starts Jan 5."])]
+
+
 def test_leads_alone_count_only_with_action_items(monkeypatch):
     from types import SimpleNamespace
 
