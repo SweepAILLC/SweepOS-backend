@@ -510,8 +510,8 @@ TOOLS = [
         "name": "list_funnel_leads",
         "description": (
             "Leads captured by one funnel (the funnel Leads tab): contact, lead source, step "
-            "reached, live pipeline stage, new-vs-existing client, captured_at, and quiz/opt-in "
-            "answers. Newest first."
+            "reached, live pipeline stage, new-vs-existing client, is_test (a test submission, left "
+            "out of the numbers), captured_at, and quiz/opt-in answers. Newest first."
         ),
         "inputSchema": {
             "type": "object",

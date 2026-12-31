@@ -51,6 +51,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.services.funnel_dashboard import is_video_tracking_event_name
 from app.services.funnel_tracking_rules import (
     PAGE_HOST_KEY,
+    TEST_LEAD_KEY,
     event_host,
     hidden_test_event_count,
     is_test_event,
@@ -885,7 +886,8 @@ def _resolve_lead_utm(db: Session, org_id: UUID, lead_data: FunnelLeadIn) -> Opt
 @router.post("/leads", response_model=FunnelLeadResponse, status_code=status.HTTP_201_CREATED)
 def create_lead_from_funnel(
     lead_data: FunnelLeadIn,
-    db: Session = Depends(get_db)
+    request: Request,
+    db: Session = Depends(get_db),
 ):
     """
     Create or update a client from a funnel lead capture form or quiz.
@@ -893,6 +895,7 @@ def create_lead_from_funnel(
     Clients appear on the Client Board in Sweep OS.
 
     Dedupes by email first, then by phone (digits-normalized) within the org.
+    A submission from a test page or a staging/development funnel makes a test lead.
     Shared with GHL lead intake via app.services.funnel_leads.upsert_funnel_lead.
     """
     from app.services.funnel_leads import upsert_funnel_lead
@@ -908,6 +911,7 @@ def create_lead_from_funnel(
         funnel,
         lead_data,
         utm=_resolve_lead_utm(db, funnel.org_id, lead_data),
+        page_host=event_host(None, request.headers.get("origin")),
     )
     return FunnelLeadResponse(
         client_id=result.client.id,
@@ -1180,6 +1184,7 @@ def list_funnel_leads(
                 funnel_step_reached=step,
                 lifecycle_state=lifecycle,
                 is_new_client=is_new,
+                is_test=prospect.get(TEST_LEAD_KEY) is True,
                 captured_at=captured,
                 answers=_flatten_answers(prospect),
             )

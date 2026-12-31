@@ -22,6 +22,7 @@ from app.db.session import get_db
 from app.models.client import Client
 from app.models.client_checkin import ClientCheckIn
 from app.models.user import User
+from app.services.funnel_tracking_rules import TEST_LEAD_KEY
 
 router = APIRouter()
 
@@ -30,6 +31,7 @@ class ClientGridDetail(BaseModel):
     client_id: UUID
     utm: Optional[Dict[str, str]] = None
     answers: Dict[str, Any] = {}
+    is_test: bool = False  # Only a test form submission created this client; not in funnel numbers
     # "booked" (booking_at is the call time), "not_yet", "closed", "canceled", "no_show"
     booking_status: str = "not_yet"
     booking_at: Optional[datetime] = None
@@ -77,6 +79,7 @@ def get_client_grid_details(
                 client_id=client_id,
                 utm=normalize_utm(prospect.get("utm")),
                 answers=_flatten_answers(prospect) if prospect else {},
+                is_test=prospect.get(TEST_LEAD_KEY) is True,
                 booking_status=booking_status_for_checkin(checkin),
                 booking_at=checkin.start_time if checkin is not None else None,
                 closed_at=(

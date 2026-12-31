@@ -212,6 +212,7 @@ class FunnelLeadListItem(BaseModel):
     funnel_step_reached: Optional[str] = None
     lifecycle_state: Optional[str] = None
     is_new_client: Optional[bool] = None
+    is_test: bool = False  # Came from a test submission: listed here, left out of the numbers
     captured_at: Optional[datetime] = None
     # Quiz / opt-in / other prospect payload answers for the Answers column
     answers: Dict[str, Any] = {}

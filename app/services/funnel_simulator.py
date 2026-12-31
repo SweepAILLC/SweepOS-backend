@@ -13,7 +13,7 @@ from app.models.event import Event
 from app.models.funnel import Funnel, FunnelStep
 from app.models.funnel_lead_notification import FunnelLeadNotification
 from app.models.funnel_simulator_scenario import FunnelSimulatorScenario
-from app.services.funnel_tracking_rules import real_events, steps_window_start
+from app.services.funnel_tracking_rules import TEST_LEAD_KEY, real_events, steps_window_start
 from app.services.kpi_org_totals import fold_org_daily_totals
 from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 from app.schemas.kpi import capped_pct, safe_avg, safe_pct
@@ -242,7 +242,17 @@ def _new_lead_universe(
             by_client[n.client_id] = captured
 
     if by_client:
-        return list(by_client.items())
+        leads = []
+        for cid, opted, test in (
+            db.query(Client.id, Client.opted_in_at, Client.meta["prospect"][TEST_LEAD_KEY].as_string())
+            .filter(Client.org_id == org_id, Client.id.in_(list(by_client)))
+            .all()
+        ):
+            # A client first created by a test submission opted in at its first real one.
+            captured = max(by_client[cid], _as_utc(opted) or by_client[cid])
+            if test != "true" and captured <= end:
+                leads.append((cid, captured))
+        return leads
 
     funnel_id_strs = {str(fid) for fid in funnel_ids}
     clients = db.query(Client).filter(Client.org_id == org_id, Client.meta.isnot(None)).all()
@@ -250,7 +260,7 @@ def _new_lead_universe(
         meta = c.meta if isinstance(c.meta, dict) else {}
         prospect = meta.get("prospect") if isinstance(meta.get("prospect"), dict) else {}
         fid = str(prospect.get("funnel_id") or "")
-        if fid not in funnel_id_strs:
+        if fid not in funnel_id_strs or prospect.get(TEST_LEAD_KEY) is True:
             continue
         captured = _parse_captured_at(prospect.get("captured_at")) or _as_utc(c.created_at)
         if captured is None or captured < floor.get(fid, start) or captured > end:

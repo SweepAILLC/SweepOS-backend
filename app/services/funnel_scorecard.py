@@ -379,7 +379,7 @@ def _week_bases(
             b.leads += respondents
 
     # Call counts come from the same count_sales_calls Sales KPIs uses, so the two
-    # tabs agree. Query lower bound only: a booking made inside the window can be
+    # tabs agree (except calls booked by test leads, which only count there). Query lower bound only: a booking made inside the window can be
     # for a call after it (booking always precedes the call).
     scope = facts.scope_ids
     scoped_calls = [
@@ -391,7 +391,7 @@ def _week_bases(
             ClientCheckIn.start_time >= start,
         )
         .all()
-        if c.client_id and (scope is None or c.client_id in scope)
+        if c.client_id and c.client_id not in facts.test_ids and (scope is None or c.client_id in scope)
     ]
     for wk, b in bases.items():
         counts = count_sales_calls(

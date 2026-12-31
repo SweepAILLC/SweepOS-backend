@@ -301,7 +301,7 @@ def attribute(db: Session, org_id: uuid.UUID, tree: Structure, start: date, end:
     upcoming = {cid for (cid,) in db.query(ClientCheckIn.client_id).join(Client, Client.id == ClientCheckIn.client_id).filter(
         ClientCheckIn.org_id == org_id, Client.org_id == org_id, Client.source_channel == "paid",
         ClientCheckIn.is_sales_call.is_(True), ClientCheckIn.cancelled.is_(False),
-        ClientCheckIn.start_time >= window_end).distinct()} - set(facts.booked)
+        ClientCheckIn.start_time >= window_end).distinct()} - set(facts.booked) - facts.test_ids
     ids = upcoming | set(facts.opt_ins) | set(facts.booked) | set(facts.showed) | set(facts.closed)
     ids |= {cid for cid, _ts, _c in facts.cash if cid}
     resolver = AdResolver(tree.ads)

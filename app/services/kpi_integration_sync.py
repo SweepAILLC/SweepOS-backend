@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -407,6 +407,8 @@ class FunnelFacts:
     include_organic_outreach: bool
     # Client ids in the channel/funnel scope; None = whole org (no filter).
     scope_ids: Optional[Set[uuid.UUID]] = None
+    # Clients that only a test form submission created: never leads, bookings or closes.
+    test_ids: Set[uuid.UUID] = field(default_factory=set)
 
 
 def collect_funnel_facts(
@@ -423,6 +425,8 @@ def collect_funnel_facts(
     Scope: `channel` None/"all", "organic", or "paid"; `funnel_id` narrows to
     clients whose source_funnel_id is that funnel (implicitly paid). A handful
     of single filtered scans, no per-row N+1.
+    Test leads are left out of opt-ins, bookings, shows and closes. A payment is real
+    money whoever made it, so cash keeps them.
     """
     start, _ = day_bounds_utc(window_start)
     _, end = day_bounds_utc(window_end)
@@ -435,7 +439,7 @@ def collect_funnel_facts(
     scope_ids: Optional[Set[uuid.UUID]] = None
     if channel in ("organic", "paid") or funnel_id is not None:
         scope_ids = set()
-        for cid, ch, fid, _created, _opted, _pending in client_rows:
+        for cid, ch, fid, *_rest in client_rows:
             if funnel_id is not None and fid != funnel_id:
                 continue
             if channel == "paid" and ch != "paid":
@@ -444,14 +448,19 @@ def collect_funnel_facts(
                 continue
             scope_ids.add(cid)
 
+    test_ids = {row[0] for row in client_rows if row[6] == "true"}
+
     def _in_scope(cid: Optional[uuid.UUID]) -> bool:
         return scope_ids is None or cid in scope_ids
 
+    def _counts(cid: Optional[uuid.UUID]) -> bool:
+        return cid not in test_ids and _in_scope(cid)
+
     opt_ins: Dict[uuid.UUID, datetime] = {}
     if channel != "organic":
-        for cid, ch, _fid, created, opted, pending in client_rows:
+        for cid, ch, _fid, created, opted, pending, _test in client_rows:
             opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
-            if opted_utc is not None and _in_scope(cid):
+            if opted_utc is not None and _counts(cid):
                 opt_ins[cid] = opted_utc
 
     include_organic_outreach = funnel_id is None and channel != "paid"
@@ -485,7 +494,7 @@ def collect_funnel_facts(
         .order_by(ClientCheckIn.start_time.asc())
         .all()
     ):
-        if not c.client_id or not _in_scope(c.client_id):
+        if not c.client_id or not _counts(c.client_id):
             continue
         booked.setdefault(c.client_id, _ensure_utc(c.start_time))
         if bool(c.completed) and not c.no_show:
@@ -495,7 +504,7 @@ def collect_funnel_facts(
     closed = {
         cid: d
         for cid, d in conversion_dates_by_client(db, org_id, all_checkins, tz or timezone.utc).items()
-        if window_start <= d <= window_end and _in_scope(cid)
+        if window_start <= d <= window_end and _counts(cid)
     }
 
     cash: List[Tuple[Optional[uuid.UUID], datetime, int]] = []
@@ -546,6 +555,7 @@ def collect_funnel_facts(
         outreach_rows=outreach_rows,
         include_organic_outreach=include_organic_outreach,
         scope_ids=scope_ids,
+        test_ids=test_ids,
     )
 
 
@@ -584,7 +594,9 @@ def paid_leads_by_day(db: Session, org_id: uuid.UUID, window_start: date, window
         .all()
     )
     out: Dict[date, int] = {}
-    for _cid, ch, _fid, created, opted, pending in rows:
+    for _cid, ch, _fid, created, opted, pending, test in rows:
+        if test == "true":
+            continue
         opted_utc = _paid_opt_in_at(ch, created, opted, pending, start, end)
         if opted_utc is None:
             continue
@@ -665,7 +677,7 @@ def _count_host_conversions(
 
 
 def _funnel_client_columns() -> Tuple[Any, ...]:
-    """(id, source_channel, source_funnel_id, created_at, opted_in_at, opt_in_pending)."""
+    """(id, source_channel, source_funnel_id, created_at, opted_in_at, opt_in_pending, test_lead)."""
     return (
         Client.id,
         Client.source_channel,
@@ -674,6 +686,8 @@ def _funnel_client_columns() -> Tuple[Any, ...]:
         Client.opted_in_at,
         # Set while a client exists only from an abandoned-form partial capture.
         Client.meta["prospect"]["opt_in_pending"].as_string(),
+        # Set while a client exists only from a test form submission (funnel_leads.TEST_LEAD_KEY).
+        Client.meta["prospect"]["test_lead"].as_string(),
     )
 
 

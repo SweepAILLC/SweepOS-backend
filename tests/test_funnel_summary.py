@@ -20,15 +20,13 @@ def _query_mock(
     manual_rows=(),
 ):
     checkin_calls = iter([checkins, all_checkins if all_checkins is not None else checkins])
-    # Collector reads (id, channel, funnel_id, created_at, opted_in_at, opt_in_pending);
+    # Collector reads (id, channel, funnel_id, created_at, opted_in_at, opt_in_pending, test_lead);
     # fixtures give (id, channel), (id, channel, funnel_id, created_at), the 5-tuple
-    # with opted_in_at, or the full 6-tuple.
+    # with opted_in_at, or the 6-tuple with opt_in_pending. None is a test lead.
     in_window = datetime(2026, 1, 15, tzinfo=timezone.utc)
     client_rows = [
-        tuple(c) if len(c) == 6
-        else (*c, None) if len(c) == 5
-        else (*c, None, None) if len(c) == 4
-        else (c[0], c[1], None, in_window, None, None)
+        (*c, *[None] * (7 - len(c))) if len(c) >= 4
+        else (c[0], c[1], None, in_window, None, None, None)
         for c in clients
     ]
     # Shape like real org rows (the collector folds them through kpi_org_totals).

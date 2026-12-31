@@ -388,3 +388,217 @@ def test_stage_is_read_the_same_way_everywhere(db, org):
     assert rules.is_test_event(f, "go.example.com") is True
     assert _call(db, org, "get_funnel_setup", funnel_id=str(f.id))["counts_new_events"] is False
     assert "warning" in _call(db, org, "save_funnel", funnel_id=str(f.id), name="G")
+
+
+# ------------------------------------------------------------------ test leads
+@pytest.fixture()
+def quiet(monkeypatch):
+    """No Discord, email or inbox side effects; the notification row is still written."""
+    from app.services import funnel_lead_notifications as notes
+
+    monkeypatch.setattr(notes, "_record_inbox_lead", lambda *a, **k: None)
+    from app.services import discord_notify
+
+    for name in dir(discord_notify):
+        if name.startswith(("notify", "send", "post")) and callable(getattr(discord_notify, name)):
+            monkeypatch.setattr(discord_notify, name, lambda *a, **k: None)
+
+
+def _submit(db, f, origin="https://go.example.com", **lead):
+    from app.models.client import Client
+    from app.schemas.funnel import FunnelLeadIn
+
+    request = SimpleNamespace(headers={"origin": origin} if origin else {}, client=None)
+    fn = getattr(api.create_lead_from_funnel, "__wrapped__", api.create_lead_from_funnel)
+    out = fn(lead_data=FunnelLeadIn(funnel_id=f.id, **lead), request=request, db=db)
+    return db.get(Client, out.client_id)
+
+
+def _is_test(client):
+    return client.meta["prospect"].get("test_lead") is True
+
+
+def _call_booked(db, client, **kw):
+    from app.models.client_checkin import ClientCheckIn
+
+    now = datetime.now(timezone.utc)
+    row = dict(
+        id=uuid.uuid4(), org_id=client.org_id, client_id=client.id, is_sales_call=True, cancelled=False,
+        completed=True, no_show=False, start_time=now, event_id=str(uuid.uuid4()), provider="calcom", attendee_email=client.email,
+    )
+    db.add(ClientCheckIn(**{**row, **kw}))
+    db.commit()
+
+
+def _facts(db, org, **kw):
+    from app.services.kpi_integration_sync import collect_funnel_facts
+
+    today = datetime.now(timezone.utc).date()
+    return collect_funnel_facts(db, org.id, today - timedelta(days=3), today + timedelta(days=1), **kw)
+
+
+def _universe(db, org, f):
+    from app.services.funnel_simulator import _new_lead_universe
+
+    now = datetime.now(timezone.utc)
+    return {cid for cid, _at in _new_lead_universe(db, org.id, [f.id], now - timedelta(days=3), now + timedelta(minutes=5))}
+
+
+@pytest.mark.parametrize(
+    "stage,origin,test",
+    [
+        ("production", "http://localhost:3000", True),
+        ("production", "https://pre.example.com", True),
+        ("staging", "https://go.example.com", True),
+        ("development", None, True),
+        ("production", "https://go.example.com", False),
+        ("production", None, False),
+        (None, "https://go.example.com", False),
+    ],
+)
+def test_submission_from_a_test_page_makes_a_marked_client(db, org, quiet, stage, origin, test):
+    f = _funnel(db, org, env=stage, test_hosts=["pre.example.com"])
+    client = _submit(db, f, origin=origin, email="ada@example.com")
+    assert client.source_funnel_id == f.id and _is_test(client) is test
+
+
+def test_test_leads_and_their_calls_stay_out_of_every_funnel_number(db, org, quiet):
+    from app.services.funnel_scorecard import weekly_metric_values
+    from app.services.kpi_integration_sync import paid_leads_by_day
+
+    f = _funnel(db, org, env="production")
+    real = _submit(db, f, email="real@example.com")
+    test = _submit(db, f, origin="http://localhost:3000", email="test@example.com")
+    for client in (real, test):
+        _call_booked(db, client, sale_closed=True)
+
+    for scope in ({}, {"channel": "paid"}, {"funnel_id": f.id}):
+        facts = _facts(db, org, **scope)
+        for got in (facts.opt_ins, facts.booked, facts.showed, facts.closed):
+            assert set(got) == {real.id}
+    now = datetime.now(timezone.utc)
+    week = now.date() - timedelta(days=now.weekday())
+    for fid in (f.id, None):
+        values, _ = weekly_metric_values(db, org.id, [week], None, fid, {f.id}, include_ads=True)
+        assert [values[k] for k in ("leads", "calls_on_calendar", "live_calls", "deals_closed")] == [[1]] * 4
+    assert sum(paid_leads_by_day(db, org.id, now.date() - timedelta(days=1), now.date() + timedelta(days=1)).values()) == 1
+    assert _universe(db, org, f) == {real.id}
+
+    listed = api.list_funnel_leads(funnel_id=f.id, limit=200, db=db, current_user=_user(org)).leads
+    assert {x.client_id: x.is_test for x in listed} == {real.id: False, test.id: True}
+    from app.api.clients.grid import get_client_grid_details
+
+    grid = get_client_grid_details(db=db, current_user=_user(org))
+    assert {x.client_id: x.is_test for x in grid} == {real.id: False, test.id: True}
+
+
+def test_simulator_ignores_test_leads_without_notifications(db, org, quiet):
+    from app.models.funnel_lead_notification import FunnelLeadNotification
+
+    f = _funnel(db, org)
+    _submit(db, f, origin="http://localhost:3000", email="test@example.com")
+    db.query(FunnelLeadNotification).filter(FunnelLeadNotification.org_id == org.id).delete()
+    db.commit()
+    assert _universe(db, org, f) == set()
+
+
+def test_first_real_submission_counts_from_then(db, org, quiet):
+    f = _funnel(db, org)
+    client = _submit(db, f, origin="http://localhost:3000", email="ada@example.com")
+    _submit(db, f, email="ada@example.com", partial=True)
+    assert _is_test(client) and not _facts(db, org).opt_ins  # started, not submitted
+    before = datetime.now(timezone.utc)
+    assert _submit(db, f, email="ada@example.com").id == client.id
+    assert not _is_test(client) and client.opted_in_at >= before
+    assert "partial_pending" not in client.meta["prospect"]
+    assert set(_facts(db, org).opt_ins) == {client.id} == _universe(db, org, f)
+    # Testing again later doesn't hide the lead.
+    opted = client.opted_in_at
+    _submit(db, f, origin="http://localhost:3000", email="ada@example.com")
+    assert not _is_test(client) and client.opted_in_at == opted
+
+
+def test_test_submission_never_changes_a_real_client(db, org, quiet):
+    from app.models.client import Client
+
+    live, staging = _funnel(db, org), _funnel(db, org, env="staging")
+    paid = _submit(db, live, email="paid@example.com", utm={"source": "meta"})
+    captured = paid.meta["prospect"]["captured_at"]
+    _submit(db, staging, email="paid@example.com", utm={"source": "me"}, opt_in_data={"goal": "x"})
+    p = paid.meta["prospect"]
+    assert not _is_test(paid) and paid.source_funnel_id == live.id
+    assert (p["funnel_id"], p["captured_at"], p["utm"]["source"]) == (str(live.id), captured, "meta")
+    assert p["opt_in_data"] == {"goal": "x"}
+
+    # No channel yet, or an abandoned form: a test must not turn either into an opt-in.
+    legacy = Client(id=uuid.uuid4(), org_id=org.id, email="old@example.com", source_channel=None)
+    db.add(legacy)
+    db.commit()
+    db.query(Client).filter(Client.id == legacy.id).update({"source_channel": None})
+    db.commit()
+    _submit(db, staging, email="old@example.com")
+    assert legacy.source_funnel_id is None and legacy.source_channel != "paid"
+    left = _submit(db, live, email="left@example.com", partial=True)
+    _submit(db, staging, email="left@example.com")
+    assert left.meta["prospect"]["opt_in_pending"] is True and left.opted_in_at is None
+
+
+def test_redelivered_test_submission_stays_a_test_after_going_live(db, org, quiet):
+    from app.schemas.funnel import FunnelLeadIn
+    from app.services.funnel_leads import upsert_funnel_lead
+
+    f = _funnel(db, org, env="staging")
+    lead = FunnelLeadIn(funnel_id=f.id, email="ada@example.com")
+    client = upsert_funnel_lead(db, f, lead, external_id="sub-1", reattribute=True).client
+    f.env = "production"
+    db.commit()
+    upsert_funnel_lead(db, f, lead, external_id="sub-1", reattribute=True)
+    assert _is_test(client)
+    upsert_funnel_lead(db, f, lead, external_id="sub-2", reattribute=True)
+    assert not _is_test(client)
+
+
+def test_merging_a_test_lead_keeps_the_real_card(db, org, quiet):
+    from app.models.client import Client
+    from app.services.client_merge_service import _merge_origin
+
+    f = _funnel(db, org)
+
+    def cards(n):
+        test = _submit(db, f, origin="http://localhost:3000", email=f"t{n}@example.com")
+        organic = Client(id=uuid.uuid4(), org_id=org.id, email=f"o{n}@example.com", source_channel="organic")
+        db.add(organic)
+        db.commit()
+        return test, organic
+
+    for n, keep_test in ((1, True), (2, False)):
+        test, organic = cards(n)
+        keep, other = (test, organic) if keep_test else (organic, test)
+        _merge_origin(keep, [other])
+        assert not _is_test(keep)
+        assert (keep.source_channel, keep.source_funnel_id, keep.opted_in_at) == ("organic", None, None)
+
+    test = _submit(db, f, origin="http://localhost:3000", email="a@example.com")
+    paid = _submit(db, f, email="b@example.com")
+    _merge_origin(test, [paid])
+    assert not _is_test(test) and test.source_channel == "paid" and test.source_funnel_id == f.id
+    one, two = (_submit(db, f, origin="http://localhost:3000", email=f"{x}@example.com") for x in "cd")
+    _merge_origin(one, [two])
+    assert _is_test(one)
+
+
+def test_undo_brings_back_leads_from_a_live_funnel_left_in_staging(db, org, quiet):
+    f = _funnel(db, org, env="staging")
+    other = _funnel(db, org, env="staging")
+    mine, theirs = _submit(db, f, email="a@example.com"), _submit(db, other, email="b@example.com")
+    day = (datetime.utcnow() - timedelta(days=1)).date().isoformat()
+    args = {"funnel_id": str(f.id), "start": day, "undo": True}
+    assert _call(db, org, "mark_funnel_test_events", **args)["matching_test_leads"] == 1
+    assert _is_test(mine)
+    by_host = _call(db, org, "mark_funnel_test_events", **args, host="go.example.com", apply=True)
+    assert "matching_test_leads" not in by_host and _is_test(mine)
+    done = _call(db, org, "mark_funnel_test_events", **args, apply=True)
+    assert (done["updated_test_leads"], done["remaining_test_leads"]) == (1, 0)
+    db.refresh(mine)
+    assert not _is_test(mine) and _is_test(theirs)
+    assert set(_facts(db, org).opt_ins) == {mine.id}

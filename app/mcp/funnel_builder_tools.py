@@ -100,7 +100,8 @@ FUNNEL_BUILDER_TOOLS = [
     _tool(
         "mark_funnel_test_events",
         "WRITE. Hide past test traffic from a funnel's numbers, or bring it back with undo=true. "
-        "Pick events by page host, date range, or both. Nothing is deleted. Previews counts per host "
+        "Pick events by page host, date range, or both. undo with only a date range also brings back "
+        "test leads captured then. Nothing is deleted. Previews counts per host "
         "and event unless apply=true: show the user the preview first.",
         {
             "funnel_id": _FUNNEL_ID,
@@ -240,7 +241,7 @@ def _save(db: Session, org_id: uuid.UUID, args: dict) -> Dict[str, Any]:
         _note_before(before)
     out = {"created": created, **_summary(funnel)}
     if rules.is_test_stage(funnel):
-        out["warning"] = f"Stage is {funnel.env}: new events are stored as test events and don't count."
+        out["warning"] = f"Stage is {funnel.env}: new events and form submissions are stored as test data and don't count."
     return out
 
 
@@ -297,16 +298,23 @@ def _mark(db: Session, org_id: uuid.UUID, args: dict) -> Dict[str, Any]:
     result = rules.mark_test_events(
         db, org_id, funnel_id, is_test=not undo, apply=apply, host=host, lo=lo, hi=hi
     )
+    # Leads don't record their page host, so only a date range can bring them back.
+    leads = rules.restore_test_leads(db, org_id, funnel_id, apply=apply, lo=lo, hi=hi) if undo and not host else {}
+    more = result["remaining"] or leads.get("remaining_test_leads")
     if apply:
-        _note_before({"funnel_id": str(funnel_id), "is_test": undo, "events": result["updated"]})
+        _note_before({
+            "funnel_id": str(funnel_id), "is_test": undo, "events": result["updated"],
+            "leads": leads.get("updated_test_leads", 0),
+        })
     return {
         "applied": apply,
         "action": "bring back" if undo else "hide as test",
         **result,
+        **leads,
         "next": (
             "Show this to the user. Call again with apply=true to save it."
             if not apply
-            else ("Call again to finish the remaining events." if result["remaining"] else "Done.")
+            else ("Call again to finish the rest." if more else "Done.")
         ),
     }
 

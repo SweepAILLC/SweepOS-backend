@@ -2,7 +2,8 @@
 
 1. Test traffic is hidden, never deleted. Every event is marked at ingest (`Event.is_test`)
    when its page is local, on the funnel's own test-host list, or the funnel's stage is
-   staging/development. Every funnel number filters with `real_events()`.
+   staging/development. Every funnel number filters with `real_events()`. A client created
+   by a test form submission carries `TEST_LEAD_KEY` and is left out the same way.
 2. Changing the steps restarts step analytics. `Funnel.steps_changed_at` is set by
    `record_step_change` (all step edits, web app and MCP, go through it) and readers of step
    counts start at `steps_window_start()`. Raw events are kept, so moving the date back
@@ -22,6 +23,7 @@ from sqlalchemy import asc, cast, func, or_, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
+from app.models.client import Client
 from app.models.event import Event
 from app.models.funnel import Funnel, FunnelStep
 
@@ -35,6 +37,8 @@ MAX_LABEL = 200
 
 # Set by the server on every event; a value sent by the page is overwritten.
 PAGE_HOST_KEY = "page_host"
+# On clients.meta.prospect: only a test form submission created this client (see funnel_leads).
+TEST_LEAD_KEY = "test_lead"
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
 
 
@@ -232,6 +236,38 @@ def mark_test_events(
     result["updated"] = updated
     result["remaining"] = int(db.query(func.count(Event.id)).filter(*where).scalar() or 0)
     return result
+
+
+def restore_test_leads(
+    db: Session,
+    org_id: uuid.UUID,
+    funnel_id: uuid.UUID,
+    *,
+    apply: bool,
+    lo: Optional[datetime] = None,
+    hi: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """Count the funnel's test leads captured in [lo, hi) as real ones, e.g. after a live
+    funnel was left in a test stage. Preview unless `apply`; at most MARK_BATCH a call."""
+    prospect = Client.meta["prospect"]
+    where = [
+        Client.org_id == org_id,
+        prospect[TEST_LEAD_KEY].as_string() == "true",
+        prospect["funnel_id"].as_string() == str(funnel_id),
+    ]
+    if lo is not None:
+        where.append(Client.created_at >= lo)
+    if hi is not None:
+        where.append(Client.created_at < hi)
+    total = int(db.query(func.count(Client.id)).filter(*where).scalar() or 0)
+    updated = 0
+    if apply:
+        for client in db.query(Client).filter(*where).order_by(Client.created_at.asc()).limit(MARK_BATCH).all():
+            kept = {k: v for k, v in client.meta["prospect"].items() if k != TEST_LEAD_KEY}
+            client.meta = {**client.meta, "prospect": kept}
+            updated += 1
+        db.commit()
+    return {"matching_test_leads": total, "updated_test_leads": updated, "remaining_test_leads": total - updated}
 
 
 # ---------------------------------------------------------------- step reset date
