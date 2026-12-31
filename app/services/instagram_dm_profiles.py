@@ -102,6 +102,8 @@ def enrich_missing_usernames(db: Session, org_id: uuid.UUID, *, limit: int = MAX
         .filter(
             InstagramConversation.org_id == org_id,
             InstagramConversation.participant_username.is_(None),
+            # Deleted in Sweep and nobody wrote since: its name must stay gone.
+            or_(InstagramConversation.deleted_through.is_(None), InstagramConversation.last_message_at.isnot(None)),
             InstagramConversation.ig_participant_id.isnot(None),
             or_(
                 InstagramConversation.profile_checked_at.is_(None),

@@ -35,6 +35,7 @@ from app.models.user import User
 from app.services import instagram_dm_pipeline as pipeline
 from app.services import instagram_dm_media as media
 from app.services import instagram_dm_send
+from app.services import instagram_dm_delete as deletion
 from app.services import instagram_dm_assignment as assignment
 from app.services import instagram_dm_link as linking
 from app.services.client_merge_service import lost_to_another_change
@@ -251,7 +252,7 @@ def _get_conv(db: Session, org_id: uuid.UUID, thread_id: uuid.UUID) -> Instagram
         .filter(InstagramConversation.id == thread_id, InstagramConversation.org_id == org_id)
         .first()
     )
-    if conv is None:
+    if conv is None or deletion.is_deleted(conv):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv
 
@@ -523,6 +524,25 @@ def get_thread(
     )
 
 
+@router.delete("/threads/{thread_id}", status_code=204)
+def delete_thread(
+    thread_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete the conversation from Sweep for everyone in the org. Admins and owners only.
+    It stays on Instagram, and shows again here only if a new message arrives."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    if not user_can_manage_org_integrations(current_user, db):
+        raise HTTPException(status_code=403, detail="Only an admin can delete conversations.")
+    with _card_conflicts(db, org_id, thread_id):
+        deleted = deletion.delete_conversation(db, org_id, conv.id, user_id=current_user.id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return Response(status_code=204)
+
+
 def _attribution(db: Session, org_id: uuid.UUID, conv: InstagramConversation) -> Optional[Attribution]:
     """Setter and closer of the thread's pipeline card; None while it has no card."""
     if not conv.client_id:
@@ -669,7 +689,7 @@ def send_message(
     try:
         event = instagram_dm_send.send_text(db, org_id, conv, body.text, user_id=current_user.id)
     except instagram_dm_send.SendError as e:
-        # Raised before anything is written.
+        # Nothing was stored. The message did go out if the conversation was deleted mid-send.
         raise HTTPException(status_code=e.status_code, detail=str(e))
     return _message(event)
 
@@ -915,7 +935,10 @@ def client_threads(
         )
     has_any = (
         bool(suggested)
-        or db.query(InstagramConversation.id).filter(InstagramConversation.org_id == org_id).first() is not None
+        or db.query(InstagramConversation.id)
+        .filter(InstagramConversation.org_id == org_id, InstagramConversation.last_message_at.isnot(None))
+        .first()
+        is not None
     )
     return ClientThreadsResponse(
         linked=[], suggestions=_summaries(db, org_id, suggested), has_conversations=has_any
@@ -1035,8 +1058,10 @@ def inbox_stats(
         elif closes - now <= CLOSING_SOON:
             closing += 1
 
+    # Left out: people marked as not a lead, and conversations deleted in Sweep.
     not_leads = select(InstagramConversation.id).where(
-        InstagramConversation.org_id == org_id, InstagramConversation.is_lead.is_(False)
+        InstagramConversation.org_id == org_id,
+        or_(InstagramConversation.is_lead.is_(False), InstagramConversation.last_message_at.is_(None)),
     )
     inbound_messages = (
         db.query(func.count(InstagramDmEvent.id))

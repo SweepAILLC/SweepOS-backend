@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session
 
 from app.core.ai_persona import SWEEPBOT_SYSTEM
@@ -692,7 +693,10 @@ def analyze_thread(
             raise CopilotUnavailable(type(exc).__name__) from exc
         if not isinstance(raw, dict):
             raise CopilotUnavailable("bad response")
-        db.refresh(row)
+        try:
+            db.refresh(row)
+        except InvalidRequestError as exc:  # the conversation was deleted while the model ran
+            raise CopilotUnavailable("conversation deleted") from exc
         # A tick made while the model ran still counts.
         analysis = normalize_analysis(raw, msgs=msgs, playbook=playbook, overrides=dict(row.overrides or {}))
         tokens = ((len(system) + len(user)) // 4, len(json.dumps(raw)) // 4)

@@ -62,6 +62,9 @@ class InstagramConversation(Base):
     # When the thread's recent history was read from Meta (webhooks only start at connect),
     # so its first stored message can be trusted as the thread's start.
     history_checked_at = Column(DateTime(timezone=True), nullable=True)
+    # Someone deleted the conversation in Sweep: messages sent up to here are never stored again
+    # (Instagram still has them). Until a newer one arrives, last_message_at is NULL.
+    deleted_through = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

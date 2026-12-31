@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from app.core.encryption import decrypt_token
 from app.models.instagram_dm_event import InstagramDmEvent
@@ -367,6 +368,7 @@ def transcribe_voice_note(db: Session, org_id: uuid.UUID, event: InstagramDmEven
     if not still_connected(db, org_id):
         # Disconnecting Instagram stops all analysis: no DM audio goes to Whisper.
         raise MediaError("Instagram is disconnected. Reconnect it to transcribe voice notes.", status_code=409)
+    event_id = event.id
     body, ctype = fetch_attachment(db, org_id, event, index)
     if not ctype.startswith(("audio/", "video/")):
         raise MediaError("This attachment is not audio.", status_code=422)
@@ -380,6 +382,10 @@ def transcribe_voice_note(db: Session, org_id: uuid.UUID, event: InstagramDmEven
         logger.warning("instagram_dm transcript: whisper failed org=%s: %s", org_id, type(e).__name__)
         raise MediaError("Could not transcribe the voice note. Try again in a moment.") from e
     event.transcript_encrypted = encrypt_token(text)
-    db.commit()
-    logger.info("instagram_dm transcript: stored org=%s event=%s chars=%d", org_id, event.id, len(text))
+    try:
+        db.commit()
+    except (StaleDataError, ObjectDeletedError) as e:  # the message was deleted while Whisper ran
+        db.rollback()
+        raise MediaError("This conversation was deleted.", status_code=404) from e
+    logger.info("instagram_dm transcript: stored org=%s event=%s chars=%d", org_id, event_id, len(text))
     return text

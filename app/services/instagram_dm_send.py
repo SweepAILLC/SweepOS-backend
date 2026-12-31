@@ -148,9 +148,12 @@ def send_text(
     if not mid:
         raise SendError("Instagram did not confirm the message.")
 
-    upsert_conversation(
+    stored = upsert_conversation(
         db, org_id, participant_id=conv.ig_thread_id, sent_at=now, inbound=False, referral=None, source_type="dm"
     )
+    if stored is None:
+        db.rollback()
+        raise SendError("Your reply was sent, but someone deleted this conversation in the meantime.", status_code=409)
     table = InstagramDmEvent.__table__
     stmt = pg_insert(table).values(
         id=uuid.uuid4(),
