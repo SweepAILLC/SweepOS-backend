@@ -1,7 +1,8 @@
 """Daily ads report: settings, a test send, and the latest report.
 
 The active org comes from `selected_org_id`. Any member can read the settings (the
-Notifications card shows them); only admins/owners change them, send a test, or read the
+Notifications card shows them) except the email addresses; only admins/owners see those,
+change the settings, send a test, or read the
 latest report, which lists leads with their contact details.
 """
 from __future__ import annotations
@@ -87,7 +88,12 @@ def get_ads_report_settings(db: Session = Depends(get_db), current_user: User = 
     org = db.query(Organization).filter(Organization.id == _org_id(current_user)).first()
     if org is None:
         raise HTTPException(status_code=404, detail="Organization not found")
-    return _settings_out(db, org)
+    out = _settings_out(db, org)
+    try:
+        _require_admin(db, current_user, org.id)
+    except HTTPException:
+        out.recipients = []
+    return out
 
 
 @router.patch("/settings", response_model=AdsReportSettings)

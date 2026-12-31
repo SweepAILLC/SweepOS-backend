@@ -741,7 +741,7 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
     base = {
         "report_date": report_date.isoformat(), "day": day.isoformat(), "currency": account.currency,
         "week_start": week_start.isoformat(),
-        "synced_at": account.last_synced_at.isoformat() if account.last_synced_at else None,
+        "synced_at": at.isoformat() if (at := account.full_synced_at or account.last_synced_at) else None,
     }
     if first is None or first > day:
         return {**base, "has_spend": False, "recent_spend_cents": 0}

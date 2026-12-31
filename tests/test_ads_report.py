@@ -130,7 +130,7 @@ class World:
         oid = self.org.id
         db.add(OAuthToken(org_id=oid, provider=OAuthProvider.META_ADS, account_id="act_1", access_token="x"))
         self.account = MetaAdAccount(org_id=oid, meta_ad_account_id="act_1", account_name="Acct", currency="USD",
-                                     last_synced_at=NOW, targets_follow_planner=False)
+                                     last_synced_at=NOW, full_synced_at=NOW, targets_follow_planner=False)
         db.add(self.account)
         db.flush()
         self.ids = {}
@@ -543,14 +543,14 @@ def test_what_meta_stops_returning_is_archived(db, monkeypatch):
             MetaCampaign.org_id == world.org.id).populate_existing()}
 
     # Cut short, so a missing row proves nothing and the report will sync again.
-    w.account.last_synced_at = None
+    w.account.full_synced_at = None
     assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"] is False
-    assert w.account.last_synced_at is None
+    assert w.account.full_synced_at is None
     assert statuses(w)["c-lose"] == "ACTIVE" and w.build()["rejected"] == ["Deleted ad"]
 
     campaigns.complete = ads.complete = True
     assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"]
-    assert w.account.last_synced_at is not None
+    assert w.account.full_synced_at is not None
     # The alert rules read each ad's own status, so what sat under the campaign is over as well.
     assert seen_by_alerts[-1] == {w.ids["win"]: "ACTIVE", w.ids["lose"]: "ARCHIVED", "gone": "ARCHIVED"}
     assert statuses(w) == {"c-win": "ACTIVE", "c-lose": "ARCHIVED"}
@@ -560,9 +560,67 @@ def test_what_meta_stops_returning_is_archived(db, monkeypatch):
     assert f["rejected"] == [] and f["scoreboard"]["daily_budget_cents"] == 5000
     assert "c-lose" not in {x["id"] for x in f["turn_off"]}
 
+    # A light sync never lists ads, so it moves the general stamp and not the one the report trusts.
+    w.account.full_synced_at = w.account.last_synced_at = None
+    assert M.sync_meta_ads_for_org(db, w.org.id)["complete"] is False
+    assert w.account.full_synced_at is None and w.account.last_synced_at is not None
+
+    # Out of time: the same.
+    clock = iter(range(0, 10**6, 60))
+    with monkeypatch.context() as m:
+        m.setattr(M.time, "monotonic", lambda: next(clock))
+        assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"] is False
+    assert w.account.full_synced_at is None
+
     campaigns.append({"id": "c-lose", "effective_status": "ACTIVE"})  # restored on Meta
     M.sync_meta_ads_for_org(db, w.org.id, full=True)
     assert statuses(w)["c-lose"] == "ACTIVE"
+
+
+@needs_pg
+def test_a_campaign_archived_after_the_last_sync_still_gets_its_last_day(db, monkeypatch):
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily
+    from app.services import ads_signal_engine
+    from app.services import meta_ads_sync_service as M
+
+    w = World(db)
+    today = datetime.now(timezone.utc).date()
+    w.spend("lose", today - timedelta(days=1), 1000)
+    asked = []
+
+    def rows(*items):
+        out = M.mac.Rows(items)
+        out.complete = True
+        return out
+
+    def insights(*, object_id, level, **_k):
+        asked.append((object_id, level))
+        if fail and object_id == "c-lose":
+            raise M.MetaAdsApiError("gone")
+        return rows({"date_start": str(today - timedelta(days=1)), "spend": "500"}) if (
+            object_id, level) == ("c-lose", "campaign") else rows()
+
+    monkeypatch.setattr(M.mac, "access_token_for_org", lambda *_a: "x")
+    monkeypatch.setattr(M.mac, "list_campaigns", lambda **_k: rows({"id": "c-win", "effective_status": "ACTIVE"}))
+    monkeypatch.setattr(M.mac, "list_ad_sets", lambda **_k: rows({"id": "s-win", "effective_status": "ACTIVE"}))
+    monkeypatch.setattr(M.mac, "list_ads", lambda **_k: rows({"id": w.ids["win"], "effective_status": "ACTIVE"}))
+    monkeypatch.setattr(M.mac, "get_insights", insights)
+    monkeypatch.setattr(ads_signal_engine, "evaluate_org_alerts", lambda *_a: None)
+
+    fail = True  # an unreadable deleted campaign does not stop the sync, but it is not whole either
+    assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"] is False
+    fail = False
+    assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"] is True  # archived already, spent this week
+    assert ("c-win", "campaign") in asked
+    spent = db.query(MetaAdInsightDaily.spend_cents).filter(
+        MetaAdInsightDaily.org_id == w.org.id, MetaAdInsightDaily.level == "campaign",
+        MetaAdInsightDaily.entity_id == "c-lose").scalar()
+    assert spent == 50000
+
+    db.query(MetaAdInsightDaily).filter(MetaAdInsightDaily.org_id == w.org.id).update({"date": today - timedelta(days=20)})
+    asked.clear()
+    M.sync_meta_ads_for_org(db, w.org.id, full=True)
+    assert "c-lose" not in {i for i, _ in asked}
 
 
 @pytest.mark.parametrize("pages,ids,complete", [
@@ -759,18 +817,25 @@ def test_a_report_that_cannot_be_built_retries_then_fails(db, sending, monkeypat
 @needs_pg
 def test_stale_numbers_are_synced_or_dated(db, sending, monkeypatch):
     from app.services import meta_ads_sync_service
+    from app.services.meta_ads_client import MetaAdsApiError
 
     w = sending
-    w.account.last_synced_at = datetime(2026, 12, 29, 12, 10)
+    w.account.full_synced_at = datetime(2026, 12, 29, 12, 10)
     db.flush()
 
     def fail(*_a, **_k):
-        raise RuntimeError("meta down")
+        raise MetaAdsApiError("meta down")
 
     monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org", fail)
     (job,) = w.flush(NOW)
     assert w.R.run_report(db, *job, now=NOW) == "sent"
-    assert "as of Dec 29, 6:10 AM" in w.row().html
+    assert "Meta could not be reached, so ad numbers are as of Dec 29, 6:10 AM" in w.row().html
+
+    def ours(*_a, **_k):
+        raise RuntimeError("our bug")
+
+    monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org", ours)
+    assert w.R.refresh_ads(db, w.org, TODAY).startswith("The ad numbers could not be refreshed, so")
 
 
 @needs_pg
@@ -779,7 +844,7 @@ def test_an_expired_connection_is_named_even_when_there_is_no_spend(db, sending,
     from app.services.meta_ads_client import MetaAdsAuthError
 
     w = sending
-    w.account.last_synced_at = datetime(2026, 12, 29, 12, 10)
+    w.account.full_synced_at = datetime(2026, 12, 29, 12, 10)
     db.flush()
 
     def expired(*_a, **_k):
@@ -797,14 +862,14 @@ def test_its_own_sync_lists_ads_and_says_when_it_ran_short(db, sending, monkeypa
     from app.services import meta_ads_sync_service
 
     w, calls = sending, []
-    w.account.last_synced_at = datetime(2026, 12, 30, 6, 30)  # 12:30 AM: an account further west is still on Dec 29
+    w.account.full_synced_at = datetime(2026, 12, 30, 6, 30)  # 12:30 AM: an account further west is still on Dec 29
     db.flush()
     monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org",
                         lambda _db, _org, **kw: calls.append(kw) or {"complete": len(calls) > 1})
     assert "may be incomplete" in w.R.refresh_ads(db, w.org, TODAY)
     assert w.R.refresh_ads(db, w.org, TODAY) is None
     assert calls == [{"full": True}] * 2
-    w.account.last_synced_at = datetime(2026, 12, 30, 10)
+    w.account.full_synced_at = datetime(2026, 12, 30, 10)
     db.flush()
     assert w.R.refresh_ads(db, w.org, TODAY) is None and len(calls) == 2
 
@@ -887,6 +952,8 @@ def test_api_roles_validation_and_merge(db):
     assert r.status_code == 200, r.text
     assert (r.json()["enabled"], r.json()["send_hour"], r.json()["recipients"]) == (True, 7, ["x@b.test"])
     assert w.org.notification_settings["funnel_leads"] == {"recipients": ["keep@b.test"]}
+    assert admin.get("/ads-reports/settings").json()["recipients"] == ["x@b.test"]
+    assert member.get("/ads-reports/settings").json()["recipients"] == []  # other people's addresses
     assert admin.patch("/ads-reports/settings", json={"send_hour": 24}).status_code == 422
     assert admin.patch("/ads-reports/settings", json={"recipients": ["nope"]}).status_code == 400
     assert admin.get("/ads-reports/latest").json() is None

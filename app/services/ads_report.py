@@ -133,14 +133,14 @@ def recipients_for(db: Session, org: Organization) -> List[str]:
 def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[str]:
     """Sync the ad numbers unless a sync already ran once yesterday was over. Returns a note for
     the report when they may be old or incomplete. Commits (the sync does)."""
-    from app.services.meta_ads_client import MetaAdsAuthError
+    from app.services.meta_ads_client import MetaAdsApiError, MetaAdsAuthError
     from app.services.meta_ads_sync_service import sync_meta_ads_for_org
 
     account = facts_mod.account_for(db, org.id)
     if account is None:
         return None
     org_id = org.id
-    problem = "Meta could not be reached"
+    problem = "The ad numbers could not be refreshed"
 
     def fresh(at: Optional[datetime]) -> bool:
         if at is None:
@@ -149,7 +149,7 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
             at = at.astimezone(timezone.utc).replace(tzinfo=None)
         return org_local_now(org, at - timedelta(hours=SYNC_SETTLED_HOUR)).date() >= report_date
 
-    if fresh(account.last_synced_at):
+    if fresh(account.full_synced_at):
         return None
     try:
         # full: this sync resets the clock of the daily one that lists new ads and ad statuses,
@@ -161,11 +161,13 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
         db.rollback()
         if isinstance(exc, MetaAdsAuthError):
             problem = "The Meta connection has expired and needs to be reconnected in Settings"
+        elif isinstance(exc, MetaAdsApiError):
+            problem = "Meta could not be reached"
     account = facts_mod.account_for(db, org_id)
     if account is None:
         return None
-    synced = account.last_synced_at.isoformat() if account.last_synced_at else None
-    when = render.as_of(synced, org_local_now(org, datetime.utcnow()).tzinfo)
+    synced = account.full_synced_at or account.last_synced_at
+    when = render.as_of(synced.isoformat() if synced else None, org_local_now(org, datetime.utcnow()).tzinfo)
     return f"{problem}, so ad numbers are as of {when}."
 
 
