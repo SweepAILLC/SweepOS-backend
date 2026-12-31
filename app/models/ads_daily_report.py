@@ -1,4 +1,4 @@
-"""One daily ads report per org per day (see services/ads_report.py)."""
+"""One daily report per org per day (see services/ads_report.py)."""
 from __future__ import annotations
 
 import uuid

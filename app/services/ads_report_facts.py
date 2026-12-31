@@ -1,4 +1,4 @@
-"""Facts behind the daily ads report: database numbers only, no AI and no rendering.
+"""Facts behind the daily report: database numbers only, no AI and no rendering.
 
 Where each number comes from:
 - spend, CPM, CTR, results, registrations: Meta, from the stored daily insights
@@ -504,7 +504,7 @@ def _alerts(db: Session, org_id: uuid.UUID, now: datetime, currency: Optional[st
     return out
 
 
-def _calls_on(db: Session, org: Organization, day: date, ad_of, tree: Structure) -> Dict[str, Any]:
+def _calls_on(db: Session, org: Organization, day: date, ad_of, tree: Optional[Structure]) -> Dict[str, Any]:
     """Every sales call on one org-local day, with who did not show and what backs that up."""
     from app.models.client import Client
     from app.models.client_checkin import ClientCheckIn
@@ -616,9 +616,9 @@ def _lead_quality(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: St
             "by_campaign": by_campaign[:6]}
 
 
-def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Structure, day: date,
-                now: datetime) -> Dict[str, Any]:
-    """New ad leads with no call yet, then the leads the weekly report would list."""
+def _follow_ups(db: Session, org_id: uuid.UUID, attr: Optional[Dict[str, Any]], tree: Optional[Structure],
+                day: date, now: datetime, high_only: bool) -> Dict[str, Any]:
+    """New ad leads with no call yet, then the pipeline's follow-ups and quiet high-score leads."""
     from app.models.client import Client
     from app.models.client_checkin import ClientCheckIn
     from app.services import org_report_facts as F
@@ -627,7 +627,7 @@ def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Stru
 
     tz = org_tz(db, org_id)
     out: List[Dict[str, Any]] = []
-    opted = attr["facts"].opt_ins
+    opted = attr["facts"].opt_ins if attr else {}
     if opted:
         with_call = db.query(ClientCheckIn.client_id).filter(
             ClientCheckIn.org_id == org_id, ClientCheckIn.is_sales_call.is_(True),
@@ -647,7 +647,9 @@ def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Stru
                         "why": f"opted in {F.fmt_day(opted[c.id].astimezone(tz).date())}, no call booked"})
     n_fresh = len(out)
     # Half the list each at most, so neither kind crowds out the other.
-    section = F.leads_section(db, org_id, F.Period(day - timedelta(days=WINDOW_DAYS - 1), day), now=now)
+    # Up to today: a card that moved this morning, or last night by UTC, is due now.
+    section = F.leads_section(db, org_id, F.Period(day - timedelta(days=WINDOW_DAYS - 1), day + timedelta(days=1)),
+                              now=now, high_only=high_only)
     known = {x["client_id"] for x in out}
     others = [
         {"client_id": f.data["client_id"], "name": f.data["name"], "email": f.data.get("email"),
@@ -658,10 +660,10 @@ def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Stru
     keep_fresh = min(n_fresh, max(half, FOLLOW_UPS_MAX - len(others)))
     keep_others = FOLLOW_UPS_MAX - keep_fresh
     return {"items": out[:keep_fresh] + others[:keep_others],
-            "more": max(0, n_fresh - keep_fresh) + max(0, len(others) - keep_others)}
+            "more": max(0, n_fresh - keep_fresh) + max(0, len(others) - keep_others) + section.extra.get("more", 0)}
 
 
-def month_to_date(db: Session, org: Organization, day: date, tree: Structure) -> Dict[str, Any]:
+def month_to_date(db: Session, org: Organization, day: date, tree: Optional[Structure]) -> Dict[str, Any]:
     """Whole-business KPIs from the 1st through yesterday (the full month when today is the 1st)."""
     from app.api import finances as fin
     from app.models.event import Event
@@ -684,7 +686,7 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Structure) ->
         new_cents, new_orders = fin._first_time_order_value_since(db, org.id, lo, last)
     spend = int(db.query(func.coalesce(func.sum(I.spend_cents), 0)).filter(
         I.org_id == org.id, I.level == "campaign", I.date >= start, I.date <= day,
-        I.entity_id.notin_(tree.foreign["campaign"])).scalar() or 0)
+        I.entity_id.notin_(tree.foreign["campaign"])).scalar() or 0) if tree else 0
     # The shared helper places closes by UTC day, which drops the 1st for an org west of UTC. Count them
     # by org day here, with its rule of at most one close per call taken.
     rates = compute_sales_call_rates_for_window(db, org.id, lo, hi, conversion_dates={})
@@ -725,29 +727,46 @@ def account_for(db: Session, org_id: uuid.UUID) -> Optional[MetaAdAccount]:
     return next((r for r in rows if str(r.meta_ad_account_id).removeprefix("act_") == want), None)
 
 
-def build_facts(db: Session, org: Organization, report_date: date, *, now: datetime) -> Optional[Dict[str, Any]]:
-    """Everything the report shows, as plain JSON. None when no ad account is connected."""
+def build_facts(db: Session, org: Organization, report_date: date, *, now: datetime,
+                high_only: bool = False) -> Dict[str, Any]:
+    """Everything the report shows, as plain JSON. `has_ads` says whether the ad parts are in it:
+    they need a connected account that spent in the last 7 days."""
+    account = account_for(db, org.id)
+    day = report_date - timedelta(days=1)
+    tree = Structure(db, org.id, account.id) if account else None
+    ads, attr, attr_week = _ads_facts(db, org, account, tree, day, now) if account else (None, None, None)
+    return {
+        "report_date": report_date.isoformat(), "day": day.isoformat(),
+        "currency": account.currency if account else None,
+        "synced_at": at.isoformat() if account and (at := account.full_synced_at or account.last_synced_at) else None,
+        "ads_connected": account is not None,
+        "has_ads": ads is not None,
+        **(ads or {}),
+        "calls_yesterday": _calls_on(db, org, day, attr["ad_of"] if attr else {}, tree),
+        "follow_ups": _follow_ups(db, org.id, attr_week, tree, day, now, high_only),
+        "month": month_to_date(db, org, day, tree),
+    }
+
+
+def has_anything(f: Dict[str, Any]) -> bool:
+    """False for an org with no recent ads, calls, leads to chase or activity this month."""
+    month = f["month"]
+    return bool(f["has_ads"] or f["calls_yesterday"]["booked"] or f["follow_ups"]["items"] or any(
+        month[k] for k in ("cash_cents", "spend_cents", "visitors", "conversations", "booked", "taken", "closed")))
+
+
+def _ads_facts(db: Session, org: Organization, account: MetaAdAccount, tree: Structure, day: date, now: datetime):
+    """(the ad parts, sales since launch, sales this week), or Nones without spend in the last 7 days."""
     from app.services.ads_targets import effective_targets
 
-    account = account_for(db, org.id)
-    if account is None:
-        return None
-    day = report_date - timedelta(days=1)
     week_start = day - timedelta(days=WINDOW_DAYS - 1)
-    tree = Structure(db, org.id, account.id)
+    week = _insight_sums(db, org.id, tree, week_start, day)
+    if not sum(r["spend_cents"] for r in week["campaign"].values()):
+        return None, None, None
     first = db.query(func.min(I.date)).filter(
         I.org_id == org.id, I.level == "campaign", I.spend_cents > 0,
         I.entity_id.notin_(tree.foreign["campaign"])).scalar()
-    base = {
-        "report_date": report_date.isoformat(), "day": day.isoformat(), "currency": account.currency,
-        "week_start": week_start.isoformat(),
-        "synced_at": at.isoformat() if (at := account.full_synced_at or account.last_synced_at) else None,
-    }
-    if first is None or first > day:
-        return {**base, "has_spend": False, "recent_spend_cents": 0}
-
     launch = _insight_sums(db, org.id, tree, first, day)
-    week = _insight_sums(db, org.id, tree, week_start, day)
     prior = _insight_sums(db, org.id, tree, week_start - timedelta(days=WINDOW_DAYS), week_start - timedelta(days=1))
     yday = _insight_sums(db, org.id, tree, day, day)
     attr = attribute(db, org.id, tree, first, day)
@@ -785,9 +804,6 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
         for name, s, a in (("yesterday", yday, attr_day), ("week", week, attr_week), ("prior", prior, attr_prior))}
     week_spend = account_row["week"]["spend_cents"]
     return {
-        **base,
-        "has_spend": True,
-        "recent_spend_cents": week_spend,
         "since": first.isoformat(),
         "source": source,
         # Meta counts far more results than there are ad leads here: calls and cash are undercounted.
@@ -805,9 +821,10 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
             "showed": attr["total"]["live_calls"], "closed": attr["total"]["deals_closed"],
             "cost_per_call_cents": _div(spend, calls),
             "show_pct": _pct(attr["total"]["live_calls"], calls),
-            "close_pct": _pct(attr["total"]["deals_closed"], attr["total"]["live_calls"]),
+            # None when leads closed without a call: more closes than calls is not a rate.
+            "close_pct": _pct(attr["total"]["deals_closed"], attr["total"]["live_calls"])
+            if attr["total"]["deals_closed"] <= attr["total"]["live_calls"] else None,
         },
-        "calls_yesterday": _calls_on(db, org, day, attr["ad_of"], tree),
         "account": account_row,
         "levels": _comparison(tree, week, attr_week, source),
         "closes": _closes(db, org.id, attr, tree, day),
@@ -820,6 +837,4 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
                            if (a.effective_status or "").upper() in _REJECTED
                            and tree.active("adset", tree.ad_adset.get(a.meta_ad_id))),
         "lead_quality": _lead_quality(db, org.id, attr_week, tree, week_spend),
-        "follow_ups": _follow_ups(db, org.id, attr_week, tree, day, now),
-        "month": month_to_date(db, org, day, tree),
-    }
+    }, attr, attr_week

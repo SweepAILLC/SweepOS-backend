@@ -1,4 +1,4 @@
-"""Daily ads report against Postgres: what the facts say, what gets flagged, how it is
+"""Daily report against Postgres: what the facts say, what gets flagged, how it is
 rendered, and that each channel is sent once. One rolled-back transaction per test; no
 network call leaves the test."""
 import os
@@ -161,10 +161,10 @@ class World:
         from app.models.client import Client
 
         at = datetime(day.year, day.month, day.day, 18)
-        c = Client(id=uuid.uuid4(), org_id=self.org.id, first_name=name, last_name="Test", source_channel="paid",
+        c = Client(id=uuid.uuid4(), org_id=self.org.id, first_name=name, last_name="Test",
                    email=f"{uuid.uuid4().hex[:8]}@example.test", created_at=at, opted_in_at=at,
                    meta={"prospect": {"utm": {"content": self.ids[key]}}} if key else {},
-                   **{"lifecycle_state": "engaged", **kw})
+                   **{"lifecycle_state": "engaged", "source_channel": "paid", **kw})
         self.db.add(c)
         self.db.flush()
         return c
@@ -185,11 +185,12 @@ class World:
 @needs_pg
 def test_no_account_or_no_spend(db):
     w = World(db)
-    assert w.build()["has_spend"] is False
+    assert w.build()["has_ads"] is False
     from app.models.oauth_token import OAuthToken
 
     db.query(OAuthToken).filter(OAuthToken.org_id == w.org.id).delete()
-    assert w.build() is None
+    f = w.build()
+    assert f["has_ads"] is f["ads_connected"] is False and not F.has_anything(f)
 
 
 @needs_pg
@@ -246,7 +247,7 @@ def test_other_orgs_numbers_never_leak_in(db):
     a, b = World(db), World(db)
     b.spend("win", DAY, 77700, results=3)
     b.lead("win", DAY)
-    assert a.build()["has_spend"] is False
+    assert a.build()["has_ads"] is False
     a.spend("win", DAY, 100, results=1)
     f = a.build()
     assert f["scoreboard"]["spend_cents"] == 100 and f["lead_quality"]["total"] == 0 and f["month"]["spend_cents"] == 100
@@ -683,18 +684,51 @@ def test_discord_post_retries_a_rate_limit_once(monkeypatch, codes, expected):
 # ----- settings and sending -------------------------------------------------------------------
 
 
-@needs_pg
-def test_off_by_default_and_turning_on_late_starts_tomorrow(db):
+def _bare(bag=None, tz="America/Chicago"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id=uuid.uuid4(), name="Acme", timezone=tz, notification_settings=bag)
+
+
+def test_on_by_default_and_follows_what_the_org_chose_for_the_old_emails():
     from app.services import ads_report as R
 
-    org = World(db).org
-    assert R.get_settings(org)["enabled"] is False and R.due_date(org, NOW) is None
+    assert R.get_settings(_bare()) == {"enabled": True, "send_hour": 8, "weekday": 0, "high_priority_only": True,
+                                       "email_enabled": True, "recipients": []}
+    old = {"pipeline_followups": {"enabled": False, "send_hour": 6, "high_priority_only": False}}
+    cfg = R.get_settings(_bare(old))
+    assert (cfg["enabled"], cfg["send_hour"], cfg["high_priority_only"]) == (False, 6, False)
+    old["org_report"] = {"enabled": True, "weekday": 4, "send_hour": "x"}
+    cfg = R.get_settings(_bare(old))
+    assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (True, 4, 6)
+    off = _bare({**old, "ads_report": {"enabled": False, "weekday": 99, "send_hour": True}})
+    cfg = R.get_settings(off)  # its own settings win, and junk is ignored or clamped
+    assert (cfg["enabled"], cfg["weekday"], cfg["send_hour"]) == (False, 6, 6) and R.due_date(off, NOW) is None
+
+
+def test_due_only_in_the_hours_after_the_send_time():
+    from app.services import ads_report as R
+
+    org = _bare()  # 8 AM in Chicago is 14:00 UTC
+    assert R.due_date(org, datetime(2026, 12, 30, 13, 59)) is None
+    assert R.due_date(org, datetime(2026, 12, 30, 14, 0)) == TODAY
+    assert R.due_date(org, datetime(2026, 12, 30, 19, 59)) == TODAY
+    assert R.due_date(org, datetime(2026, 12, 30, 20, 0)) is None  # an evening deploy sends nothing until tomorrow
+    assert R.due_date(_bare(tz="Not/AZone"), datetime(2026, 12, 30, 9)) == TODAY
+
+
+def test_turning_on_late_starts_tomorrow():
+    from app.services import ads_report as R
+
+    org = _bare({"ads_report": {"enabled": False}, "funnel_leads": {"x": 1}})
     R.merge_settings(org, {"enabled": True}, now=NOW)  # 9 AM, after the 8 AM send
+    assert org.notification_settings["funnel_leads"] == {"x": 1}
     assert R.due_date(org, NOW) is None
     assert R.due_date(org, NOW + timedelta(days=1)) == TODAY + timedelta(days=1)
     assert R.due_date(org, NOW + timedelta(hours=22)) is None  # 7 AM tomorrow
-    with pytest.raises(ValueError):
-        R.merge_settings(org, {"recipients": ["not an email"]}, now=NOW)
+    for bad in ({"recipients": ["not an email"]}, {"weekday": 7}, {"send_hour": -1}):
+        with pytest.raises(ValueError):
+            R.merge_settings(org, bad, now=NOW)
     assert R.merge_settings(org, {"recipients": [" A@b.test", "a@b.test"]}, now=NOW)["recipients"] == ["a@b.test"]
 
 
@@ -705,10 +739,12 @@ def sending(db, monkeypatch):
     from app.services import ads_report as R
     from app.services import discord_notify, funnel_lead_notifications
 
-    w = World(db, {"enabled": True, "send_hour": 8, "recipients": ["a@b.test"]})
+    w = World(db, {"enabled": True, "send_hour": 8, "weekday": 0, "recipients": ["a@b.test"]})
     w.spend("win", DAY, 10000, results=5)
     w.R, w.emails, w.posts, w.discord_ok, w.email_ok = R, [], [], [], True
     monkeypatch.setattr(funnel_lead_notifications, "_brevo_configured", lambda: True)
+    monkeypatch.setattr(R, "NEW_CLAIMS_WITHOUT_QUEUE", 1000)  # the database may hold other orgs, all due too
+    monkeypatch.setattr(R, "NEW_CLAIMS_PER_PASS", 1000)
     monkeypatch.setattr(R, "send_html", lambda s, b, to: w.emails.append(to) or (len(to) if w.email_ok else 0))
     monkeypatch.setattr(discord_notify, "get_channel_mapping", lambda *_a: object())
 
@@ -854,7 +890,7 @@ def test_an_expired_connection_is_named_even_when_there_is_no_spend(db, sending,
     later = NOW + timedelta(days=20)
     (job,) = w.flush(later)
     assert w.R.run_report(db, *job, now=later) == "skipped"
-    assert "no ad spend in the last 7 days" in w.row().error and "needs to be reconnected" in w.row().error
+    assert "no ads, calls" in w.row().error and "needs to be reconnected" in w.row().error
 
 
 @needs_pg
@@ -901,16 +937,158 @@ def test_a_partly_delivered_email_is_recorded(db, sending, monkeypatch):
     assert w.row().error == "email reached 1 of 2 recipients"
 
 
-@needs_pg
-def test_quiet_account_is_skipped(db, sending):
+def _no_recent_spend(w):
     from app.models.meta_ad_insight_daily import MetaAdInsightDaily
 
+    w.db.query(MetaAdInsightDaily).filter(MetaAdInsightDaily.org_id == w.org.id).update(
+        {MetaAdInsightDaily.date: DAY - timedelta(days=40)})
+
+
+def _cold(w, name, day=DAY, priority="high", state="cold_lead"):
+    """A lead whose card an automation moved to Cold on `day`."""
+    from app.models.pipeline_notification import PipelineNotification, PipelineNotificationKind
+
+    c = w.lead(None, DAY - timedelta(days=30), name=name, source_channel="organic", lifecycle_state=state)
+    w.db.add(PipelineNotification(org_id=w.org.id, client_id=c.id, kind=PipelineNotificationKind.WENT_COLD,
+                                  priority=priority, title="went cold", transition_date=day))
+    w.db.flush()
+    return c
+
+
+@needs_pg
+def test_an_org_with_nothing_to_say_is_skipped(db, sending):
     w = sending
-    db.query(MetaAdInsightDaily).filter(MetaAdInsightDaily.org_id == w.org.id).update(
-        {MetaAdInsightDaily.date: DAY - timedelta(days=20)})
+    _no_recent_spend(w)
     (job,) = w.flush(NOW)
     assert w.R.run_report(db, *job, now=NOW) == "skipped"
-    assert not w.emails and not w.posts and w.row().error == "no ad spend in the last 7 days"
+    assert not w.emails and not w.posts and w.row().error == "no ads, calls, follow-ups or activity this month"
+
+
+@needs_pg
+def test_without_recent_ads_the_rest_still_goes_out(db, sending):
+    w = sending
+    _no_recent_spend(w)
+    lead = _cold(w, "Quiet")
+    w.call(lead, datetime(2026, 12, 29, 17), no_show=True)
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    row = w.row()
+    text = "\n".join(e["title"] + "\n" + e["description"] for m in row.discord_messages for e in m)
+    assert "Rep & Co Daily Recap: Wed, Dec 30" in row.subject and "ROAS" not in row.subject
+    for part in (row.html, text):
+        assert "1 booked" in part and "Quiet Test" in part and "went cold" in part and "no-shows" in part
+        assert "Month to Date" in part and "No ad spend in the last 7 days, so ads are left out." in part
+        for ads_only in ("Campaigns", "Turn off?", "Lead quality", "Cost comparison", "from ads", "ROAS"):
+            assert ads_only not in part
+    assert lead.email in row.html and lead.email not in text
+
+
+@needs_pg
+def test_follow_ups_honour_the_priority_setting_and_show_the_newest_first(db):
+    w, other = World(db), World(db)
+    w.spend("win", DAY, 10000, results=5)
+    _cold(w, "Older", DAY - timedelta(days=3))
+    _cold(w, "Morning", TODAY)  # moved today, before the report
+    _cold(w, "Normal", priority="normal")
+    _cold(w, "Rebooked", state="active")
+    _cold(other, "Stranger")
+
+    def names(high_only):
+        f = F.build_facts(db, w.org, TODAY, now=NOW, high_only=high_only)
+        return [x["name"].split()[0] for x in f["follow_ups"]["items"]]
+
+    assert names(True) == ["Morning", "Older"]
+    assert names(False) == ["Morning", "Older", "Normal"]
+
+
+@pytest.fixture()
+def weekly_llm(monkeypatch):
+    """Two sections with data and a model that answers; returns the calls it got."""
+    from app.services import org_report, org_report_ai
+    from app.services.org_report_facts import OK, UNAVAILABLE, Fact, Section
+
+    calls = []
+    monkeypatch.setattr(org_report, "build_sections", lambda *_a, **_k: [
+        Section("kpis", OK, extra={"baseline_window": "Nov 25 to Dec 22"}, facts=[Fact("K1", "kpi", "K1: 9 calls", {
+            "label": "Calls <b>", "value": 9.0, "kind": "int", "aggregation": "sum", "baseline": 6.0, "delta_pct": 50.0})]),
+        Section("leads", UNAVAILABLE), Section("content", UNAVAILABLE), Section("roadmap", UNAVAILABLE)])
+
+    def generate(_sections, **_kw):
+        calls.append(1)
+        return ({"action_items": [{"title": "Fix <it>", "detail": "Now", "facts": ["K1"], "sops": []}]},
+                {"prompt_version": "v9", "model": "m", "error": None, "dropped": {}})
+
+    monkeypatch.setattr(org_report_ai, "generate", generate)
+    return calls
+
+
+@needs_pg
+def test_the_weekly_part_comes_on_the_chosen_day_only(db, sending, weekly_llm):
+    w = sending
+    assert "This week (" not in w.R.build(db, w.org, TODAY, now=NOW)["html"] and not weekly_llm
+    w.R.merge_settings(w.org, {"weekday": 2}, now=NOW)  # Dec 30 is a Wednesday
+    db.flush()
+    w.discord_ok = [(False, "HTTP 503")]
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "generated"
+    (job,) = w.flush(NOW + timedelta(minutes=10))
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    row = w.row()
+    assert len(weekly_llm) == 1 and len(w.emails) == 1  # a retry sends what was built
+    assert "This week (Dec 23 to Dec 29)" in row.html and "Fix &lt;it&gt;" in row.html and "+50%" in row.html
+    assert row.html.index("Scoreboard") < row.html.index("This week (")
+    text = "\n".join(e["description"] for m in row.discord_messages for e in m)
+    assert "Fix \\<it\\>: Now" in text and "(+50% vs the prior 4 weeks)" in text
+    assert row.facts["week"]["ai"]["prompt_version"] == "v9"
+
+
+@needs_pg
+def test_a_broken_weekly_part_does_not_stop_the_daily_one(db, sending, monkeypatch):
+    from app.services import org_report
+
+    w = sending
+    w.R.merge_settings(w.org, {"weekday": 2}, now=NOW)
+    db.flush()
+    monkeypatch.setattr(org_report, "build_sections", lambda *_a, **_k: 1 / 0)
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent" and "This week (" not in w.row().html
+
+
+@needs_pg
+def test_claims_are_capped_without_the_queue(db, sending, monkeypatch):
+    from app.models.ads_daily_report import AdsDailyReport
+
+    w = sending
+    monkeypatch.setattr(w.R, "NEW_CLAIMS_WITHOUT_QUEUE", 2)
+    monkeypatch.setattr(w.R, "long_jobs_enabled", lambda: False)
+    before = db.query(AdsDailyReport).count()
+    for _ in range(3):
+        World(db)
+    w.flush(NOW)
+    assert db.query(AdsDailyReport).count() == before + 2
+
+
+@needs_pg
+def test_losing_an_insert_race_keeps_the_rest_of_the_sync(db, monkeypatch):
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
+    from app.services.meta_ads_sync_service import _upsert_insight_row
+
+    w = World(db)
+    w.spend("win", DAY, 100)
+    w.account.account_name = "changed by this sync"
+    real, hidden = db.query, []
+
+    def query(*a):  # the first look misses the row another sync has just written
+        q = real(*a)
+        if a == (I,) and not hidden:
+            hidden.append(1)
+            return q.filter(I.entity_id == "nothing")
+        return q
+
+    monkeypatch.setattr(db, "query", query)
+    _upsert_insight_row(db, w.org.id, level="campaign", entity_id="c-win", day=DAY, raw={"spend": "7"})
+    rows = real(I).filter(I.org_id == w.org.id, I.level == "campaign").all()
+    assert [r.spend_cents for r in rows] == [700] and w.account.account_name == "changed by this sync"
 
 
 # ----- API ------------------------------------------------------------------------------------
@@ -944,7 +1122,7 @@ def test_api_roles_validation_and_merge(db):
     db.flush()
     member, admin = _client(db, w.org, "MEMBER"), _client(db, w.org, "ADMIN")
     r = member.get("/ads-reports/settings")
-    assert r.status_code == 200 and r.json()["enabled"] is False and r.json()["ads_connected"] is True
+    assert r.status_code == 200 and r.json()["enabled"] is True and r.json()["ads_connected"] is True
     assert member.patch("/ads-reports/settings", json={"enabled": True}).status_code == 403
     assert member.post("/ads-reports/test").status_code == 403
     assert member.get("/ads-reports/latest").status_code == 403
@@ -979,3 +1157,26 @@ def test_api_test_send_and_active_org(db, sending, monkeypatch):
     # A member of another org who switched to this one sees this one's settings.
     guest = _client(db, other.org, "MEMBER", selected=w.org.id)
     assert guest.get("/ads-reports/settings").json()["enabled"] is True
+
+
+@needs_pg
+def test_old_settings_routes_change_the_one_report(db, sending):
+    """The settings page from before the merge keeps working until browsers load the new one."""
+    from app.api import org_reports, pipeline_notifications
+
+    w = sending
+    admin, member = _client(db, w.org, "ADMIN"), _client(db, w.org, "MEMBER")
+    for c in (admin, member):
+        c.app.include_router(org_reports.router, prefix="/org-reports")
+        c.app.include_router(pipeline_notifications.router, prefix="/pipeline-notifications")
+    r = admin.patch("/org-reports/settings", json={"weekday": 3, "send_hour": 9})
+    assert r.status_code == 200 and (r.json()["weekday"], r.json()["send_hour"], r.json()["enabled"]) == (3, 9, True)
+    r = admin.patch("/pipeline-notifications/settings", json={"high_priority_only": False})
+    assert r.json() == {"enabled": True, "high_priority_only": False, "send_hour": 9}
+    got = admin.get("/ads-reports/settings").json()
+    assert (got["weekday"], got["high_priority_only"], got["recipients"]) == (3, False, ["a@b.test"])
+    for path in ("/org-reports", "/pipeline-notifications"):
+        assert member.get(f"{path}/settings").status_code == 200
+        assert member.patch(f"{path}/settings", json={"enabled": False}).status_code == 403
+    assert member.post("/org-reports/test").status_code == member.post("/pipeline-notifications/settings/test").status_code == 403
+    assert admin.get("/org-reports/latest").json() is None

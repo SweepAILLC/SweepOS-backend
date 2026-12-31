@@ -1,9 +1,8 @@
-"""Daily ads report: settings, a test send, and the latest report.
+"""The daily report: settings, a test send, and the latest report.
 
 The active org comes from `selected_org_id`. Any member can read the settings (the
 Notifications card shows them) except the email addresses; only admins/owners see those,
-change the settings, send a test, or read the
-latest report, which lists leads with their contact details.
+change the settings, send a test, or read the latest report, which lists leads with their contact details.
 """
 from __future__ import annotations
 
@@ -16,7 +15,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.api.org_reports import _org_id, _require_admin
 from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.models.ads_daily_report import AdsDailyReport
@@ -26,9 +24,25 @@ from app.models.user import User
 router = APIRouter()
 
 
+def _org_id(user: User) -> UUID:
+    return getattr(user, "selected_org_id", None) or user.org_id
+
+
+def _require_admin(db: Session, user: User, org_id: UUID) -> Organization:
+    from app.api.organizations import _require_org_admin
+
+    _require_org_admin(db, user, org_id)
+    org = db.query(Organization).filter(Organization.id == org_id).first()
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    return org
+
+
 class AdsReportSettings(BaseModel):
     enabled: bool
     send_hour: int
+    weekday: int  # 0 is Monday: the day the "This week" part is added
+    high_priority_only: bool  # pipeline follow-ups to list
     email_enabled: bool
     recipients: List[str]
     timezone: str = "UTC"
@@ -45,6 +59,8 @@ class AdsReportSettings(BaseModel):
 class AdsReportSettingsPatch(BaseModel):
     enabled: Optional[bool] = None
     send_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    weekday: Optional[int] = Field(default=None, ge=0, le=6)
+    high_priority_only: Optional[bool] = None
     email_enabled: Optional[bool] = None
     recipients: Optional[List[str]] = Field(default=None, max_length=50)
 
@@ -116,7 +132,7 @@ def update_ads_report_settings(
 
 
 @router.post("/test")
-@rate_limit(max_requests=3, window_seconds=900)  # each test sends real messages
+@rate_limit(max_requests=3, window_seconds=900)  # each test sends real messages, and may make one LLM call
 def send_test_ads_report(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)) -> Dict[str, Any]:
     """Build today's report from the numbers already synced and send it to the report's email
     recipients and Discord channel, marked [Test]. Nothing is stored: the scheduled one still goes out."""

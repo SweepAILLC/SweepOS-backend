@@ -1,5 +1,6 @@
-"""Turns the daily ads report's facts (ads_report_facts.build_facts) into an email and
-Discord messages. Both show the same sections in the same order; Discord never carries a
+"""Turns the daily report's facts (ads_report_facts.build_facts), and once a week the "This week"
+part (org_report.build_week), into an email and Discord messages. The ad parts are left out for
+an org without recent ad spend. Both show the same sections in the same order; Discord never carries a
 lead's email, phone or handle, only a name, a reason and a link to the lead in Sweep OS."""
 from __future__ import annotations
 
@@ -58,34 +59,40 @@ def _client_path(client_id: str) -> str:
 
 def title(f: Dict[str, Any], org_name: str) -> str:
     d = date.fromisoformat(f["report_date"])
-    return f"{_name(org_name) or 'Your'} Ads Recap: {d:%a}, {d:%b} {d.day}"
+    return f"{_name(org_name) or 'Your'} {'Ads' if f['has_ads'] else 'Daily'} Recap: {d:%a}, {d:%b} {d.day}"
 
 
 # ----- lines shared by both formats (plain text) ------------------------------------------
 
 
+def _calls_yesterday(f: Dict[str, Any]) -> str:
+    c = f["calls_yesterday"]
+    if not c["booked"]:
+        return "none on the calendar"
+    parts = [f"{c['booked']} booked", f"{c['showed']} showed", _plural(c["no_show"], "no-show")]
+    if c["unmarked"]:
+        parts.append(f"{c['unmarked']} not marked yet")
+    return " · ".join(parts) + (f" ({c['from_ads']} from ads)" if f["has_ads"] else "")
+
+
 def scoreboard_lines(f: Dict[str, Any]) -> List[Tuple[str, str]]:
-    s, c, cur = f["scoreboard"], f["calls_yesterday"], f["currency"]
+    yesterday = ("Calls (yesterday)", _calls_yesterday(f))
+    if not f["has_ads"]:
+        return [yesterday]
+    s, cur = f["scoreboard"], f["currency"]
     roas = f"{_x(s['roas'])} ({money(s['cash_cents'])} cash / {money(s['spend_cents'], cur)} spent)"
     if s["cash_cents"] and s["tied_cash_cents"] != s["cash_cents"]:
         roas += f". {money(s['tied_cash_cents'])} of that cash is tied to a specific ad"
     spend = f"{money(s['spend_yesterday_cents'], cur)} yesterday"
     if s["daily_budget_cents"]:
         spend += f" · {money(s['daily_budget_cents'], cur)}/day budget"
-    if c["booked"]:
-        parts = [f"{c['booked']} booked", f"{c['showed']} showed", _plural(c["no_show"], "no-show")]
-        if c["unmarked"]:
-            parts.append(f"{c['unmarked']} not marked yet")
-        yesterday = " · ".join(parts) + f" ({c['from_ads']} from ads)"
-    else:
-        yesterday = "none on the calendar"
     total = f"{s['calls']} booked"
     if s["calls"]:
         total += (f" ({money(s['cost_per_call_cents'], cur)}/call) · {_p(s['show_pct'])} showed ({s['showed']}/{s['calls']})"
                   f" · {_p(s['close_pct'])} close rate ({s['closed']}/{s['showed']} showed)")
     if s["upcoming"]:
         total += f" · {s['upcoming']} more coming up"
-    return [("ROAS", roas), ("Spend", spend), ("Calls (yesterday)", yesterday), ("Calls (ads total)", total)]
+    return [("ROAS", roas), ("Spend", spend), yesterday, ("Calls (ads total)", total)]
 
 
 def tracking_line(f: Dict[str, Any]) -> Optional[str]:
@@ -171,7 +178,8 @@ def month_lines(f: Dict[str, Any]) -> Tuple[str, List[Tuple[str, str]]]:
     conversion = _p(m["conversion_pct"]) if m["visitors"] + m["conversations"] else "not tracked yet"
     base = f"{_plural(m['visitors'], 'landing page visitor')} + {_plural(m['conversations'], 'new conversation')}"
     lines = [
-        ("Revenue and spend", f"{money(m['cash_cents'])} rev · {money(m['spend_cents'], cur)} spend · {_x(m['roas'])} ROAS"),
+        ("Revenue and spend", f"{money(m['cash_cents'])} rev · {money(m['spend_cents'], cur)} spend · {_x(m['roas'])} ROAS")
+        if m["spend_cents"] else ("Revenue", money(m["cash_cents"])),
         ("AOV", (f"{money(m['aov_cents'])} (first payment of {_plural(m['new_orders'], 'new customer')})"
                  if m["new_orders"] else "- (no new customers yet)")),
         ("Conversion to booked call", f"{conversion} ({_plural(m['booked'], 'call')} from {base})"),
@@ -200,12 +208,12 @@ def quality_group_line(g: Dict[str, Any]) -> str:
     return f"{_plural(g['total'], 'lead')} · {g['high']} high, {g['medium']} medium, {g['low']} low · {g['booked']} booked"
 
 
-def data_notes(f: Dict[str, Any], sync_note: Optional[str]) -> List[str]:
-    out = []
-    if sync_note:
-        out.append(sync_note)
-    out.append("Costs compared are the last 7 days. Totals count from "
-               f"{_day(f['since'])}, the first day of ad data in Sweep OS.")
+def data_notes(f: Dict[str, Any]) -> List[str]:
+    if not f["has_ads"]:
+        return ["No ad spend in the last 7 days, so ads are left out." if f["ads_connected"]
+                else "Connect Meta Ads in Settings to add ad costs, ROAS and lead quality."]
+    out = ["Costs compared are the last 7 days. Totals count from "
+           f"{_day(f['since'])}, the first day of ad data in Sweep OS."]
     if f["source"] == "sweep":
         out.append("CPL and cost per call use leads and calls tracked in Sweep OS; cost per registration and "
                    "cost per result are Meta's counts.")
@@ -279,21 +287,9 @@ def _comparison_email(f: Dict[str, Any]) -> str:
     return out
 
 
-def render_email(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None) -> Tuple[str, str]:
-    cur = f["currency"]
-    heading = title(f, org_name)
-    subject = heading
-    if f["scoreboard"]["roas"] is not None:
-        subject += f" · {_x(f['scoreboard']['roas'])} ROAS"
-    out = [f"<div style=\"{_FONT}max-width:680px;margin:0 auto;\">",
-           f"<h1 style='font-size:21px;margin:0 0 4px 0;'>{_e(heading)}</h1>"]
-    if sync_note:
-        out.append("<p style='background:#fef3c7;color:#92400e;padding:8px 12px;border-radius:6px;font-size:13px;'>"
-                   f"{_e(sync_note)}</p>")
-    out += [_h("Scoreboard"), _pairs(scoreboard_lines(f))]
-    gap = tracking_line(f)
-    out.append(_para(_e(gap), True) if gap else "")
-
+def _email_ads(f: Dict[str, Any]) -> List[str]:
+    """Closes, campaigns, and what to scale or turn off."""
+    cur, out = f["currency"], []
     closes = f["closes"]
     out.append(_h("Closes"))
     if closes["items"]:
@@ -320,6 +316,35 @@ def render_email(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = No
     out.append(_ul([f"<strong>{_e(_name(x['name']))}</strong> ({LEVEL_WORDS[x['level']]}): {_e(off_line(x, cur))}"
                     for x in f["turn_off"]]))
     out += [_para(_e(line)) for line in off_summary(f)]
+    return out
+
+
+def _email_quality(f: Dict[str, Any]) -> List[str]:
+    out = [_h("Lead quality, last 7 days")]
+    out += [_para(_e(line)) for line in quality_lines(f)]
+    out.append(_ul([f"<strong>{_e(_name(g['name']))}</strong>: {_e(quality_group_line(g))}"
+                    for g in f["lead_quality"].get("by_campaign") or []]))
+
+    out.append(_comparison_email(f))
+    return out
+
+
+def render_email(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None,
+                 week: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    heading = title(f, org_name)
+    subject = heading
+    if f["has_ads"] and f["scoreboard"]["roas"] is not None:
+        subject += f" · {_x(f['scoreboard']['roas'])} ROAS"
+    out = [f"<div style=\"{_FONT}max-width:680px;margin:0 auto;\">",
+           f"<h1 style='font-size:21px;margin:0 0 4px 0;'>{_e(heading)}</h1>"]
+    if sync_note:
+        out.append("<p style='background:#fef3c7;color:#92400e;padding:8px 12px;border-radius:6px;font-size:13px;'>"
+                   f"{_e(sync_note)}</p>")
+    out += [_h("Scoreboard"), _pairs(scoreboard_lines(f))]
+    if f["has_ads"]:
+        gap = tracking_line(f)
+        out.append(_para(_e(gap), True) if gap else "")
+        out += _email_ads(f)
 
     no_shows = f["calls_yesterday"]["no_shows"]
     if no_shows:
@@ -340,17 +365,16 @@ def render_email(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = No
     else:
         out.append(_para("Nobody is waiting on a follow-up."))
 
-    out.append(_h("Lead quality, last 7 days"))
-    out += [_para(_e(line)) for line in quality_lines(f)]
-    out.append(_ul([f"<strong>{_e(_name(g['name']))}</strong>: {_e(quality_group_line(g))}"
-                    for g in f["lead_quality"].get("by_campaign") or []]))
-
-    out.append(_comparison_email(f))
+    if f["has_ads"]:
+        out += _email_quality(f)
     head, rows = month_lines(f)
     out += [_h(head), _pairs(rows)]
-    out.append(_para(_a(ADS_PATH, "Full details in the Ads tab")))
+    if week:
+        out.append(week["html"])
+    out.append(_para(_a(ADS_PATH, "Full details in the Ads tab") if f["has_ads"]
+                     else _a(PIPELINE_PATH, "Open your pipeline")))
     out.append("<p style='color:#9ca3af;font-size:12px;margin-top:28px;'>"
-               + _e(" ".join(data_notes(f, None))) + " Manage this report in Settings, Notifications.</p></div>")
+               + _e(" ".join(data_notes(f))) + " Manage this report in Settings, Notifications.</p></div>")
     return subject[:255], "".join(out)
 
 
@@ -392,17 +416,9 @@ def _metrics_discord(r: Dict[str, Any], cur: Optional[str]) -> str:
     return " · ".join(parts) or "No spend or no data"
 
 
-def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None) -> List[Tuple[str, List[str]]]:
+def _discord_ads(f: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
     cur = f["currency"]
     out: List[Tuple[str, List[str]]] = []
-    first = [f"**{_d(k)}:** {_d(v)}" for k, v in scoreboard_lines(f)]
-    if sync_note:
-        first.insert(0, f"⚠️ {_d(sync_note)}")
-    gap = tracking_line(f)
-    if gap:
-        first.append(_d(gap))
-    out.append((title(f, org_name), first))
-
     closes = f["closes"]
     out.append(("Closes", [
         ("**New:** " if c["new"] else "") + _dl(_client_path(c["client_id"]), _name(c["name"])) + ": " + _d(close_line(c))
@@ -419,15 +435,12 @@ def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] 
     out.append(("Turn off? (your call)",
                 [f"**{_d(_name(x['name']))}** ({LEVEL_WORDS[x['level']]}): {_d(off_line(x, cur))}" for x in f["turn_off"]]
                 + [_d(line) for line in off_summary(f)]))
-    if f["calls_yesterday"]["no_shows"]:
-        out.append(("Yesterday's no-shows", [
-            _dl(_client_path(n["client_id"]), _name(n["name"])) + " " + _d(_no_show_tail(n))
-            for n in f["calls_yesterday"]["no_shows"]]))
-    fu = f["follow_ups"]
-    out.append(("Follow up with", [
-        _dl(_client_path(x["client_id"]), _name(x["name"])) + ": " + _d(_follow_up_tail(x)) for x in fu["items"]]
-        + ([_dl(PIPELINE_PATH, f"{fu['more']} more in your pipeline")] if fu["more"] else [])
-        or ["Nobody is waiting on a follow-up."]))
+    return out
+
+
+def _discord_costs(f: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
+    cur = f["currency"]
+    out: List[Tuple[str, List[str]]] = []
     out.append(("Lead quality, last 7 days", [_d(line) for line in quality_lines(f)] + [
         f"**{_d(_name(g['name']))}**: {_d(quality_group_line(g))}" for g in f["lead_quality"].get("by_campaign") or []]))
 
@@ -445,9 +458,37 @@ def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] 
         if hidden:
             lines.append(_dl(ADS_PATH, f"{hidden} more in the Ads tab"))
         out.append((f"{LEVEL_TITLES[lv['level']]}, last 7 days", lines))
+    return out
+
+
+def discord_sections(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None,
+                     week: Optional[Dict[str, Any]] = None) -> List[Tuple[str, List[str]]]:
+    first = [f"**{_d(k)}:** {_d(v)}" for k, v in scoreboard_lines(f)]
+    if sync_note:
+        first.insert(0, f"⚠️ {_d(sync_note)}")
+    gap = tracking_line(f) if f["has_ads"] else None
+    if gap:
+        first.append(_d(gap))
+    out: List[Tuple[str, List[str]]] = [(title(f, org_name), first)]
+    if f["has_ads"]:
+        out += _discord_ads(f)
+    if f["calls_yesterday"]["no_shows"]:
+        out.append(("Yesterday's no-shows", [
+            _dl(_client_path(n["client_id"]), _name(n["name"])) + " " + _d(_no_show_tail(n))
+            for n in f["calls_yesterday"]["no_shows"]]))
+    fu = f["follow_ups"]
+    out.append(("Follow up with", [
+        _dl(_client_path(x["client_id"]), _name(x["name"])) + ": " + _d(_follow_up_tail(x)) for x in fu["items"]]
+        + ([_dl(PIPELINE_PATH, f"{fu['more']} more in your pipeline")] if fu["more"] else [])
+        or ["Nobody is waiting on a follow-up."]))
+    if f["has_ads"]:
+        out += _discord_costs(f)
     head, rows = month_lines(f)
-    out.append((head, [f"**{_d(k)}:** {_d(v)}" for k, v in rows]
-                + [_dl(ADS_PATH, "Full details in the Ads tab"), "-# " + _d(" ".join(data_notes(f, None)))]))
+    out.append((head, [f"**{_d(k)}:** {_d(v)}" for k, v in rows]))
+    if week:
+        out += [(h, [_d(line) for line in lines]) for h, lines in week["lines"]]
+    link = _dl(ADS_PATH, "Full details in the Ads tab") if f["has_ads"] else _dl(PIPELINE_PATH, "Open your pipeline")
+    out[-1][1].extend([link, "-# " + _d(" ".join(data_notes(f)))])
     return out
 
 
@@ -478,8 +519,9 @@ def pack_embeds(sections: List[Tuple[str, List[str]]]) -> List[List[Dict[str, An
     return messages
 
 
-def render_discord(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None) -> List[List[Dict[str, Any]]]:
-    return pack_embeds(discord_sections(f, org_name, sync_note))
+def render_discord(f: Dict[str, Any], org_name: str, sync_note: Optional[str] = None,
+                   week: Optional[Dict[str, Any]] = None) -> List[List[Dict[str, Any]]]:
+    return pack_embeds(discord_sections(f, org_name, sync_note, week))
 
 
 def as_of(iso: Optional[str], tz) -> str:

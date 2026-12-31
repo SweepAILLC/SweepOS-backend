@@ -353,7 +353,22 @@ def _upsert_insight_row(
     )
     if row is None:
         row = MetaAdInsightDaily(org_id=org_id, level=level, entity_id=entity_id, date=day)
-        db.add(row)
+        try:
+            with db.begin_nested():  # so losing the race undoes this row and not the whole sync
+                db.add(row)
+                db.flush()
+        except IntegrityError:
+            logger.info("meta_ads insight upsert race level=%s entity=%s date=%s org=%s", level, entity_id, day, org_id)
+            row = (
+                db.query(MetaAdInsightDaily)
+                .filter(
+                    MetaAdInsightDaily.org_id == org_id,
+                    MetaAdInsightDaily.level == level,
+                    MetaAdInsightDaily.entity_id == entity_id,
+                    MetaAdInsightDaily.date == day,
+                )
+                .one()
+            )
     row.spend_cents = _as_cents(raw.get("spend"))
     row.results = results
     row.cost_per_result_cents = cost_per_result
@@ -368,25 +383,7 @@ def _upsert_insight_row(
     row.thruplays = _first_action_count(raw, "video_thruplay_watched_actions")
     for key, count in _extract_event_counts(raw).items():
         setattr(row, key, count)
-    try:
-        db.flush()
-    except IntegrityError:
-        # Concurrent sync for the same (org, level, entity, date) — safe no-op retry.
-        db.rollback()
-        logger.info(
-            "meta_ads insight upsert race, retrying level=%s entity=%s date=%s org=%s",
-            level, entity_id, day, org_id,
-        )
-        row = (
-            db.query(MetaAdInsightDaily)
-            .filter(
-                MetaAdInsightDaily.org_id == org_id,
-                MetaAdInsightDaily.level == level,
-                MetaAdInsightDaily.entity_id == entity_id,
-                MetaAdInsightDaily.date == day,
-            )
-            .first()
-        )
+    db.flush()
     return row
 
 

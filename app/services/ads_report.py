@@ -1,14 +1,18 @@
-"""Daily ads report, sent by email and to a Discord channel. Off until an org turns it on.
+"""The one daily report per org, sent by email and to a Discord channel.
+
+It replaced three emails: the daily ads recap, the daily pipeline follow-ups and the weekly
+report. It is on for every org that had not turned the weekly report off, and an org without
+recent ad spend gets it without the ad parts.
 
 Per org, once a day at its send hour (org-local):
 
   1. the worker claims the day (one ads_daily_reports row per org and date) and queues a job
   2. the job refreshes the ad numbers if they predate today, builds the facts
-     (ads_report_facts), renders them (ads_report_render) and stores both versions
+     (ads_report_facts), adds the "This week" part on the org's chosen weekday (org_report,
+     the only part with an LLM call), renders both versions (ads_report_render) and stores them
   3. email and Discord are sent and recorded apart, so retrying one never repeats the other
 
-Numbers come from the database only; there is no AI here. The report suggests what to scale
-or turn off and never changes an ad.
+The report suggests what to scale or turn off and never changes an ad.
 """
 from __future__ import annotations
 
@@ -22,21 +26,28 @@ from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.long_jobs import long_jobs_enabled
 from app.models.ads_daily_report import AdsDailyReport, AdsReportStatus as S
 from app.models.organization import Organization
 from app.services import ads_report_facts as facts_mod
 from app.services import ads_report_render as render
+from app.services import org_report as weekly
 from app.services.org_report import _bag, org_local_now, send_html
 
 LOG = logging.getLogger(__name__)
 
 SETTINGS_KEY = "ads_report"
 EVENT_TYPE = "ads_daily_report"
-DEFAULTS: Dict[str, Any] = {"enabled": False, "send_hour": 8, "email_enabled": True, "recipients": []}
+DEFAULTS: Dict[str, Any] = {"enabled": True, "send_hour": 8, "weekday": 0, "high_priority_only": True,
+                            "email_enabled": True, "recipients": []}
+_FLAGS = ("enabled", "email_enabled", "high_priority_only")
+_NUMBERS = {"send_hour": 23, "weekday": 6}  # key: highest value; weekday 0 is Monday
+LATE_HOURS = 6  # a morning report is not sent in the evening after an outage or a deploy
 MAX_RECIPIENTS = 20
 MAX_RUNS = 5
 RUN_LEASE_MINUTES = 30  # a run that crashed is picked up again after this
 NEW_CLAIMS_PER_PASS = 25  # claims only queue jobs; most orgs share the 8 AM default
+NEW_CLAIMS_WITHOUT_QUEUE = 5  # without RQ each job is a thread in the worker itself
 SYNC_SETTLED_HOUR = 3  # an ad account west of the org ends its day up to about 3 hours later
 RETENTION_DAYS = 90
 PARTIAL_EMAIL = "email reached"
@@ -68,14 +79,23 @@ def _stored(org: Optional[Organization]) -> Dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _overlay(cfg: Dict[str, Any], raw: Any, keys) -> None:
+    """Copy the valid values among `keys` from a stored settings dict."""
+    for key in keys if isinstance(raw, dict) else ():
+        value = raw.get(key)
+        if key in _FLAGS and isinstance(value, bool):
+            cfg[key] = value
+        elif key in _NUMBERS and isinstance(value, int) and not isinstance(value, bool):
+            cfg[key] = max(0, min(_NUMBERS[key], value))
+
+
 def get_settings(org: Optional[Organization]) -> Dict[str, Any]:
     raw = _stored(org)
     cfg = dict(DEFAULTS, recipients=[])
-    for key in ("enabled", "email_enabled"):
-        if isinstance(raw.get(key), bool):
-            cfg[key] = raw[key]
-    if isinstance(raw.get("send_hour"), int):
-        cfg["send_hour"] = max(0, min(23, raw["send_hour"]))
+    # What the org chose for the emails this replaced counts until it saves its own settings here.
+    _overlay(cfg, _bag(org).get("pipeline_followups"), ("enabled", "send_hour", "high_priority_only"))
+    _overlay(cfg, _bag(org).get("org_report"), ("enabled", "send_hour", "weekday"))
+    _overlay(cfg, raw, (*_FLAGS, *_NUMBERS))
     try:
         cfg["recipients"] = clean_recipients(raw.get("recipients"))
     except (TypeError, ValueError):
@@ -86,14 +106,15 @@ def get_settings(org: Optional[Organization]) -> Dict[str, Any]:
 def merge_settings(org: Organization, patch: Dict[str, Any], *, now: datetime) -> Dict[str, Any]:
     cfg = get_settings(org)
     turning_on = bool(patch.get("enabled")) and not cfg["enabled"]
-    for key in ("enabled", "email_enabled"):
+    for key in _FLAGS:
         if patch.get(key) is not None:
             cfg[key] = bool(patch[key])
-    if patch.get("send_hour") is not None:
-        hour = int(patch["send_hour"])
-        if not 0 <= hour <= 23:
-            raise ValueError("send_hour must be between 0 and 23")
-        cfg["send_hour"] = hour
+    for key, highest in _NUMBERS.items():
+        if patch.get(key) is not None:
+            value = int(patch[key])
+            if not 0 <= value <= highest:
+                raise ValueError(f"{key} must be between 0 and {highest}")
+            cfg[key] = value
     if patch.get("recipients") is not None:
         cfg["recipients"] = clean_recipients(patch["recipients"])
     stored = {**_stored(org), **cfg}
@@ -112,7 +133,7 @@ def due_date(org: Organization, now_utc: datetime) -> Optional[date]:
     if not cfg["enabled"]:
         return None
     local = org_local_now(org, now_utc)
-    if local.hour < cfg["send_hour"]:
+    if not cfg["send_hour"] <= local.hour < cfg["send_hour"] + LATE_HOURS:
         return None
     starts = _stored(org).get("starts_on")
     if isinstance(starts, str) and local.date().isoformat() < starts:
@@ -155,7 +176,7 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
         # full: this sync resets the clock of the daily one that lists new ads and ad statuses,
         # so a light sync here would put that one off for good.
         done = sync_meta_ads_for_org(db, org_id, full=True)
-        return None if done["complete"] else "Meta answered slowly, so some ad numbers below may be incomplete."
+        return None if done["complete"] else "Not all ad data could be refreshed, so some ad numbers may be incomplete."
     except Exception as exc:  # the report still goes out, saying how old the numbers are
         LOG.warning("ads report: sync failed org=%s: %s", org_id, type(exc).__name__)
         db.rollback()
@@ -171,18 +192,34 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     return f"{problem}, so ad numbers are as of {when}."
 
 
+def _week(db: Session, org: Organization, report_date: date, cfg: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
+    """The "This week" part on the org's weekday, or None. A failure here never stops the daily part."""
+    if report_date.weekday() != cfg["weekday"]:
+        return None
+    org_id = org.id
+    try:
+        week = weekly.build_week(db, org, report_date, now=now, high_only=cfg["high_priority_only"])
+        return week if week["has_anything"] else None
+    except Exception:
+        LOG.exception("daily report: weekly part failed org=%s", org_id)
+        db.rollback()
+        return None
+
+
 def build(db: Session, org: Organization, report_date: date, *, now: datetime,
           sync_note: Optional[str] = None) -> Dict[str, Any]:
     """{facts, subject, html, messages, skip}. `skip` says why there is nothing to report."""
-    facts = facts_mod.build_facts(db, org, report_date, now=now)
-    if facts is None:
-        return {"facts": None, "skip": "no ad account connected"}
-    if not facts["has_spend"]:
-        return {"facts": facts, "skip": "no ad spend yet"}
-    subject, body = render.render_email(facts, org.name or "", sync_note)
-    return {"facts": facts, "subject": subject, "html": body,
-            "messages": render.render_discord(facts, org.name or "", sync_note),
-            "skip": None if facts["recent_spend_cents"] else "no ad spend in the last 7 days"}
+    cfg = get_settings(org)
+    facts = facts_mod.build_facts(db, org, report_date, now=now, high_only=cfg["high_priority_only"])
+    week = _week(db, org, report_date, cfg, now)
+    if not week and not facts_mod.has_anything(facts):
+        return {"facts": facts, "skip": "no ads, calls, follow-ups or activity this month"}
+    name = org.name or ""
+    subject, body = render.render_email(facts, name, sync_note, week)
+    messages = render.render_discord(facts, name, sync_note, week)
+    if week:
+        facts["week"] = week["facts"]  # with the model and prompt version behind the AI part
+    return {"facts": facts, "subject": subject, "html": body, "messages": messages, "skip": None}
 
 
 # ----- one report, end to end -------------------------------------------------------------
@@ -314,7 +351,7 @@ def run_report(db: Session, report_id: uuid.UUID, run_no: int, *, now: Optional[
         row.facts = built["facts"]
         if built["skip"]:
             row.status, row.next_attempt_at = S.SKIPPED, None
-            row.error = f"{built['skip']}. {note}" if note else built["skip"]  # no spend may only mean no sync
+            row.error = f"{built['skip']}. {note}" if note else built["skip"]
             row.email_status = row.discord_status = S.SKIPPED
             db.commit()
             return row.status
@@ -375,12 +412,11 @@ def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedu
     rows. Returns how many jobs were queued. Never raises."""
     now = now or datetime.utcnow()
     schedule = schedule or _default_schedule
+    limit = NEW_CLAIMS_PER_PASS if long_jobs_enabled() else NEW_CLAIMS_WITHOUT_QUEUE
     queued = 0
     try:
-        orgs = [
-            o for o in db.query(Organization).filter(Organization.notification_settings.isnot(None)).all()
-            if get_settings(o)["enabled"]]
-        due = {o.id: d for o in orgs if (d := due_date(o, now)) is not None}
+        # Every org, because the report is on by default.
+        due = {o.id: d for o in db.query(Organization).all() if (d := due_date(o, now)) is not None}
         done = {(r.org_id, r.report_date) for r in db.query(AdsDailyReport.org_id, AdsDailyReport.report_date).filter(
             AdsDailyReport.org_id.in_(list(due)), AdsDailyReport.report_date.in_(set(due.values())))} if due else set()
     except Exception:
@@ -388,7 +424,7 @@ def flush_due_ads_reports(db: Session, *, now: Optional[datetime] = None, schedu
         db.rollback()
         return 0
     for org_id, day in due.items():
-        if queued >= NEW_CLAIMS_PER_PASS:
+        if queued >= limit:
             break  # the rest are still due on the next pass
         if (org_id, day) in done:
             continue

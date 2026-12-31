@@ -1,4 +1,4 @@
-"""Contact details for leads named in org emails (daily leads digest, weekly report).
+"""Contact details for leads named in org emails (the daily report).
 
 One query per email, always scoped to the org. Every value is escaped and every link is
 built here from a validated value, so a stored phone or Instagram field can never become

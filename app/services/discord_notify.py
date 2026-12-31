@@ -89,7 +89,7 @@ EVENT_TYPES: List[Dict[str, str]] = [
     {"key": "new_transaction", "label": "New transactions (Stripe payments)"},
     {"key": "automation_failure", "label": "Pipeline automation failures (lifecycle/close-stamp errors)"},
     {"key": "ads_alert", "label": "Meta Ads alerts (fatigue, ceiling, scale)"},
-    {"key": "ads_daily_report", "label": "Daily ads report"},
+    {"key": "ads_daily_report", "label": "Daily report"},
 ]
 _KNOWN_EVENT_KEYS = {e["key"] for e in EVENT_TYPES}
 
@@ -197,11 +197,11 @@ def build_sample_event(
             "fields": [("Severity", "warn"), ("Evidence", "frequency 3.6, CTR down 22%")],
         },
         "ads_daily_report": {
-            "title": "[TEST] Ads recap",
+            "title": "[TEST] Daily report",
             "description": (
-                "The daily ads report will be posted here: scoreboard, costs by campaign, ad set and ad, "
-                "what to scale or turn off, lead quality and who to follow up with. "
-                "Turn it on in Settings, Notifications."
+                "The daily report will be posted here: calls, who to follow up with and the month so far, "
+                "plus ad costs, what to scale or turn off and lead quality when ads are running. "
+                "Manage it in Settings, Notifications."
             ),
             "fields": [],
         },
