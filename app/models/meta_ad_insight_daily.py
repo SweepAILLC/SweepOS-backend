@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Column, Date, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, Column, Date, DateTime, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.session import Base
@@ -18,6 +18,10 @@ from app.db.session import Base
 
 class MetaAdInsightDaily(Base):
     __tablename__ = "meta_ad_insights_daily"
+    # Created by migration 103. The upsert relies on it, so databases built from the models need it too.
+    __table_args__ = (
+        Index("uq_meta_ad_insights_daily_entity_date", "org_id", "level", "entity_id", "date", unique=True),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(
