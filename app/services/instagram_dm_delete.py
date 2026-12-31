@@ -25,8 +25,9 @@ from app.models.instagram_dm_event import InstagramDmEvent
 
 logger = logging.getLogger(__name__)
 
-# A reply sent from Sweep is stored with our clock and Instagram dates it slightly later. The
-# margin keeps that copy out, while a message Sweep had not received yet still arrives.
+# A reply sent from Sweep is stored with our clock and Instagram dates it slightly later. When
+# one is the newest message, the margin keeps Instagram's copy of it out. Any other newest
+# message gets no margin: the lead may have just written something Sweep has not received.
 CLOCK_MARGIN = timedelta(minutes=2)
 
 
@@ -40,10 +41,17 @@ def is_deleted(conv: InstagramConversation) -> bool:
 
 
 def delete_conversation(
-    db: Session, org_id: uuid.UUID, conversation_id: uuid.UUID, *, now: Optional[datetime] = None
+    db: Session,
+    org_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    *,
+    user_id: Optional[uuid.UUID],
+    now: Optional[datetime] = None,
 ) -> bool:
-    """False when there is no such conversation (any more). Commits."""
+    """False when there is no such conversation (any more). `user_id` is who deletes it, for the
+    log. Commits."""
     from app.services.dm_sales_signal_service import forget_thread
+    from app.services.instagram_dm_send import SENT_BY_SWEEP_USER
 
     # The lock ingest and signal mining take: a message or a mining result lands before this
     # and is removed here, or after it and is judged against deleted_through.
@@ -59,7 +67,14 @@ def delete_conversation(
         return False
     now = now or datetime.now(timezone.utc)
     last = _aware(conv.last_message_at) if conv.last_message_at else now
-    through = max(last, min(now, last + CLOCK_MARGIN))
+    newest = (
+        db.query(InstagramDmEvent.sent_by)
+        .filter(InstagramDmEvent.org_id == org_id, InstagramDmEvent.conversation_id == conv.id)
+        .order_by(InstagramDmEvent.sent_at.desc())
+        .first()
+    )
+    ours = newest is not None and newest.sent_by == SENT_BY_SWEEP_USER
+    through = max(last, min(now, last + CLOCK_MARGIN)) if ours else last
 
     forget_thread(db, conv)  # quotes and counts mined from it
     db.query(InstagramConversationInsight).filter(
@@ -82,5 +97,7 @@ def delete_conversation(
     # Its history must not be read back from Instagram.
     conv.history_checked_at = now
     db.commit()
-    logger.info("instagram_dm deleted org=%s thread=%s messages=%d", org_id, conversation_id, removed)
+    logger.info(
+        "instagram_dm deleted org=%s thread=%s user=%s messages=%d", org_id, conversation_id, user_id, removed
+    )
     return True

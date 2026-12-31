@@ -537,7 +537,7 @@ def delete_thread(
     if not user_can_manage_org_integrations(current_user, db):
         raise HTTPException(status_code=403, detail="Only an admin can delete conversations.")
     with _card_conflicts(db, org_id, thread_id):
-        deleted = deletion.delete_conversation(db, org_id, conv.id)
+        deleted = deletion.delete_conversation(db, org_id, conv.id, user_id=current_user.id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return Response(status_code=204)
@@ -689,7 +689,7 @@ def send_message(
     try:
         event = instagram_dm_send.send_text(db, org_id, conv, body.text, user_id=current_user.id)
     except instagram_dm_send.SendError as e:
-        # Raised before anything is written.
+        # Nothing was stored. The message did go out if the conversation was deleted mid-send.
         raise HTTPException(status_code=e.status_code, detail=str(e))
     return _message(event)
 

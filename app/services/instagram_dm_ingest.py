@@ -265,12 +265,14 @@ def _wipe_deleted(
         )
         .on_conflict_do_nothing(index_elements=["org_id", "ig_thread_id"])
     )
-    convo_id, deleted_through = db.execute(
-        select(InstagramConversation.id, InstagramConversation.deleted_through).where(
+    convo_id, deleted_through, last_message_at = db.execute(
+        select(
+            InstagramConversation.id, InstagramConversation.deleted_through, InstagramConversation.last_message_at
+        ).where(
             InstagramConversation.org_id == org_id, InstagramConversation.ig_thread_id == participant_id
         )
     ).one()
-    if deleted_through is not None and sent_at <= deleted_through:
+    if deleted_through is not None and (last_message_at is None or sent_at <= deleted_through):
         return  # already gone with the conversation, and it cannot come back
     db.execute(
         pg_insert(InstagramDmEvent.__table__)

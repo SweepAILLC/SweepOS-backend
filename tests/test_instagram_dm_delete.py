@@ -83,7 +83,7 @@ def test_only_admins_of_the_same_org_can_delete(db, monkeypatch):
     monkeypatch.setattr(I, "user_can_manage_org_integrations", lambda user, db: True)
     assert _client(db, other.id).delete(f"{BASE}/threads/{conv.id}").status_code == 404
     assert _texts(db, org, conv) == ["is this still open?"]
-    assert D.delete_conversation(db, other.id, conv.id) is False  # last: refusing rolls back
+    assert D.delete_conversation(db, other.id, conv.id, user_id=None) is False  # last: refusing rolls back
 
 
 @pg
@@ -91,12 +91,13 @@ def test_a_replayed_message_stays_out_and_a_new_one_brings_the_chat_back(db, adm
     org = _org(db)
     _seed(db, org)
     conv = _conv(db, org)
-    old = _msg("a1", "is this still open?", sender=LEAD_A, ts=_now_ms(30))
-    assert D.delete_conversation(db, org.id, conv.id)
+    old = _msg("a1", "is this still open?", sender=LEAD_A, ts=round(conv.last_message_at.timestamp() * 1000))
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
 
     assert ingest(db, org.id, IG, old) is None
     # Unsending an old message on Instagram leaves nothing behind either.
-    ingest(db, org.id, IG, {**old, "message": {"mid": "a1", "is_deleted": True}})
+    for ts in (old["timestamp"], _now_ms(0)):
+        ingest(db, org.id, IG, {**old, "timestamp": ts, "message": {"mid": "a1", "is_deleted": True}})
     assert db.query(InstagramDmEvent).filter(InstagramDmEvent.conversation_id == conv.id).count() == 0
     assert _client(db, org.id).get(f"{BASE}/threads/{conv.id}").status_code == 404
 
@@ -105,7 +106,7 @@ def test_a_replayed_message_stays_out_and_a_new_one_brings_the_chat_back(db, adm
     ingest(db, org.id, IG, old)
     assert _texts(db, org, conv) == ["hello again"]
     # It can be deleted a second time.
-    assert D.delete_conversation(db, org.id, conv.id)
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
     assert ingest(db, org.id, IG, _msg("a2", "hello again", sender=LEAD_A, ts=_now_ms(0.1))) is None
 
 
@@ -115,8 +116,8 @@ def test_a_message_sweep_had_not_received_yet_still_arrives(db):
     org = _org(db)
     _seed(db, org)
     conv = _conv(db, org)  # its newest message is 30 minutes old
-    assert D.delete_conversation(db, org.id, conv.id)
-    ingest(db, org.id, IG, _msg("a2", "anyone there?", sender=LEAD_A, ts=_now_ms(10)))
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
+    ingest(db, org.id, IG, _msg("a2", "anyone there?", sender=LEAD_A, ts=_now_ms(29.5)))
     assert _texts(db, org, conv) == ["anyone there?"]
 
 
@@ -126,9 +127,10 @@ def test_refresh_from_instagram_does_not_restore_a_deleted_conversation(monkeypa
     now = datetime.now(timezone.utc).replace(microsecond=0)
     at = now - timedelta(minutes=30)
     ingest(db, org.id, IG, _msg("m1", "hi", sender=LEAD_A, ts=int(at.timestamp() * 1000)))
+    db.query(InstagramDmEvent).filter_by(org_id=org.id).update({"sent_by": S.SENT_BY_SWEEP_USER})
     conv = _conv(db, org)
-    assert D.delete_conversation(db, org.id, conv.id)
-    # Instagram dates the last message slightly later than Sweep did.
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
+    # A reply sent from Sweep: Instagram dates it slightly later than Sweep did.
     late = at + timedelta(seconds=20)
     fake = FakeMeta({"c1": (LEAD_A, "jane.doe", late, [_m("m1", "hi", LEAD_A, late)])})
     _wire(monkeypatch, fake)
@@ -183,7 +185,7 @@ def test_a_deleted_chat_leaves_the_kpis_and_does_not_return_as_a_new_conversatio
         return sum(d["new_conversations"] for d in days.values())
 
     assert new_conversations() == 1
-    assert D.delete_conversation(db, org.id, conv.id)
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
     assert new_conversations() == 0
     ingest(db, org.id, IG, _msg("b2", "still there?", sender=LEAD_B, ts=_now_ms(0)))
     assert new_conversations() == 0
@@ -192,12 +194,13 @@ def test_a_deleted_chat_leaves_the_kpis_and_does_not_return_as_a_new_conversatio
 @pg
 def test_a_reply_in_flight_while_the_chat_is_deleted_says_so(monkeypatch, db):
     org = _org(db)
-    ingest(db, org.id, IG, _msg("a1", "hi", sender=LEAD_A, ts=_now_ms(0.5)))
+    # Instagram's clock is a little ahead, so the deleted part ends after the reply.
+    ingest(db, org.id, IG, _msg("a1", "hi", sender=LEAD_A, ts=_now_ms(-0.1)))
     conv = _conv(db, org)
     monkeypatch.setattr(S, "_connection", lambda db, org_id: ("instagram_login", "tok", {}, IG))
 
     def post(*_args):
-        assert D.delete_conversation(db, org.id, conv.id, now=datetime.now(timezone.utc) + timedelta(seconds=5))
+        assert D.delete_conversation(db, org.id, conv.id, user_id=None)
         return {"message_id": "out1"}
 
     monkeypatch.setattr(S, "_post_message", post)
@@ -218,7 +221,7 @@ def test_a_copilot_run_in_flight_stores_nothing_once_the_chat_is_deleted(monkeyp
     conv = _conv(db, org)
 
     def model(*_args, **_kwargs):
-        assert D.delete_conversation(db, org.id, conv.id)
+        assert D.delete_conversation(db, org.id, conv.id, user_id=None)
         return {"summary": "wants the price"}
 
     monkeypatch.setattr(llm_client, "llm_available", lambda: True)
@@ -228,3 +231,44 @@ def test_a_copilot_run_in_flight_stores_nothing_once_the_chat_is_deleted(monkeyp
     with pytest.raises(T.CopilotUnavailable):
         T.analyze_thread(db, conv)
     assert db.query(InstagramConversationInsight).filter_by(conversation_id=conv.id).count() == 0
+
+
+@pg
+def test_the_name_of_a_deleted_chat_is_not_looked_up_again(monkeypatch, db):
+    from app.services import instagram_dm_profiles as P
+    from tests.test_instagram_dm_compliance import _connect_ig_login
+
+    org = _org(db)
+    ingest(db, org.id, IG, _msg("a1", "hi", sender=LEAD_A, ts=_now_ms(5)))
+    ingest(db, org.id, IG, _msg("b1", "hi", sender=LEAD_B, ts=_now_ms(5)))
+    _connect_ig_login(db, org)
+    assert D.delete_conversation(db, org.id, _conv(db, org).id, user_id=None)
+    asked = []
+    monkeypatch.setattr(P, "_allowed", lambda org_id: True)
+    monkeypatch.setattr(P, "_lookup", lambda *a, **k: asked.append(a))
+    monkeypatch.setattr(P, "_lookup_via_conversations", lambda *a, **k: None)
+    P.enrich_missing_usernames(db, org.id)
+    assert LEAD_B in str(asked) and LEAD_A not in str(asked)
+
+
+@pg
+def test_a_transcription_in_flight_says_the_chat_was_deleted(monkeypatch, db):
+    from app.services import dm_sales_signal_service, instagram_transcript_service
+    from app.services import instagram_dm_media as M
+
+    org = _org(db)
+    ingest(db, org.id, IG, _msg("a1", "hi", sender=LEAD_A, ts=_now_ms(5)))
+    conv = _conv(db, org)
+    event = db.query(InstagramDmEvent).filter_by(conversation_id=conv.id).one()
+
+    def whisper(*_args, **_kwargs):
+        assert D.delete_conversation(db, org.id, conv.id, user_id=None)
+        return "hello"
+
+    monkeypatch.setattr(dm_sales_signal_service, "still_connected", lambda db, org_id: True)
+    monkeypatch.setattr(M, "voice_index", lambda event: 0)
+    monkeypatch.setattr(M, "fetch_attachment", lambda *a: (b"x", "audio/mp4"))
+    monkeypatch.setattr(instagram_transcript_service, "_whisper_transcribe", whisper)
+    with pytest.raises(M.MediaError) as e:
+        M.transcribe_voice_note(db, org.id, event)
+    assert e.value.status_code == 404
