@@ -33,7 +33,7 @@ from app.models.stripe_subscription import StripeSubscription
 from app.models.stripe_treasury_transaction import StripeTreasuryTransaction
 from app.models.whop_payment import WhopPayment
 
-from app.services.funnel_tracking_rules import TEST_LEAD_KEY
+from app.services.funnel_tracking_rules import ANSWER_KEYS, TEST_LEAD_KEY
 from app.services.instagram_dm_assignment import is_pre_booking
 
 LOG = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
     """Keep how and when the person first came in: channel and opt-in time from the earliest
     card that was a paid lead, funnel from the earliest such card that has one. An abandoned
     form counts only when no card holds a real opt-in, and a test submission only when every
-    card is one. Form answers are joined, with the
+    card is one; next to a real card it gives nothing but its answers. Form answers are joined, with the
     first card's answers winning."""
     cards = [keep] + to_remove
     # Cards that say how a real person came in; test submissions only if that is all there is.
@@ -138,12 +138,15 @@ def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
         for key, value in (_meta(c).get("prospect") or {}).items():
             if c is not first and key in (OPT_IN_PENDING_KEY, PARTIAL_PENDING_KEY, TEST_LEAD_KEY):
                 continue  # The first card says whether this was a real opt-in.
+            if c not in origins and key not in ANSWER_KEYS:
+                continue  # Which funnel and ad a tester used says nothing about a real person.
             have = prospect.get(key)
             if isinstance(have, dict) and isinstance(value, dict):
                 prospect[key] = {**value, **have}
             elif have in (None, "", {}):
                 prospect[key] = value
     meta = _meta(keep)
+    meta.pop("prospect", None)  # The kept card may be the test one: only what was joined stays.
     if prospect:
         meta["prospect"] = prospect
     for c in to_remove:
@@ -152,9 +155,8 @@ def _merge_origin(keep: Client, to_remove: List[Client]) -> None:
             meta["ghl_contact_id"] = other["ghl_contact_id"]
         if isinstance(other.get("post_sales"), dict):
             meta["post_sales"] = {**other["post_sales"], **(meta.get("post_sales") or {})}
-    if meta:
-        keep.meta = meta
-        flag_modified(keep, "meta")
+    keep.meta = meta or None
+    flag_modified(keep, "meta")
 
 
 def _follow_up_source(best: Client, cards: List[Client]) -> Client:
@@ -222,6 +224,13 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     if best is not keep and best.lifecycle_state == LifecycleState.NO_CLOSE and _meta(best).get("no_close"):
         keep.meta = {**_meta(keep), "no_close": _meta(best)["no_close"]}
 
+    cards = [keep] + to_remove
+    tests = [c.id for c in cards if _is_test_lead(c)]
+    if tests and len(tests) < len(cards):
+        # Read before the join below: a test's "new lead" row must not make the real person one.
+        db.query(FunnelLeadNotification).filter(
+            FunnelLeadNotification.org_id == org_id, FunnelLeadNotification.client_id.in_(tests)
+        ).update({FunnelLeadNotification.is_new_client: False}, synchronize_session=False)
     _merge_origin(keep, to_remove)
     links = dict(_meta(keep).get(LINKS_META) or {})
     for c in to_remove:

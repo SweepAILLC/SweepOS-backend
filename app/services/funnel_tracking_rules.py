@@ -39,6 +39,11 @@ MAX_LABEL = 200
 PAGE_HOST_KEY = "page_host"
 # On clients.meta.prospect: only a test form submission created this client (see funnel_leads).
 TEST_LEAD_KEY = "test_lead"
+# On a real client's meta.prospect: the last test submission that matched them. Used only to
+# recognise later steps of that same test.
+TEST_CAPTURE_KEY = "test_capture"
+# What a test submission may still put on a real client: form answers, never how they came in.
+ANSWER_KEYS = ("quiz_answers", "opt_in_data", "funnel_step_reached")
 _HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
 
 

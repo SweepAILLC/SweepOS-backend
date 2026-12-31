@@ -43,6 +43,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, status
@@ -58,7 +59,7 @@ from app.models.client import (
 )
 from app.models.funnel import Funnel
 from app.schemas.funnel import FunnelLeadIn
-from app.services.funnel_tracking_rules import TEST_LEAD_KEY, is_test_event
+from app.services.funnel_tracking_rules import ANSWER_KEYS, TEST_CAPTURE_KEY, TEST_LEAD_KEY, is_test_event
 from app.services.health_score_cache_service import invalidate_health_score_cache
 
 LOG = logging.getLogger(__name__)
@@ -195,10 +196,6 @@ def _merge_partial_opt_in(lead: FunnelLeadIn) -> bool:
     """Webhook and GHL steps send only the fields filled so far. Keep earlier keys."""
     source = lead.source or ""
     return source == "webhook" or source.startswith("ghl_")
-
-
-# What a test submission may still change on a real client.
-_ANSWER_KEYS = ("quiz_answers", "opt_in_data", "funnel_step_reached")
 
 
 def _apply_prospect_meta(
@@ -356,6 +353,19 @@ def _record_notified_stage(db: Session, client: Client, stage: str) -> None:
     meta = client.meta if isinstance(client.meta, dict) else {}
     prospect = dict(meta.get("prospect") or {})
     prospect["notified_stage"] = stage
+    _save_prospect(db, client, prospect)
+
+
+def _record_test_stage(db: Session, client: Client, stage: str) -> None:
+    """Same for a test submission on a real client, whose own capture keeps its stage."""
+    prospect = _prospect_of(client)
+    _save_prospect(
+        db, client, {**prospect, TEST_CAPTURE_KEY: {**prospect[TEST_CAPTURE_KEY], "notified_stage": stage}}
+    )
+
+
+def _save_prospect(db: Session, client: Client, prospect: Dict[str, Any]) -> None:
+    meta = client.meta if isinstance(client.meta, dict) else {}
     client.meta = {**meta, "prospect": prospect}
     flag_modified(client, "meta")
     db.commit()
@@ -493,22 +503,32 @@ def upsert_funnel_lead(
             client = found
 
     if client is not None:
+        # Prior partial markers, read before _apply_prospect_meta restamps prospect.
+        prior = _prospect_of(client)
+        was_test_lead = prior.get(TEST_LEAD_KEY) is True
+        # A test submission that matched a real client: it must not change what they count as.
+        test_on_real = is_test and not was_test_lead
+        # What this arrival can be a repeat of: the client's own capture, or the earlier steps
+        # of the same test, which are kept apart from it.
+        seen: Any = client
+        last_test = prior.get(TEST_CAPTURE_KEY)
+        if test_on_real and isinstance(last_test, dict) and last_test.get("funnel_id") == str(funnel.id):
+            seen = SimpleNamespace(meta={"prospect": last_test})
         # Computed before _apply_prospect_meta below overwrites meta.prospect,
         # so this reads the PRIOR capture's funnel_id, not the one we're about
         # to stamp for this arrival. The same submission id (a multi-step
         # webhook finishing later) is always the same capture.
-        duplicate = _already_captured_for_funnel(client, funnel, captured_at) or _same_submission(
-            client, funnel, external_id
+        duplicate = _already_captured_for_funnel(seen, funnel, captured_at) or _same_submission(
+            seen, funnel, external_id
         )
         # Read before the merge below fills in email/phone.
-        gains_contact = _gains_contact(client, email, phone)
-        # Prior partial markers, read before _apply_prospect_meta restamps prospect.
-        prior = _prospect_of(client)
+        gains_contact = _gains_contact(client, email, phone) and not test_on_real
         had_partial = prior.get(PARTIAL_PENDING_KEY) is True
         was_opt_in_pending = prior.get(OPT_IN_PENDING_KEY) is True
         # A submission finishing an abandoned-form capture of this same funnel.
-        completing = (not lead.partial) and had_partial and prior.get("funnel_id") == str(funnel.id)
-        was_test_lead = prior.get(TEST_LEAD_KEY) is True
+        completing = (
+            (not lead.partial) and had_partial and prior.get("funnel_id") == str(funnel.id) and not test_on_real
+        )
         # The first real submission from a test-created client. A re-delivery of the test
         # submission itself (same id) isn't one, even after the funnel went live.
         goes_live = (
@@ -516,8 +536,9 @@ def upsert_funnel_lead(
         )
         if goes_live:
             duplicate = False
-        # A test submission that matched a real client: it must not change what they count as.
-        test_on_real = is_test and not was_test_lead
+        if test_on_real:
+            # Typed while testing: the client's real contact details and notes stay.
+            first_name = last_name = email = phone = instagram = notes = None
 
         if first_name is not None and first_name:
             client.first_name = first_name
@@ -550,7 +571,17 @@ def upsert_funnel_lead(
             # Answers merge; which funnel, when and which ad brought them in stay as they
             # were, including when there were none.
             merged = client.meta["prospect"]
-            client.meta["prospect"] = {**prior, **{k: merged[k] for k in _ANSWER_KEYS if k in merged}}
+            repeat = _prospect_of(seen) if duplicate else {}
+            client.meta["prospect"] = {
+                **prior,
+                **{k: merged[k] for k in ANSWER_KEYS if k in merged},
+                TEST_CAPTURE_KEY: {
+                    "funnel_id": str(funnel.id),
+                    "captured_at": repeat.get("captured_at") or captured_at.isoformat(),
+                    "external_id": _clean_ref(external_id) or repeat.get("external_id"),
+                    "notified_stage": repeat.get("notified_stage"),
+                },
+            }
         elif goes_live and not utm:
             # The ad used while testing didn't bring this opt-in.
             client.meta["prospect"].pop("utm", None)
@@ -615,7 +646,8 @@ def upsert_funnel_lead(
             stage = _lead_stage(client, lead)
             # A fresh capture notifies at its stage. Within one capture, only a
             # step up (partial -> complete) notifies again, Discord only.
-            prior_rank = 0 if not duplicate else _notified_rank(client, funnel)
+            prior_rank = 0 if not duplicate else _notified_rank(seen, funnel)
+            record_stage = _record_test_stage if test_on_real else _record_notified_stage
             if lead.partial:
                 # Abandoned form: one Discord heads-up per capture, no digest row.
                 if not duplicate:
@@ -623,28 +655,28 @@ def upsert_funnel_lead(
                         db, client=client, funnel=funnel, lead=lead, is_new_client=False,
                         stage="partial", discord_only=True, is_test=is_test,
                     )
-                    _record_notified_stage(db, client, "partial")
+                    record_stage(db, client, "partial")
             elif completing:
                 # The submission behind an earlier partial: the real opt-in notification.
                 _notify(
                     db, client=client, funnel=funnel, lead=lead,
-                    is_new_client=goes_live or ((was_opt_in_pending or gains_contact) and not test_on_real),
+                    is_new_client=goes_live or was_opt_in_pending or gains_contact,
                     stage=stage, is_test=is_test,
                 )
-                _record_notified_stage(db, client, stage)
+                record_stage(db, client, stage)
             elif not duplicate or gains_contact:
                 _notify(
                     db, client=client, funnel=funnel, lead=lead,
-                    is_new_client=goes_live or (gains_contact and not test_on_real), stage=stage,
+                    is_new_client=goes_live or gains_contact, stage=stage,
                     is_test=is_test,
                 )
-                _record_notified_stage(db, client, stage)
+                record_stage(db, client, stage)
             elif _STAGE_RANK[stage] > prior_rank:
                 _notify(
                     db, client=client, funnel=funnel, lead=lead, is_new_client=False,
                     stage=stage, discord_only=True, is_test=is_test,
                 )
-                _record_notified_stage(db, client, stage)
+                record_stage(db, client, stage)
         return FunnelLeadResult(client=client, created=False, tagged_now=tagged_now, duplicate=duplicate)
 
     # Create new client (require at least one identifier for a useful record)

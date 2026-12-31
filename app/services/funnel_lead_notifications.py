@@ -212,13 +212,15 @@ def _record_inbox_lead(
         from app.services.inbox_events import record_event
 
         name = _lead_display_name(client, lead) or "Unnamed lead"
+        kind = "lead"
         if is_test:
-            name = f"{TEST_PREFIX}{name}"
+            # Its own kind and key, so it never stands in for the real lead's row that day.
+            name, kind = f"{TEST_PREFIX}{name}", "lead_test"
         funnel_name = getattr(funnel, "name", None)
         record_event(
             org_id,
             "funnel",
-            f"lead_{stage}",
+            f"{kind}_{stage}",
             f"Lead completed form: {name}" if stage == "complete" else f"New lead: {name}",
             body=" · ".join(
                 x for x in (f"Funnel: {funnel_name}" if funnel_name else None, None if is_new_client else "Returning lead") if x
@@ -226,7 +228,7 @@ def _record_inbox_lead(
             or None,
             client_id=client.id,
             link_url="/?tab=pipeline",
-            dedupe_key=f"funnel:{client.id}:{stage}:{datetime.utcnow().date().isoformat()}",
+            dedupe_key=f"{'funnel_test' if is_test else 'funnel'}:{client.id}:{stage}:{datetime.utcnow().date().isoformat()}",
         )
     except Exception:
         LOG.warning("inbox funnel lead event skipped", exc_info=True)

@@ -415,7 +415,7 @@ def _submit(db, f, origin="https://go.example.com", **lead):
 
 
 def _is_test(client):
-    return client.meta["prospect"].get("test_lead") is True
+    return ((client.meta or {}).get("prospect") or {}).get("test_lead") is True
 
 
 def _call_booked(db, client, **kw):
@@ -661,3 +661,82 @@ def test_alerts_say_when_a_lead_is_a_test(db, org, quiet):
     _submit(db, f, first_name="Bo", email="bo@example.com")
     names = {n.lead_name for n in db.query(FunnelLeadNotification).filter(FunnelLeadNotification.funnel_id == f.id)}
     assert names == {"[Test] Ada", "Bo"}
+
+
+def test_test_submission_keeps_a_real_clients_contact_details(db, org, quiet):
+    f = _funnel(db, org)
+    client = _submit(db, f, email="ada@example.com", first_name="Ada", phone="+15550001111", notes="real")
+    _submit(
+        db, f, origin="http://localhost:3000", email="ada@example.com",
+        first_name="Tester", phone="5555555555", instagram="tester", notes="test",
+    )
+    assert (client.first_name, client.phone, client.instagram, client.notes) == ("Ada", "+15550001111", None, "real")
+
+
+def test_steps_of_one_test_on_a_real_client_notify_once(db, org, quiet):
+    from app.models.client import Client
+    from app.models.funnel_lead_notification import FunnelLeadNotification
+    from app.schemas.funnel import FunnelLeadIn
+    from app.services.funnel_leads import upsert_funnel_lead
+
+    staging = _funnel(db, org, env="staging")
+    client = Client(
+        id=uuid.uuid4(), org_id=org.id, email="ada@example.com", phone="+15550001111", source_channel="organic",
+    )
+    db.add(client)
+    db.commit()
+    results = [
+        upsert_funnel_lead(
+            db, staging, FunnelLeadIn(funnel_id=staging.id, email="ada@example.com", quiz_answers={f"q{i}": "a"}),
+            external_id="sub-1", reattribute=True,
+        )
+        for i in range(4)
+    ]
+    assert [r.duplicate for r in results] == [False, True, True, True]
+    assert db.query(FunnelLeadNotification).filter(FunnelLeadNotification.client_id == client.id).count() == 1
+    assert "notified_stage" not in client.meta["prospect"] and client.source_channel == "organic"
+
+
+@pytest.mark.parametrize("keep_test", [True, False])
+@pytest.mark.parametrize("channel", ["paid", "organic"])
+def test_merging_in_a_test_lead_brings_only_its_answers(db, org, quiet, keep_test, channel):
+    from app.models.client import Client
+    from app.services.client_merge_service import merge_into
+
+    f, live = _funnel(db, org), _funnel(db, org)
+    test = _submit(
+        db, f, origin="http://localhost:3000", email="t@example.com",
+        utm={"source": "me", "content": "ad-1"}, visitor_id="tester", quiz_answers={"q": "a"},
+    )
+    if channel == "paid":
+        real = _submit(db, live, email="r@example.com")
+    else:
+        real = Client(id=uuid.uuid4(), org_id=org.id, email="r@example.com", source_channel="organic")
+        db.add(real)
+        db.commit()
+    keep, other = (test, real) if keep_test else (real, test)
+    merge_into(db, org.id, keep, [other])
+    db.commit()
+    prospect = keep.meta["prospect"]
+    assert prospect["quiz_answers"] == {"q": "a"}
+    assert not {"utm", "visitor_id", "test_lead"} & {k for k, v in prospect.items() if v}
+    assert prospect.get("funnel_id") == (str(live.id) if channel == "paid" else None)
+    assert not _universe(db, org, f)
+    assert _universe(db, org, live) == ({keep.id} if channel == "paid" else set())
+
+
+def test_inbox_keeps_a_test_and_a_real_lead_apart(monkeypatch):
+    from app.services import funnel_lead_notifications as notes, inbox_events
+
+    rows = []
+    monkeypatch.setattr(inbox_events, "record_event", lambda org_id, cat, kind, title, **kw: rows.append((kind, title, kw["dedupe_key"])))
+    client = SimpleNamespace(id=uuid.uuid4(), first_name="Ada", last_name=None)
+    for is_test in (True, False):
+        notes._record_inbox_lead(uuid.uuid4(), client, None, None, stage="complete", is_new_client=True, is_test=is_test)
+    (k1, t1, d1), (k2, t2, d2) = rows
+    assert (k1, k2) == ("lead_test_complete", "lead_complete") and d1 != d2
+    assert t1.endswith("[Test] Ada") and "Test" not in t2
+
+
+def test_answers_leave_out_the_test_marker():
+    assert api._flatten_answers({"test_lead": True, "quiz_answers": {"q": "a"}}) == {"q": "a"}

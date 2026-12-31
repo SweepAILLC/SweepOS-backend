@@ -1022,6 +1022,7 @@ def _flatten_answers(prospect: dict) -> dict:
         "funnel_step_reached",
         "funnel_id",
         "captured_at",
+        TEST_LEAD_KEY,
     }
     for k, v in prospect.items():
         if k in skip or not isinstance(k, str):
