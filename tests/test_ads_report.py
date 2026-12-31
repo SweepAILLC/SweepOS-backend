@@ -521,26 +521,38 @@ def test_what_meta_stops_returning_is_archived(db, monkeypatch):
     other = World(db)
     assert w.build()["rejected"] == ["Deleted ad"]
 
-    campaigns = [{"id": "c-win", "effective_status": "ACTIVE"}]
-    ads = [{"id": w.ids["win"], "effective_status": "ACTIVE"}]
+    def rows(*items, complete=True):
+        out = M.mac.Rows(items)
+        out.complete = complete
+        return out
+
+    campaigns = rows({"id": "c-win", "effective_status": "ACTIVE"}, complete=False)
+    ads = rows({"id": w.ids["win"], "effective_status": "ACTIVE"}, complete=False)
     monkeypatch.setattr(M.mac, "access_token_for_org", lambda *_a: "x")
     monkeypatch.setattr(M.mac, "list_campaigns", lambda **_k: campaigns)
-    monkeypatch.setattr(M.mac, "list_ad_sets", lambda *, campaign_id, token: [
-        {"id": campaign_id.replace("c-", "s-"), "effective_status": "ACTIVE"}])
-    monkeypatch.setattr(M.mac, "list_ads", lambda *, ad_set_id, token: ads if ad_set_id == "s-win" else [])
-    monkeypatch.setattr(M.mac, "get_insights", lambda **_k: [])
-    monkeypatch.setattr(ads_signal_engine, "evaluate_org_alerts", lambda *_a: None)
+    monkeypatch.setattr(M.mac, "list_ad_sets", lambda *, campaign_id, token: rows(
+        {"id": campaign_id.replace("c-", "s-"), "effective_status": "ACTIVE"}))
+    monkeypatch.setattr(M.mac, "list_ads", lambda *, ad_set_id, token: ads if ad_set_id == "s-win" else rows())
+    monkeypatch.setattr(M.mac, "get_insights", lambda **_k: rows())
+    seen_by_alerts = []
+    monkeypatch.setattr(ads_signal_engine, "evaluate_org_alerts", lambda *_a: seen_by_alerts.append({
+        m: s for m, s in db.query(MetaAd.meta_ad_id, MetaAd.effective_status).filter(MetaAd.org_id == w.org.id)}))
 
     def statuses(world):
         return {c.meta_campaign_id: c.effective_status for c in db.query(MetaCampaign).filter(
             MetaCampaign.org_id == world.org.id).populate_existing()}
 
-    monkeypatch.setattr(M.mac, "LIST_LIMIT", 1)  # every list is full, so nothing can be concluded
-    M.sync_meta_ads_for_org(db, w.org.id, full=True)
+    # Cut short, so a missing row proves nothing and the report will sync again.
+    w.account.last_synced_at = None
+    assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"] is False
+    assert w.account.last_synced_at is None
     assert statuses(w)["c-lose"] == "ACTIVE" and w.build()["rejected"] == ["Deleted ad"]
 
-    monkeypatch.setattr(M.mac, "LIST_LIMIT", 200)
+    campaigns.complete = ads.complete = True
     assert M.sync_meta_ads_for_org(db, w.org.id, full=True)["complete"]
+    assert w.account.last_synced_at is not None
+    # The alert rules read each ad's own status, so what sat under the campaign is over as well.
+    assert seen_by_alerts[-1] == {w.ids["win"]: "ACTIVE", w.ids["lose"]: "ARCHIVED", "gone": "ARCHIVED"}
     assert statuses(w) == {"c-win": "ACTIVE", "c-lose": "ARCHIVED"}
     assert statuses(other) == {"c-win": "ACTIVE", "c-lose": "ACTIVE"}
     db.expire_all()
@@ -551,6 +563,30 @@ def test_what_meta_stops_returning_is_archived(db, monkeypatch):
     campaigns.append({"id": "c-lose", "effective_status": "ACTIVE"})  # restored on Meta
     M.sync_meta_ads_for_org(db, w.org.id, full=True)
     assert statuses(w)["c-lose"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("pages,ids,complete", [
+    ([{"data": [{"id": "1"}]}], ["1"], True),
+    ([{"data": [{"id": "1"}], "paging": {"next": "https://x/2"}}, {"data": [{"id": "2"}]}], ["1", "2"], True),
+    ([{"data": [{"id": "1"}], "paging": {"next": "https://x/2"}}, None], ["1"], False),
+    ([{"data": [{"id": "1"}], "paging": {"next": "https://x/2"}}] * 20, ["1"] * 11, False),
+    ([{}], [], False),
+    ([{"data": []}], [], True),
+])
+def test_a_meta_list_says_whether_it_is_whole(monkeypatch, pages, ids, complete):
+    import httpx
+
+    from app.services import meta_ads_client as C
+
+    left = list(pages)
+
+    def get(_url, **_kw):
+        page = left.pop(0)
+        return httpx.Response(500, json={}) if page is None else httpx.Response(200, json=page)
+
+    monkeypatch.setattr(C.httpx, "get", get)
+    rows = C.list_ads(ad_set_id="s", token="t")
+    assert [r["id"] for r in rows] == ids and rows.complete is complete
 
 
 def test_as_of_converts_times_that_carry_a_zone():
@@ -735,6 +771,25 @@ def test_stale_numbers_are_synced_or_dated(db, sending, monkeypatch):
     (job,) = w.flush(NOW)
     assert w.R.run_report(db, *job, now=NOW) == "sent"
     assert "as of Dec 29, 6:10 AM" in w.row().html
+
+
+@needs_pg
+def test_an_expired_connection_is_named_even_when_there_is_no_spend(db, sending, monkeypatch):
+    from app.services import meta_ads_sync_service
+    from app.services.meta_ads_client import MetaAdsAuthError
+
+    w = sending
+    w.account.last_synced_at = datetime(2026, 12, 29, 12, 10)
+    db.flush()
+
+    def expired(*_a, **_k):
+        raise MetaAdsAuthError("expired")
+
+    monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org", expired)
+    later = NOW + timedelta(days=20)
+    (job,) = w.flush(later)
+    assert w.R.run_report(db, *job, now=later) == "skipped"
+    assert "no ad spend in the last 7 days" in w.row().error and "needs to be reconnected" in w.row().error
 
 
 @needs_pg

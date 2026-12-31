@@ -133,12 +133,14 @@ def recipients_for(db: Session, org: Organization) -> List[str]:
 def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[str]:
     """Sync the ad numbers unless a sync already ran once yesterday was over. Returns a note for
     the report when they may be old or incomplete. Commits (the sync does)."""
+    from app.services.meta_ads_client import MetaAdsAuthError
     from app.services.meta_ads_sync_service import sync_meta_ads_for_org
 
     account = facts_mod.account_for(db, org.id)
     if account is None:
         return None
     org_id = org.id
+    problem = "Meta could not be reached"
 
     def fresh(at: Optional[datetime]) -> bool:
         if at is None:
@@ -157,12 +159,14 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     except Exception as exc:  # the report still goes out, saying how old the numbers are
         LOG.warning("ads report: sync failed org=%s: %s", org_id, type(exc).__name__)
         db.rollback()
+        if isinstance(exc, MetaAdsAuthError):
+            problem = "The Meta connection has expired and needs to be reconnected in Settings"
     account = facts_mod.account_for(db, org_id)
     if account is None:
         return None
     synced = account.last_synced_at.isoformat() if account.last_synced_at else None
     when = render.as_of(synced, org_local_now(org, datetime.utcnow()).tzinfo)
-    return f"Meta could not be reached, so ad numbers are as of {when}."
+    return f"{problem}, so ad numbers are as of {when}."
 
 
 def build(db: Session, org: Organization, report_date: date, *, now: datetime,
@@ -307,7 +311,8 @@ def run_report(db: Session, report_id: uuid.UUID, run_no: int, *, now: Optional[
             return row.status
         row.facts = built["facts"]
         if built["skip"]:
-            row.status, row.error, row.next_attempt_at = S.SKIPPED, built["skip"], None
+            row.status, row.next_attempt_at = S.SKIPPED, None
+            row.error = f"{built['skip']}. {note}" if note else built["skip"]  # no spend may only mean no sync
             row.email_status = row.discord_status = S.SKIPPED
             db.commit()
             return row.status
