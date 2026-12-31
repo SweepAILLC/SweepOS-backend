@@ -32,7 +32,12 @@ LOG = logging.getLogger(__name__)
 LEVELS = ("campaign", "adset", "ad")
 _META_SUMS = ("spend_cents", "impressions", "clicks", "results")
 _EVENT_SUMS = ("link_clicks", "landing_page_views", "leads", "registrations", "schedules", "messaging_conversations")
-_FUNNEL_COUNTS = ("leads", "booked_calls", "live_calls", "deals_closed", "cash_cents")
+# What an ad set can be optimized for that brings in leads or sales. Results of any other goal
+# (follows, reach, video views) are not leads, so they never mix with these in a total or a ranking.
+_LEAD_GOALS = {"OFFSITE_CONVERSIONS", "ONSITE_CONVERSIONS", "LEAD_GENERATION", "QUALITY_LEAD", "QUALITY_CALL",
+               "CONVERSATIONS", "VALUE"}
+_LEAD_OBJECTIVES = {"OUTCOME_LEADS", "OUTCOME_SALES", "LEAD_GENERATION", "CONVERSIONS", "MESSAGES"}
+_FUNNEL_COUNTS = ("leads", "booked_calls", "live_calls", "deals_closed", "cash_cents", "upcoming_calls")
 
 # (key, label, lower is better). The order is the order of the report's columns.
 METRICS = (
@@ -111,6 +116,7 @@ def _insight_sums(db: Session, org_id: uuid.UUID, tree: "Structure", start: date
         if unknown_days:
             for k in _EVENT_SUMS:
                 d[k] = None
+        d["lead_goal"] = tree.lead_goal(level, entity_id)
         out[level][entity_id] = d
     return out
 
@@ -120,6 +126,12 @@ def _add(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {k: sum(r[k] for r in rows) for k in _META_SUMS}
     for k in _EVENT_SUMS:
         out[k] = None if any(r[k] is None for r in rows) else sum(r[k] for r in rows)
+    # Results count only where they mean leads or sales, against the spend and clicks that bought them.
+    leads = [r for r in rows if r["lead_goal"]]
+    out["results"] = sum(r["results"] for r in leads)
+    out["result_spend_cents"] = sum(r["spend_cents"] for r in leads)
+    out["result_clicks"] = None if any(r["link_clicks"] is None for r in leads) else sum(r["link_clicks"] for r in leads)
+    out["lead_goal"] = bool(leads)
     return out
 
 
@@ -129,7 +141,7 @@ def metrics_for(meta: Dict[str, Any], counts: Optional[Dict[str, int]], source: 
     c = counts or _blank()
     leads = c["leads"] if source == "sweep" else meta["leads"]
     calls = c["booked_calls"] if source == "sweep" else meta["schedules"]
-    conversion = _pct(meta["results"], meta["link_clicks"])
+    conversion = _pct(meta["results"], meta.get("result_clicks", meta["link_clicks"]))
     events = {
         "cpl": leads,
         "cost_per_registration": meta["registrations"],
@@ -144,8 +156,9 @@ def metrics_for(meta: Dict[str, Any], counts: Optional[Dict[str, int]], source: 
         "conversion": conversion if conversion is not None and conversion <= 100 else None,
     }
     for key, n in events.items():
-        values[key] = _div(spend, n) if spend else None
-    return {"values": values, "events": events}
+        cost = meta.get("result_spend_cents", spend) if key == "cost_per_result" else spend
+        values[key] = _div(cost, n) if cost else None
+    return {"values": values, "events": events, "lead_goal": meta.get("lead_goal", True)}
 
 
 def mark_best_worst(rows: List[Dict[str, Any]]) -> None:
@@ -159,6 +172,8 @@ def mark_best_worst(rows: List[Dict[str, Any]]) -> None:
         for r in rows:
             n = r["events"].get(key)
             if r["values"].get(key) is None or r["spend_cents"] < floor:
+                continue
+            if key in ("conversion", "cost_per_result") and not r["lead_goal"]:
                 continue
             if key in r["events"] and (n or 0) < COMPARE_MIN_EVENTS:
                 continue
@@ -214,6 +229,20 @@ class Structure:
         adset = entity_id if level == "adset" else self.ad_adset.get(entity_id)
         return self.adset_campaign.get(adset)
 
+    def lead_goal(self, level: str, entity_id: str) -> bool:
+        """Whether its results are leads or sales. Unknown goals count as yes."""
+        campaign = self.campaign_of(level, entity_id)
+        if level == "campaign":
+            sets = [self.rows["adset"][a] for a, c in self.adset_campaign.items() if c == entity_id]
+        else:
+            row = self.rows["adset"].get(entity_id if level == "adset" else self.ad_adset.get(entity_id))
+            sets = [row] if row is not None else []
+        goals = {(s.optimization_goal or "").upper() for s in sets} - {""}
+        if goals:
+            return bool(goals & _LEAD_GOALS)
+        objective = (getattr(self.rows["campaign"].get(campaign), "objective", None) or "").upper()
+        return not objective or objective in _LEAD_OBJECTIVES
+
     def active(self, level: str, entity_id: str) -> bool:
         from app.services.ads_signal_engine import _delivering
 
@@ -221,6 +250,9 @@ class Structure:
         if row is None or (row.effective_status or "").upper() in _REJECTED:
             return False
         if not _delivering(row.effective_status):
+            return False
+        # A light sync refreshes ad sets but not ads, so a paused ad set has to speak for its ads.
+        if level == "ad" and self.ad_adset.get(entity_id) and not self.active("adset", self.ad_adset[entity_id]):
             return False
         parent = self.campaign_of(level, entity_id)
         return level == "campaign" or parent is None or self.active("campaign", parent)
@@ -242,11 +274,20 @@ class Structure:
 def attribute(db: Session, org_id: uuid.UUID, tree: Structure, start: date, end: date) -> Dict[str, Any]:
     """Paid leads, calls, closes and cash in the window, per ad, ad set and campaign."""
     from app.models.client import Client
+    from app.models.client_checkin import ClientCheckIn
     from app.services.ad_attribution import AdResolver
+    from app.services.date_window import org_tz, window_from_dates
     from app.services.kpi_integration_sync import collect_funnel_facts
 
-    facts = collect_funnel_facts(db, org_id, start, end, "paid", None)
-    ids = set(facts.opt_ins) | set(facts.booked) | set(facts.showed) | set(facts.closed)
+    tz = org_tz(db, org_id)
+    facts = collect_funnel_facts(db, org_id, start, end, "paid", None, tz=tz)
+    # Calls on the calendar after the window: not held yet, but the ad did book them.
+    window_end = window_from_dates(end, end, tz)[1].replace(tzinfo=timezone.utc)
+    upcoming = {cid for (cid,) in db.query(ClientCheckIn.client_id).join(Client, Client.id == ClientCheckIn.client_id).filter(
+        ClientCheckIn.org_id == org_id, Client.org_id == org_id, Client.source_channel == "paid",
+        ClientCheckIn.is_sales_call.is_(True), ClientCheckIn.cancelled.is_(False),
+        ClientCheckIn.start_time >= window_end).distinct()} - set(facts.booked)
+    ids = upcoming | set(facts.opt_ins) | set(facts.booked) | set(facts.showed) | set(facts.closed)
     ids |= {cid for cid, _ts, _c in facts.cash if cid}
     resolver = AdResolver(tree.ads)
     ad_of: Dict[uuid.UUID, str] = {}
@@ -279,6 +320,8 @@ def attribute(db: Session, org_id: uuid.UUID, tree: Structure, start: date, end:
         add(cid, "leads")
     for cid in facts.booked:
         add(cid, "booked_calls")
+    for cid in upcoming:
+        add(cid, "upcoming_calls")
     for cid in facts.showed:
         add(cid, "live_calls")
     for cid in facts.closed:
@@ -326,9 +369,12 @@ def _campaign_lines(tree: Structure, launch: Dict[str, Any], attr: Dict[str, Any
         n, label = max(found, key=lambda x: x[0])
         if not n:
             n, label = meta["results"], "results"
+        if not meta["lead_goal"]:
+            n, label = 0, "results"  # its results are follows or views, so a cost each would mislead
         lines.append({
             "id": cid, "name": tree.name("campaign", cid), "spend_cents": spend, "events": n, "event_label": label,
-            "cost_cents": _div(spend, n), "calls": counts["booked_calls"], "closes": counts["deals_closed"],
+            "cost_cents": _div(spend, n), "lead_goal": meta["lead_goal"],
+            "calls": counts["booked_calls"], "upcoming": counts["upcoming_calls"], "closes": counts["deals_closed"],
             "cash_cents": counts["cash_cents"],
             "roas": _roas(counts["cash_cents"], spend) if attr["ad_of"] else None,
             "delivering": tree.active("campaign", cid) and bool(yesterday["campaign"].get(cid, {}).get("spend_cents")),
@@ -361,8 +407,10 @@ def turn_off(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr
             if not tree.active(level, eid) or not week[level].get(eid, {}).get("spend_cents") or covered(level, eid):
                 continue
             c = attr["by"][level].get(eid, _blank())
-            if c["deals_closed"] or c["cash_cents"] or c["booked_calls"]:
+            if c["deals_closed"] or c["cash_cents"] or c["booked_calls"] or c["upcoming_calls"]:
                 continue
+            if not meta["lead_goal"]:
+                continue  # bought for follows or reach, so having no leads is not a failure
             why = None
             # Its leads are tracked, so "no calls" is a finding and not a tracking gap.
             if c["leads"] and call_target and spend >= OFF_SPEND_MULTIPLE * call_target:
@@ -396,7 +444,7 @@ def scale(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr: D
         roas = _roas(c["cash_cents"], meta["spend_cents"]) or 0
         row = {"level": "adset", "id": eid, "name": tree.name("adset", eid), "spend_cents": meta["spend_cents"],
                "calls": c["booked_calls"], "closes": c["deals_closed"], "roas": roas, "results": meta["results"],
-               "cost_per_result": _div(meta["spend_cents"], meta["results"])}
+               "cost_per_result": _div(meta["spend_cents"], meta["results"]) if meta["lead_goal"] else None}
         running.append(row)
         learning = (tree.rows["adset"][eid].learning_stage or "").upper() == "LEARNING"
         if eid in ready_alerts:
@@ -558,8 +606,10 @@ def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Stru
     from app.models.client import Client
     from app.models.client_checkin import ClientCheckIn
     from app.services import org_report_facts as F
+    from app.services.date_window import org_tz
     from app.services.lead_contact import load_contacts
 
+    tz = org_tz(db, org_id)
     out: List[Dict[str, Any]] = []
     opted = attr["facts"].opt_ins
     if opted:
@@ -578,7 +628,7 @@ def _follow_ups(db: Session, org_id: uuid.UUID, attr: Dict[str, Any], tree: Stru
             ad_id = attr["ad_of"].get(c.id)
             out.append({"client_id": str(c.id), "name": k.name, "email": k.email, "phone": k.phone,
                         "instagram": k.instagram, "score": c.lead_score, "ad": tree.name("ad", ad_id) if ad_id else None,
-                        "why": f"opted in {F.fmt_day(opted[c.id].date())}, no call booked"})
+                        "why": f"opted in {F.fmt_day(opted[c.id].astimezone(tz).date())}, no call booked"})
     n_fresh = len(out)
     # Half the list each at most, so neither kind crowds out the other.
     section = F.leads_section(db, org_id, F.Period(day - timedelta(days=WINDOW_DAYS - 1), day), now=now)
@@ -730,7 +780,8 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
                 tree.daily_budget("campaign", cid) or 0 for cid in tree.rows["campaign"]
                 if tree.active("campaign", cid) and any(
                     c == cid and tree.active("adset", a) for a, c in tree.adset_campaign.items())),
-            "calls": calls, "showed": attr["total"]["live_calls"], "closed": attr["total"]["deals_closed"],
+            "calls": calls, "upcoming": attr["total"]["upcoming_calls"],
+            "showed": attr["total"]["live_calls"], "closed": attr["total"]["deals_closed"],
             "cost_per_call_cents": _div(spend, calls),
             "show_pct": _pct(attr["total"]["live_calls"], calls),
             "close_pct": _pct(attr["total"]["deals_closed"], attr["total"]["live_calls"]),

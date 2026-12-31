@@ -83,6 +83,8 @@ def scoreboard_lines(f: Dict[str, Any]) -> List[Tuple[str, str]]:
     if s["calls"]:
         total += (f" ({money(s['cost_per_call_cents'], cur)}/call) · {_p(s['show_pct'])} showed ({s['showed']}/{s['calls']})"
                   f" · {_p(s['close_pct'])} close rate ({s['closed']}/{s['showed']} showed)")
+    if s["upcoming"]:
+        total += f" · {s['upcoming']} more coming up"
     return [("ROAS", roas), ("Spend", spend), ("Calls (yesterday)", yesterday), ("Calls (ads total)", total)]
 
 
@@ -109,10 +111,13 @@ def campaign_line(c: Dict[str, Any], cur: Optional[str]) -> str:
         label = c["event_label"] if c["events"] != 1 else c["event_label"].rstrip("s")
         # Meta's own count: say so, because the lead counts elsewhere in the report are Sweep OS's.
         bits.append(f"{c['events']:,} Meta {label} ({money(c['cost_cents'], cur)} each)")
-    else:
+    elif c["lead_goal"]:
         bits.append("no results")
+    else:
+        bits.append("not a lead campaign")
     if c["roas"] is not None:
-        bits += [_plural(c["calls"], "call"), _x(c["roas"])]
+        ahead = f" + {c['upcoming']} upcoming" if c["upcoming"] else ""
+        bits += [_plural(c["calls"], "call") + ahead, _x(c["roas"])]
     if not c["delivering"]:
         bits.append("not delivering now")
     return " · ".join(bits)

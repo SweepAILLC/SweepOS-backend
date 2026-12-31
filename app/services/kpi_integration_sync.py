@@ -142,10 +142,10 @@ def count_conversions_on_day(conversion_dates: Dict[uuid.UUID, date], entry_day:
 
 
 def _first_payment_dates_by_client(
-    db: Session, org_id: uuid.UUID, client_id: Optional[uuid.UUID] = None
+    db: Session, org_id: uuid.UUID, client_id: Optional[uuid.UUID] = None, tz=timezone.utc
 ) -> Dict[uuid.UUID, date]:
-    """Earliest paid date per client across Stripe, Whop and manual payments (UTC day).
-    `client_id` narrows every query to one client."""
+    """Earliest paid date per client across Stripe, Whop and manual payments (UTC day unless
+    `tz` is given). `client_id` narrows every query to one client."""
     out: Dict[uuid.UUID, date] = {}
 
     def add(cid: Optional[uuid.UUID], ts: Optional[datetime]) -> None:
@@ -154,7 +154,7 @@ def _first_payment_dates_by_client(
         when = _ensure_utc(ts)
         if when is None:
             return
-        day = when.date()
+        day = when.astimezone(tz).date()
         prev = out.get(cid)
         if prev is None or day < prev:
             out[cid] = day
@@ -192,7 +192,7 @@ def first_payment_date_for_client(db: Session, org_id: uuid.UUID, client_id: uui
     return _first_payment_dates_by_client(db, org_id, client_id).get(client_id)
 
 
-def _first_sale_closed_dates(checkins: Iterable[ClientCheckIn]) -> Dict[uuid.UUID, date]:
+def _first_sale_closed_dates(checkins: Iterable[ClientCheckIn], tz=timezone.utc) -> Dict[uuid.UUID, date]:
     out: Dict[uuid.UUID, date] = {}
     for ci in checkins:
         if not getattr(ci, "is_sales_call", False) or ci.sale_closed is not True:
@@ -201,7 +201,7 @@ def _first_sale_closed_dates(checkins: Iterable[ClientCheckIn]) -> Dict[uuid.UUI
         when = _ensure_utc(getattr(ci, "start_time", None))
         if cid is None or when is None:
             continue
-        day = when.date()
+        day = when.astimezone(tz).date()
         prev = out.get(cid)
         if prev is None or day < prev:
             out[cid] = day
@@ -232,11 +232,12 @@ def conversion_dates_by_client(
     db: Session,
     org_id: uuid.UUID,
     checkins: Iterable[ClientCheckIn],
+    tz=timezone.utc,
 ) -> Dict[uuid.UUID, date]:
     """One conversion date per client: first payment, first sale_closed, or first form yes."""
     return _min_date_map(
-        _first_payment_dates_by_client(db, org_id),
-        _first_sale_closed_dates(checkins),
+        _first_payment_dates_by_client(db, org_id, tz=tz),
+        _first_sale_closed_dates(checkins, tz),
         _first_form_close_dates(db, org_id),
     )
 
@@ -415,14 +416,19 @@ def collect_funnel_facts(
     window_end: date,
     channel: Optional[str] = None,
     funnel_id: Optional[uuid.UUID] = None,
+    tz=None,
 ) -> FunnelFacts:
     """
+    `tz` reads the window as days in that timezone; without it they are UTC days.
     Scope: `channel` None/"all", "organic", or "paid"; `funnel_id` narrows to
     clients whose source_funnel_id is that funnel (implicitly paid). A handful
     of single filtered scans, no per-row N+1.
     """
     start, _ = day_bounds_utc(window_start)
     _, end = day_bounds_utc(window_end)
+    if tz is not None:
+        start = datetime.combine(window_start, time.min, tzinfo=tz).astimezone(timezone.utc)
+        end = datetime.combine(window_end, time.max, tzinfo=tz).astimezone(timezone.utc)
 
     # One narrow scan of the org's clients drives both the scope set and opt-ins.
     client_rows = db.query(*_funnel_client_columns()).filter(Client.org_id == org_id).all()
@@ -488,7 +494,7 @@ def collect_funnel_facts(
     all_checkins = db.query(ClientCheckIn).filter(ClientCheckIn.org_id == org_id).all()
     closed = {
         cid: d
-        for cid, d in conversion_dates_by_client(db, org_id, all_checkins).items()
+        for cid, d in conversion_dates_by_client(db, org_id, all_checkins, tz or timezone.utc).items()
         if window_start <= d <= window_end and _in_scope(cid)
     }
 

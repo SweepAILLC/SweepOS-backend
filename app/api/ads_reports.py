@@ -99,6 +99,8 @@ def update_ads_report_settings(
     from app.services.ads_report import merge_settings
 
     org = _require_admin(db, current_user, _org_id(current_user))
+    # Settings share one JSON column: lock it so two saves at once cannot undo each other.
+    org = db.query(Organization).filter(Organization.id == org.id).populate_existing().with_for_update().one()
     try:
         merge_settings(org, body.model_dump(exclude_unset=True), now=datetime.utcnow())
     except ValueError as e:

@@ -36,7 +36,8 @@ DEFAULTS: Dict[str, Any] = {"enabled": False, "send_hour": 8, "email_enabled": T
 MAX_RECIPIENTS = 20
 MAX_RUNS = 5
 RUN_LEASE_MINUTES = 30  # a run that crashed is picked up again after this
-NEW_CLAIMS_PER_PASS = 5
+NEW_CLAIMS_PER_PASS = 25  # claims only queue jobs; most orgs share the 8 AM default
+SYNC_SETTLED_HOUR = 3  # an ad account west of the org ends its day up to about 3 hours later
 RETENTION_DAYS = 90
 _OPEN = (S.PENDING, S.GENERATED)
 _EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+$")
@@ -129,8 +130,8 @@ def recipients_for(db: Session, org: Organization) -> List[str]:
 
 
 def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[str]:
-    """Sync the ad numbers when the last sync predates the report's day. Returns a note for the
-    report when they are still old. Commits (the sync does)."""
+    """Sync the ad numbers unless a sync already ran once yesterday was over. Returns a note for
+    the report when they may be old or incomplete. Commits (the sync does)."""
     from app.services.meta_ads_sync_service import sync_meta_ads_for_org
 
     account = facts_mod.account_for(db, org.id)
@@ -139,17 +140,20 @@ def refresh_ads(db: Session, org: Organization, report_date: date) -> Optional[s
     org_id = org.id
 
     def fresh(at: Optional[datetime]) -> bool:
-        return at is not None and org_local_now(org, at).date() >= report_date
+        return at is not None and org_local_now(org, at - timedelta(hours=SYNC_SETTLED_HOUR)).date() >= report_date
 
     if fresh(account.last_synced_at):
         return None
     try:
-        sync_meta_ads_for_org(db, org_id)
+        # full: this sync resets the clock of the daily one that lists new ads and ad statuses,
+        # so a light sync here would put that one off for good.
+        done = sync_meta_ads_for_org(db, org_id, full=True)
+        return None if done["complete"] else "Meta answered slowly, so some ad numbers below may be incomplete."
     except Exception as exc:  # the report still goes out, saying how old the numbers are
         LOG.warning("ads report: sync failed org=%s: %s", org_id, type(exc).__name__)
         db.rollback()
     account = facts_mod.account_for(db, org_id)
-    if account is None or fresh(account.last_synced_at):
+    if account is None:
         return None
     synced = account.last_synced_at.isoformat() if account.last_synced_at else None
     when = render.as_of(synced, org_local_now(org, datetime.utcnow()).tzinfo)
@@ -203,6 +207,8 @@ def _send_email(db: Session, row: AdsDailyReport, org: Organization) -> Optional
     if sent:
         row.email_status = S.SENT
     db.commit()
+    if sent and sent < len(recipients):
+        return f"email reached {sent} of {len(recipients)} recipients"
     return None if sent else "email send failed"
 
 
@@ -263,6 +269,15 @@ def run_report(db: Session, report_id: uuid.UUID, run_no: int, *, now: Optional[
     if org is None:
         return None
     org_id = org.id
+    if not get_settings(org)["enabled"]:  # turned off while this one was waiting
+        for channel in ("email_status", "discord_status"):
+            if getattr(row, channel) == S.PENDING:
+                setattr(row, channel, S.SKIPPED)
+        row.status = S.SENT if S.SENT in (row.email_status, row.discord_status) else S.SKIPPED
+        row.sent_at = now if row.status == S.SENT else None
+        row.error, row.next_attempt_at = "the report was turned off", None
+        db.commit()
+        return row.status
     if row.status == S.PENDING:
         try:
             note = refresh_ads(db, org, row.report_date)

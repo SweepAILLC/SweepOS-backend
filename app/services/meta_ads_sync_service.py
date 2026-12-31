@@ -551,6 +551,9 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
             )
             insight_rows_synced += 1
 
+    # Every early exit above needs the budget to be spent, so budget left means nothing was skipped.
+    complete = _budget_ok()
+
     funnel_spend_weeks_synced = sync_funnel_ad_spend_from_insights(db, org_id)
 
     try:
@@ -572,6 +575,7 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
         "ads_synced": ads_synced,
         "insight_rows_synced": insight_rows_synced,
         "funnel_spend_weeks_synced": funnel_spend_weeks_synced,
+        "complete": complete,
     }
 
 

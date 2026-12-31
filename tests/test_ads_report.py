@@ -296,6 +296,75 @@ def test_render_escapes_names_and_keeps_contact_details_out_of_discord(db):
         assert secret not in text
 
 
+@needs_pg
+def test_calls_still_ahead_protect_a_campaign(db):
+    w = World(db)
+    w.account.target_cpr_cents = 5000
+    for key in ("win", "lose"):
+        w.spend(key, DAY, 90000, results=4, leads=4)
+    for i in range(3):
+        w.call(w.lead("win", DAY - timedelta(days=1)), datetime(2026, 12, 29, 16 + i), completed=True)
+    ahead = w.lead("lose", DAY - timedelta(days=1))
+    w.call(ahead, datetime(2027, 1, 2, 18))
+    f = w.build()
+    assert f["turn_off"] == [] and f["scoreboard"]["upcoming"] == 1
+    assert "1 more coming up" in V.render_email(f, "X")[1]
+
+
+@needs_pg
+def test_evening_activity_lands_on_the_orgs_own_day(db):
+    from app.models.client import Client
+
+    w = World(db)
+    w.spend("win", DAY, 10000, results=5)
+    lead = w.lead("win", DAY)
+    evening = datetime(2026, 12, 30, 2)  # 8 PM on Dec 29 in Chicago
+    db.query(Client).filter(Client.id == lead.id).update({"created_at": evening, "opted_in_at": evening})
+    w.call(lead, evening, completed=True, sale_closed=True)
+    f = w.build()
+    assert f["lead_quality"]["total"] == 1 and f["calls_yesterday"]["booked"] == f["scoreboard"]["calls"] == 1
+    assert [(c["date"], c["new"]) for c in f["closes"]["items"]] == [("2026-12-29", True)]
+    assert w.build(TODAY + timedelta(days=1))["closes"]["items"][0]["new"] is False
+
+
+@needs_pg
+def test_follower_and_reach_campaigns_are_not_judged_as_lead_campaigns(db):
+    from app.models.meta_ad_set import MetaAdSet
+
+    w = World(db)
+    w.account.target_cpr_cents = 1000
+    db.query(MetaAdSet).filter(MetaAdSet.org_id == w.org.id, MetaAdSet.meta_adset_id == "s-lose").update(
+        {"optimization_goal": "PROFILE_AND_PAGE_ENGAGEMENT"})
+    w.spend("win", DAY, 10000, results=5, link_clicks=50)
+    w.spend("lose", DAY, 10000, results=3500, link_clicks=10)
+    f = w.build()
+    week = f["account"]["week"]
+    assert week["events"]["cost_per_result"] == 5 and week["values"]["cost_per_result"] == 2000
+    assert week["values"]["conversion"] == 10.0 and f["tracking_gap"] is None
+    assert all("cost_per_result" not in r["marks"] for lv in f["levels"] for r in lv["rows"])
+    db.expire_all()
+    from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
+    db.query(I).filter(I.org_id == w.org.id, I.entity_id.in_(["c-lose", "s-lose", w.ids["lose"]])).update({"results": None})
+    f = w.build()
+    assert f["turn_off"] == []
+    assert "not a lead campaign" in V.render_email(f, "X")[1]
+
+
+@needs_pg
+def test_an_ad_in_a_paused_ad_set_is_not_flagged(db):
+    from app.models.meta_ad_set import MetaAdSet
+
+    w = World(db)
+    w.account.target_cpr_cents = 1000
+    w.spend("lose", DAY, 90000)
+    assert [x["level"] for x in w.build()["turn_off"]] == ["campaign"]
+    db.query(MetaAdSet).filter(MetaAdSet.org_id == w.org.id).update({"effective_status": "PAUSED"})
+    db.expire_all()
+    f = w.build()
+    assert not any(x["level"] in ("adset", "ad") for x in f["turn_off"])
+    assert not any(r["active"] for lv in f["levels"][1:] for r in lv["rows"])
+
+
 # ----- settings and sending -------------------------------------------------------------------
 
 
@@ -416,6 +485,47 @@ def test_stale_numbers_are_synced_or_dated(db, sending, monkeypatch):
 
 
 @needs_pg
+def test_its_own_sync_lists_ads_and_says_when_it_ran_short(db, sending, monkeypatch):
+    from app.services import meta_ads_sync_service
+
+    w, calls = sending, []
+    w.account.last_synced_at = datetime(2026, 12, 30, 6, 30)  # 12:30 AM: an account further west is still on Dec 29
+    db.flush()
+    monkeypatch.setattr(meta_ads_sync_service, "sync_meta_ads_for_org",
+                        lambda _db, _org, **kw: calls.append(kw) or {"complete": len(calls) > 1})
+    assert "may be incomplete" in w.R.refresh_ads(db, w.org, TODAY)
+    assert w.R.refresh_ads(db, w.org, TODAY) is None
+    assert calls == [{"full": True}] * 2
+    w.account.last_synced_at = datetime(2026, 12, 30, 10)
+    db.flush()
+    assert w.R.refresh_ads(db, w.org, TODAY) is None and len(calls) == 2
+
+
+@needs_pg
+def test_turned_off_between_tries_sends_nothing_more(db, sending):
+    w = sending
+    w.discord_ok = [(False, "HTTP 503")]
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "generated"
+    (job,) = w.flush(NOW + timedelta(minutes=10))
+    w.R.merge_settings(w.org, {"enabled": False}, now=NOW)
+    db.flush()
+    assert w.R.run_report(db, *job, now=NOW) == "sent"  # the email had gone out
+    assert w.row().discord_status == "skipped" and not w.posts and len(w.emails) == 1
+
+
+@needs_pg
+def test_a_partly_delivered_email_is_recorded(db, sending, monkeypatch):
+    w = sending
+    w.R.merge_settings(w.org, {"recipients": ["a@b.test", "c@b.test"]}, now=NOW)
+    db.flush()
+    monkeypatch.setattr(w.R, "send_html", lambda *_a: 1)
+    (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "sent"
+    assert w.row().error == "email reached 1 of 2 recipients"
+
+
+@needs_pg
 def test_quiet_account_is_skipped(db, sending):
     from app.models.meta_ad_insight_daily import MetaAdInsightDaily
 
@@ -430,7 +540,7 @@ def test_quiet_account_is_skipped(db, sending):
 # ----- API ------------------------------------------------------------------------------------
 
 
-def _client(db, org, role):
+def _client(db, org, role, selected=None):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -442,6 +552,8 @@ def _client(db, org, role):
     u = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test", role=getattr(UserRole, role))
     db.add(u)
     db.flush()
+    if selected:
+        u.selected_org_id = selected
     app = FastAPI()
     app.include_router(ads_reports.router, prefix="/ads-reports")
     app.dependency_overrides[get_db] = lambda: db
@@ -467,3 +579,25 @@ def test_api_roles_validation_and_merge(db):
     assert admin.patch("/ads-reports/settings", json={"send_hour": 24}).status_code == 422
     assert admin.patch("/ads-reports/settings", json={"recipients": ["nope"]}).status_code == 400
     assert admin.get("/ads-reports/latest").json() is None
+
+
+@needs_pg
+def test_api_test_send_and_active_org(db, sending, monkeypatch):
+    from app.services import discord_notify, org_report
+
+    w, other = sending, World(db)
+    monkeypatch.setattr(discord_notify, "bot_configured", lambda: True)
+    monkeypatch.setattr(org_report, "send_html", lambda s, _b, to: w.emails.append((s, to)) or len(to))
+    admin = _client(db, w.org, "ADMIN")
+    w.discord_ok = [(False, "HTTP 503")]
+    r = admin.post("/ads-reports/test").json()
+    assert r["success"] is False and "1 email recipient" in r["message"] and "Failed: Discord" in r["message"]
+    r = admin.post("/ads-reports/test").json()
+    assert r["success"] is True and w.emails[-1][0].startswith("[Test]") and w.posts[0][0]["title"].startswith("[Test]")
+    monkeypatch.setattr(discord_notify, "get_channel_mapping", lambda *_a: None)
+    w.R.merge_settings(w.org, {"email_enabled": False}, now=NOW)
+    db.flush()
+    assert "Nowhere to send it" in admin.post("/ads-reports/test").json()["message"]
+    # A member of another org who switched to this one sees this one's settings.
+    guest = _client(db, other.org, "MEMBER", selected=w.org.id)
+    assert guest.get("/ads-reports/settings").json()["enabled"] is True
