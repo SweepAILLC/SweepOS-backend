@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 # one is the newest message, the margin keeps Instagram's copy of it out. Any other newest
 # message gets no margin: the lead may have just written something Sweep has not received.
 CLOCK_MARGIN = timedelta(minutes=2)
+# The refresh reads whole seconds, webhooks carry milliseconds: the same message can differ by this.
+ROUNDING = timedelta(seconds=1)
 
 
 def _aware(dt: datetime) -> datetime:
@@ -74,7 +76,7 @@ def delete_conversation(
         .first()
     )
     ours = newest is not None and newest.sent_by == SENT_BY_SWEEP_USER
-    through = max(last, min(now, last + CLOCK_MARGIN)) if ours else last
+    through = max(last, min(now, last + CLOCK_MARGIN)) if ours else last + ROUNDING
 
     forget_thread(db, conv)  # quotes and counts mined from it
     db.query(InstagramConversationInsight).filter(

@@ -1058,8 +1058,10 @@ def inbox_stats(
         elif closes - now <= CLOSING_SOON:
             closing += 1
 
+    # Left out: people marked as not a lead, and conversations deleted in Sweep.
     not_leads = select(InstagramConversation.id).where(
-        InstagramConversation.org_id == org_id, InstagramConversation.is_lead.is_(False)
+        InstagramConversation.org_id == org_id,
+        or_(InstagramConversation.is_lead.is_(False), InstagramConversation.last_message_at.is_(None)),
     )
     inbound_messages = (
         db.query(func.count(InstagramDmEvent.id))

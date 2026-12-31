@@ -96,8 +96,9 @@ def test_a_replayed_message_stays_out_and_a_new_one_brings_the_chat_back(db, adm
 
     assert ingest(db, org.id, IG, old) is None
     # Unsending an old message on Instagram leaves nothing behind either.
-    for ts in (old["timestamp"], _now_ms(0)):
-        ingest(db, org.id, IG, {**old, "timestamp": ts, "message": {"mid": "a1", "is_deleted": True}})
+    ingest(db, org.id, IG, {**old, "message": {"mid": "a1", "is_deleted": True}})
+    # Nor does the same message with the milliseconds the refresh had cut off.
+    assert ingest(db, org.id, IG, {**old, "timestamp": old["timestamp"] + 900}) is None
     assert db.query(InstagramDmEvent).filter(InstagramDmEvent.conversation_id == conv.id).count() == 0
     assert _client(db, org.id).get(f"{BASE}/threads/{conv.id}").status_code == 404
 
@@ -108,6 +109,21 @@ def test_a_replayed_message_stays_out_and_a_new_one_brings_the_chat_back(db, adm
     # It can be deleted a second time.
     assert D.delete_conversation(db, org.id, conv.id, user_id=None)
     assert ingest(db, org.id, IG, _msg("a2", "hello again", sender=LEAD_A, ts=_now_ms(0.1))) is None
+
+
+@pg
+def test_a_new_message_unsent_before_it_arrives_never_shows(db):
+    org = _org(db)
+    _seed(db, org)
+    conv = _conv(db, org)
+    assert D.delete_conversation(db, org.id, conv.id, user_id=None)
+    new = _msg("a2", "wrong person, sorry", sender=LEAD_A, ts=_now_ms(1))
+    before = _client(db, org.id).get(f"{BASE}/stats").json()["inbound_messages"]
+    ingest(db, org.id, IG, {**new, "message": {"mid": "a2", "is_deleted": True}})
+    assert _client(db, org.id).get(f"{BASE}/stats").json()["inbound_messages"] == before
+    ingest(db, org.id, IG, new)
+    stored = db.query(InstagramDmEvent).filter_by(conversation_id=conv.id).all()
+    assert [e.text_encrypted for e in stored] == [None]
 
 
 @pg
@@ -252,7 +268,8 @@ def test_the_name_of_a_deleted_chat_is_not_looked_up_again(monkeypatch, db):
 
 
 @pg
-def test_a_transcription_in_flight_says_the_chat_was_deleted(monkeypatch, db):
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_transcription_in_flight_says_the_chat_was_deleted(monkeypatch, db, expired):
     from app.services import dm_sales_signal_service, instagram_transcript_service
     from app.services import instagram_dm_media as M
 
@@ -263,6 +280,8 @@ def test_a_transcription_in_flight_says_the_chat_was_deleted(monkeypatch, db):
 
     def whisper(*_args, **_kwargs):
         assert D.delete_conversation(db, org.id, conv.id, user_id=None)
+        if expired:
+            db.expire(event)  # what a commit does after refreshing an expired link
         return "hello"
 
     monkeypatch.setattr(dm_sales_signal_service, "still_connected", lambda db, org_id: True)

@@ -19,7 +19,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from sqlalchemy.orm import Session
-from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from app.core.encryption import decrypt_token
 from app.models.instagram_dm_event import InstagramDmEvent
@@ -384,7 +384,7 @@ def transcribe_voice_note(db: Session, org_id: uuid.UUID, event: InstagramDmEven
     event.transcript_encrypted = encrypt_token(text)
     try:
         db.commit()
-    except StaleDataError as e:  # the message was deleted while Whisper ran
+    except (StaleDataError, ObjectDeletedError) as e:  # the message was deleted while Whisper ran
         db.rollback()
         raise MediaError("This conversation was deleted.", status_code=404) from e
     logger.info("instagram_dm transcript: stored org=%s event=%s chars=%d", org_id, event_id, len(text))
