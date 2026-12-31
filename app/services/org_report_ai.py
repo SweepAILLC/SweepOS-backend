@@ -1,4 +1,4 @@
-"""The one LLM call behind the weekly org report, and the checks its output must pass.
+"""The one LLM call behind the daily report's "This week" part, and the checks its output must pass.
 
 # version: v1.1
 

@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -26,6 +27,7 @@ from app.models.meta_campaign import MetaCampaign
 from app.models.oauth_token import OAuthProvider, OAuthToken
 from app.services import meta_ads_client as mac
 from app.services.meta_ads_client import (
+    MetaAdsApiError,
     MetaAdsAuthError,
     MetaAdsConfigError,
     MetaAdsNotConnectedError,
@@ -300,6 +302,28 @@ def _first_action_count(raw: Dict[str, Any], key: str) -> Optional[int]:
     return None
 
 
+# One action type per metric, first match wins: Meta repeats the same event under several
+# types (total, pixel, on-Facebook), so adding them up would double count.
+_EVENT_ACTION_TYPES: Dict[str, List[str]] = {
+    "link_clicks": ["link_click"],
+    "landing_page_views": ["landing_page_view", "omni_landing_page_view"],
+    "leads": ["lead", "offsite_conversion.fb_pixel_lead", "onsite_conversion.lead_grouped"],
+    "registrations": [
+        "complete_registration",
+        "omni_complete_registration",
+        "offsite_conversion.fb_pixel_complete_registration",
+    ],
+    "schedules": ["schedule_total", "schedule", "schedule_website", "offsite_conversion.fb_pixel_schedule"],
+    "messaging_conversations": ["onsite_conversion.messaging_conversation_started_7d"],
+}
+
+
+def _extract_event_counts(raw: Dict[str, Any]) -> Dict[str, int]:
+    """Counts per event. Meta leaves out events that did not happen, so a synced row is 0, never None."""
+    actions = raw.get("actions")
+    return {key: _as_int(_pick_action_value(actions, types)) or 0 for key, types in _EVENT_ACTION_TYPES.items()}
+
+
 def _upsert_insight_row(
     db: Session,
     org_id: uuid.UUID,
@@ -329,7 +353,22 @@ def _upsert_insight_row(
     )
     if row is None:
         row = MetaAdInsightDaily(org_id=org_id, level=level, entity_id=entity_id, date=day)
-        db.add(row)
+        try:
+            with db.begin_nested():  # so losing the race undoes this row and not the whole sync
+                db.add(row)
+                db.flush()
+        except IntegrityError:
+            logger.info("meta_ads insight upsert race level=%s entity=%s date=%s org=%s", level, entity_id, day, org_id)
+            row = (
+                db.query(MetaAdInsightDaily)
+                .filter(
+                    MetaAdInsightDaily.org_id == org_id,
+                    MetaAdInsightDaily.level == level,
+                    MetaAdInsightDaily.entity_id == entity_id,
+                    MetaAdInsightDaily.date == day,
+                )
+                .one()
+            )
     row.spend_cents = _as_cents(raw.get("spend"))
     row.results = results
     row.cost_per_result_cents = cost_per_result
@@ -342,26 +381,52 @@ def _upsert_insight_row(
     row.link_ctr = _as_float(raw.get("inline_link_click_ctr"))
     row.video_3s_views = _first_action_count(raw, "video_play_actions")
     row.thruplays = _first_action_count(raw, "video_thruplay_watched_actions")
-    try:
-        db.flush()
-    except IntegrityError:
-        # Concurrent sync for the same (org, level, entity, date) — safe no-op retry.
-        db.rollback()
-        logger.info(
-            "meta_ads insight upsert race, retrying level=%s entity=%s date=%s org=%s",
-            level, entity_id, day, org_id,
-        )
-        row = (
-            db.query(MetaAdInsightDaily)
-            .filter(
-                MetaAdInsightDaily.org_id == org_id,
-                MetaAdInsightDaily.level == level,
-                MetaAdInsightDaily.entity_id == entity_id,
-                MetaAdInsightDaily.date == day,
-            )
-            .first()
-        )
+    for key, count in _extract_event_counts(raw).items():
+        setattr(row, key, count)
+    db.flush()
     return row
+
+
+def _archive_missing(db: Session, model: Any, id_column: Any, returned: List[Dict[str, Any]], *scope: Any) -> List[str]:
+    """Meta leaves archived and deleted objects out of its lists, so a stored row it no longer
+    returns is over. Without this it would keep its last status, such as ACTIVE, for good.
+    A row that comes back gets its real status again when it is saved. Returns the archived ids."""
+    if not getattr(returned, "complete", False):
+        return []  # cut short, or no real answer: a missing row proves nothing
+    ids = [str(r["id"]) for r in returned if r.get("id")]
+    values = {"effective_status": "ARCHIVED"}
+    if model is MetaCampaign:
+        values["status"] = "ARCHIVED"
+    db.flush()
+    gone = [i for (i,) in db.query(id_column).filter(
+        *scope, id_column.notin_(ids), func.coalesce(model.effective_status, "").notin_(("ARCHIVED", "DELETED")))]
+    if gone:
+        db.query(model).filter(*scope, id_column.in_(gone)).update(values, synchronize_session="fetch")
+    return gone
+
+
+def _just_archived(db: Session, org_id: uuid.UUID, ad_account_id: uuid.UUID, gone: List[str]) -> Dict[str, MetaCampaign]:
+    """Campaigns archived in this sync, or archived with spend in the last week. Their numbers are
+    still pulled: a campaign may spend after one sync and be archived before the next."""
+    recent = db.query(MetaAdInsightDaily.entity_id).filter(
+        MetaAdInsightDaily.org_id == org_id, MetaAdInsightDaily.level == "campaign",
+        MetaAdInsightDaily.spend_cents > 0, MetaAdInsightDaily.date >= (_utcnow() - timedelta(days=7)).date())
+    return {c.meta_campaign_id: c for c in db.query(MetaCampaign).filter(
+        MetaCampaign.org_id == org_id, MetaCampaign.ad_account_id == ad_account_id,
+        MetaCampaign.effective_status.in_(("ARCHIVED", "DELETED")),
+        or_(MetaCampaign.meta_campaign_id.in_(gone), MetaCampaign.meta_campaign_id.in_(recent.scalar_subquery())))}
+
+
+def _archive_descendants(db: Session, org_id: uuid.UUID) -> None:
+    """The sync stops visiting what sits under an archived campaign or ad set, so it is archived too."""
+    db.flush()
+    over = ("ARCHIVED", "DELETED")
+    for child, parent_id, parent in ((MetaAdSet, MetaAdSet.campaign_id, MetaCampaign), (MetaAd, MetaAd.ad_set_id, MetaAdSet)):
+        parents = db.query(parent.id).filter(parent.org_id == org_id, parent.effective_status.in_(over))
+        db.query(child).filter(
+            child.org_id == org_id, parent_id.in_(parents.scalar_subquery()),
+            func.coalesce(child.effective_status, "").notin_(over),
+        ).update({"effective_status": "ARCHIVED"}, synchronize_session="fetch")
 
 
 def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False) -> Dict[str, Any]:
@@ -400,9 +465,18 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
     ads_synced = 0
     insight_rows_synced = 0
 
-    campaigns_raw = _unwrap_list(
+    whole = True  # no answer from Meta was cut short
+
+    def _rows(raw: Any) -> List[Dict[str, Any]]:
+        nonlocal whole
+        whole = whole and getattr(raw, "complete", False)
+        return _unwrap_list(raw)
+
+    campaigns_raw = _rows(
         mac.list_campaigns(ad_account_id=meta_ad_account_id, token=access_token)
     )
+    gone = _archive_missing(db, MetaCampaign, MetaCampaign.meta_campaign_id, campaigns_raw,
+                            MetaCampaign.org_id == org_id, MetaCampaign.ad_account_id == ad_account.id)
     campaign_rows: Dict[str, MetaCampaign] = {}
     for c in campaigns_raw:
         if not _budget_ok():
@@ -412,9 +486,11 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
         campaigns_synced += 1
 
         if _budget_ok():
-            ad_sets_raw = _unwrap_list(
+            ad_sets_raw = _rows(
                 mac.list_ad_sets(campaign_id=campaign.meta_campaign_id, token=access_token)
             )
+            _archive_missing(db, MetaAdSet, MetaAdSet.meta_adset_id, ad_sets_raw,
+                             MetaAdSet.org_id == org_id, MetaAdSet.campaign_id == campaign.id)
             for a in ad_sets_raw:
                 if not _budget_ok():
                     break
@@ -423,14 +499,18 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
 
                 if not full:
                     continue
-                ads_raw = _unwrap_list(
+                ads_raw = _rows(
                     mac.list_ads(ad_set_id=ad_set.meta_adset_id, token=access_token)
                 )
+                _archive_missing(db, MetaAd, MetaAd.meta_ad_id, ads_raw,
+                                 MetaAd.org_id == org_id, MetaAd.ad_set_id == ad_set.id)
                 for ad in ads_raw:
                     if not _budget_ok():
                         break
                     _upsert_ad(db, org_id, ad_set.id, ad)
                     ads_synced += 1
+
+    _archive_descendants(db, org_id)
 
     lookback_days = int(getattr(settings, "META_ADS_INSIGHTS_LOOKBACK_DAYS", 28) or 28)
     lookback_days = max(1, min(lookback_days, 90))
@@ -442,18 +522,26 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
         for row in db.query(MetaAdSet).filter(MetaAdSet.org_id == org_id).all()
     }
 
-    for meta_campaign_id, campaign in campaign_rows.items():
+    def _insights(campaign_id: str, level: str) -> List[Dict[str, Any]]:
+        nonlocal whole
+        try:
+            return _rows(mac.get_insights(object_id=campaign_id, level=level, since=since.isoformat(),
+                                          until=until.isoformat(), token=access_token))
+        except MetaAdsAuthError:
+            raise
+        except MetaAdsApiError:
+            if campaign_id in campaign_rows:
+                raise
+            whole = False  # one deleted campaign must not stop the sync
+            logger.warning("meta_ads insights failed for an archived campaign org=%s", org_id)
+            return []
+
+    # Live campaigns first, in case time runs out.
+    archived = {k: c for k, c in _just_archived(db, org_id, ad_account.id, gone).items() if k not in campaign_rows}
+    for meta_campaign_id, campaign in {**campaign_rows, **archived}.items():
         if not _budget_ok():
             break
-        insights_raw = _unwrap_list(
-            mac.get_insights(
-                object_id=meta_campaign_id,
-                level="campaign",
-                since=since.isoformat(),
-                until=until.isoformat(),
-                token=access_token,
-            )
-        )
+        insights_raw = _insights(meta_campaign_id, "campaign")
         for raw_row in insights_raw:
             day_str = raw_row.get("date_start") or raw_row.get("date")
             if not day_str:
@@ -471,15 +559,7 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
             insight_rows_synced += 1
 
         if _budget_ok():
-            adset_insights_raw = _unwrap_list(
-                mac.get_insights(
-                    object_id=meta_campaign_id,
-                    level="adset",
-                    since=since.isoformat(),
-                    until=until.isoformat(),
-                    token=access_token,
-                )
-            )
+            adset_insights_raw = _insights(meta_campaign_id, "adset")
             for raw_row in adset_insights_raw:
                 day_str = raw_row.get("date_start") or raw_row.get("date")
                 adset_id = raw_row.get("adset_id")
@@ -500,15 +580,7 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
 
         if not _budget_ok():
             break
-        ad_insights_raw = _unwrap_list(
-            mac.get_insights(
-                object_id=meta_campaign_id,
-                level="ad",
-                since=since.isoformat(),
-                until=until.isoformat(),
-                token=access_token,
-            )
-        )
+        ad_insights_raw = _insights(meta_campaign_id, "ad")
         for raw_row in ad_insights_raw:
             day_str = raw_row.get("date_start") or raw_row.get("date")
             ad_id = raw_row.get("ad_id")
@@ -527,6 +599,10 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
             )
             insight_rows_synced += 1
 
+    # Every early exit above needs the budget to be spent, so budget left means nothing was skipped.
+    # A light sync does not list ads, so it is never the whole picture.
+    complete = full and whole and _budget_ok()
+
     funnel_spend_weeks_synced = sync_funnel_ad_spend_from_insights(db, org_id)
 
     try:
@@ -538,6 +614,8 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
         logger.exception("ads signal evaluation failed org=%s", org_id)
 
     ad_account.last_synced_at = _utcnow()
+    if complete:
+        ad_account.full_synced_at = _utcnow()
     token_row.last_sync_at = _utcnow()
     db.commit()
 
@@ -548,6 +626,7 @@ def sync_meta_ads_for_org(db: Session, org_id: uuid.UUID, *, full: bool = False)
         "ads_synced": ads_synced,
         "insight_rows_synced": insight_rows_synced,
         "funnel_spend_weeks_synced": funnel_spend_weeks_synced,
+        "complete": complete,
     }
 
 

@@ -5,11 +5,9 @@ org scoping and the flush path.
 """
 import os
 import uuid
-from datetime import datetime, timedelta
 
 import pytest
 
-from app.models.pipeline_notification import PipelineNotification, PipelineNotificationKind as K
 from app.services.lead_contact import (
     LeadContact,
     clean_email,
@@ -18,7 +16,6 @@ from app.services.lead_contact import (
     contact_links_html,
     display_name,
 )
-from app.services.pipeline_digest import render_digest
 
 
 @pytest.mark.parametrize(
@@ -93,31 +90,6 @@ def test_contact_links_when_nothing_on_file():
     assert contact_links_html(None) == ""
 
 
-def _row(client_id, title, priority="high", score=None):
-    return PipelineNotification(
-        client_id=client_id, kind=K.WENT_COLD, priority=priority, title=title,
-        lead_score=score, created_at=datetime.utcnow(),
-    )
-
-
-def test_render_digest_shows_contacts_and_escapes_title():
-    cid = uuid.uuid4()
-    rows = [_row(cid, "<b>Ana</b> went cold", score=80), _row(uuid.uuid4(), "Ben went cold")]
-    contacts = {cid: LeadContact(cid, "Ana", "ana@lead.test", None, "ana")}
-    subject, body = render_digest(rows, "Acme <Coaching>", contacts)
-    assert subject.startswith("2 pipeline follow-ups")
-    assert "&lt;b&gt;Ana&lt;/b&gt;" in body and "<b>Ana</b>" not in body
-    assert "Acme &lt;Coaching&gt;" in body
-    assert "mailto:ana@lead.test" in body and "instagram.com/ana" in body
-    assert body.count("margin-top:4px") == 1  # a card with no loaded contact gets no line
-
-
-def test_render_digest_without_contacts():
-    subject, body = render_digest([_row(uuid.uuid4(), "Ana went cold")], "Acme")
-    assert subject.startswith("1 pipeline follow-up ")
-    assert "mailto:" not in body
-
-
 # ----- Postgres -------------------------------------------------------------------------
 
 PG_URL = os.environ.get("TEST_POSTGRES_URL")
@@ -171,35 +143,3 @@ def test_load_contacts_is_org_scoped(db):
     got = load_contacts(db, a.id, [mine.id, theirs.id, None])
     assert set(got) == {mine.id}
     assert got[mine.id].phone == "5555550100" and got[mine.id].instagram == "mine"
-
-
-@pg
-def test_flush_sends_contacts_and_stamps_rows(db, monkeypatch):
-    from app.services import funnel_lead_notifications as fln
-    from app.services import onboarding_email
-    from app.services.pipeline_digest import _flush_one_org
-
-    org = _org(db)
-    lead = _client(db, org, email="lead@lead.test", instagram="lead.ig")
-    row = PipelineNotification(
-        org_id=org.id, client_id=lead.id, kind=K.WENT_COLD, priority="high",
-        title="Ana Rivera went cold", transition_date=datetime.utcnow().date(),
-    )
-    db.add(row)
-    db.flush()
-
-    sent = []
-    monkeypatch.setattr(fln, "resolve_recipients", lambda *a, **k: ["owner@org.test"])
-    monkeypatch.setattr(fln, "_brevo_configured", lambda: True)
-    monkeypatch.setattr(onboarding_email, "send_onboarding_email", lambda to, s, b: sent.append((to, s, b)) or True)
-    monkeypatch.setattr(db, "commit", db.flush)
-
-    now = datetime(2026, 12, 10, 12)  # a Thursday: not the weekly report's day (Monday)
-    assert _flush_one_org(db, org.id, now) is True
-    assert len(sent) == 1
-    to, subject, body = sent[0]
-    assert to == "owner@org.test"
-    assert "mailto:lead@lead.test" in body and "instagram.com/lead.ig" in body
-    assert row.emailed_at == now
-    assert _flush_one_org(db, org.id, now + timedelta(minutes=5)) is False
-    assert len(sent) == 1

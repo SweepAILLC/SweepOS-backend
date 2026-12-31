@@ -5,8 +5,8 @@ inbox (the bell, table pipeline_notifications).
 `record_event` never raises and runs in its own session by default, so a failed
 insert can't roll back or block the caller's work (a webhook, a sync, a public
 form). A `dedupe_key` makes it idempotent: a retried webhook or a re-run sweep
-writes one row. These rows are stamped emailed_at, so the daily digest (pipeline
-follow-ups only) never sends them.
+writes one row. These rows show in the bell only: the daily report lists pipeline
+follow-ups and nothing else from here.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def record_event(
             dedupe_key=(dedupe_key or None) and dedupe_key[:255],
             transition_date=now.date(),
             email_attempts=0,
-            emailed_at=now,  # bell only: the digest emails pipeline follow-ups
+            emailed_at=now,  # bell only: the daily report covers pipeline follow-ups
             created_at=now,
         )
         if dedupe_key:

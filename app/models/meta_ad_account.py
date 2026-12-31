@@ -23,7 +23,8 @@ class MetaAdAccount(Base):
     meta_ad_account_id = Column(String(64), nullable=False)  # Meta's act_<id>
     account_name = Column(String(255), nullable=True)
     currency = Column(String(8), nullable=True)
-    last_synced_at = Column(DateTime(timezone=True), nullable=True)
+    last_synced_at = Column(DateTime(timezone=True), nullable=True)  # any sync, even a partial one
+    full_synced_at = Column(DateTime(timezone=True), nullable=True)  # a full sync that missed nothing
     # Coach-set guardrails for the scale / ceiling rules. Not synced from Meta.
     target_cpr_cents = Column(BigInteger, nullable=True)
     min_roas = Column(Float, nullable=True)

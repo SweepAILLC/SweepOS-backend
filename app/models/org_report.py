@@ -16,7 +16,7 @@ class OrgReportStatus:
 
 
 class OrgReport(Base):
-    """One weekly AI report per org per period (see services/org_report.py)."""
+    """Past weekly reports. Nothing writes here since they became part of the daily report."""
 
     __tablename__ = "org_reports"
     __table_args__ = (UniqueConstraint("org_id", "period_start", name="uq_org_reports_org_period"),)

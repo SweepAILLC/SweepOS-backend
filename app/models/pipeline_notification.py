@@ -17,7 +17,7 @@ class PipelineNotificationKind:
 
 
 class NotificationCategory:
-    """What raised the row. Only pipeline rows go in the daily digest email."""
+    """What raised the row. Only pipeline rows go in the daily report."""
 
     PIPELINE = "pipeline"
     ADS = "ads"
@@ -33,7 +33,7 @@ class NotificationCategory:
 class PipelineNotification(Base):
     """
     The internal notification inbox. Pipeline rows: one per automated stage
-    move that needs a human (also emailed in the daily digest). Other
+    move that needs a human (also listed in the daily report). Other
     categories (ads, funnel, payment, onboarding) are written with
     emailed_at set, so they show in the bell only. Read state is org-wide.
     """

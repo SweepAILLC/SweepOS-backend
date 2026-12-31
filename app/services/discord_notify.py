@@ -89,6 +89,7 @@ EVENT_TYPES: List[Dict[str, str]] = [
     {"key": "new_transaction", "label": "New transactions (Stripe payments)"},
     {"key": "automation_failure", "label": "Pipeline automation failures (lifecycle/close-stamp errors)"},
     {"key": "ads_alert", "label": "Meta Ads alerts (fatigue, ceiling, scale)"},
+    {"key": "ads_daily_report", "label": "Daily report"},
 ]
 _KNOWN_EVENT_KEYS = {e["key"] for e in EVENT_TYPES}
 
@@ -195,6 +196,15 @@ def build_sample_event(
             ),
             "fields": [("Severity", "warn"), ("Evidence", "frequency 3.6, CTR down 22%")],
         },
+        "ads_daily_report": {
+            "title": "[TEST] Daily report",
+            "description": (
+                "The daily report will be posted here: calls, who to follow up with and the month so far, "
+                "plus ad costs, what to scale or turn off and lead quality when ads are running. "
+                "Manage it in Settings, Notifications."
+            ),
+            "fields": [],
+        },
     }
     return samples.get(
         event_type,
@@ -218,6 +228,7 @@ _EMBED_COLOR_BY_EVENT = {
     "new_transaction": 0x10B981,  # emerald
     "automation_failure": 0xEF4444,  # red
     "ads_alert": 0xF97316,           # orange
+    "ads_daily_report": 0xF97316,    # orange
 }
 _DEFAULT_EMBED_COLOR = 0x9CA3AF  # gray, for any unlisted event_type
 
@@ -419,8 +430,27 @@ def send_discord_event(
             for name, value in list(fields)[:25]
         ]
 
-    url_path = f"{DISCORD_API_BASE}/channels/{mapping.channel_id}/messages"
-    body = {"embeds": [embed]}
+    return _post_embeds(org_id, event_type, mapping.channel_id, [embed])
+
+
+def send_discord_embeds(
+    db: Session, org_id: uuid.UUID, event_type: str, embeds: List[Dict[str, Any]]
+) -> Tuple[bool, Optional[str]]:
+    """Post one ready-made message (up to 10 embeds, 6000 characters in all) to the event's channel."""
+    if not bot_configured():
+        return False, "bot not configured"
+    mapping = get_channel_mapping(db, org_id, event_type)
+    if not mapping:
+        return False, "no channel mapped for this event type"
+    color = _EMBED_COLOR_BY_EVENT.get(event_type, _DEFAULT_EMBED_COLOR)
+    return _post_embeds(org_id, event_type, mapping.channel_id, [{"color": color, **e} for e in embeds[:10]])
+
+
+def _post_embeds(
+    org_id: uuid.UUID, event_type: str, channel_id: str, embeds: List[Dict[str, Any]]
+) -> Tuple[bool, Optional[str]]:
+    url_path = f"{DISCORD_API_BASE}/channels/{channel_id}/messages"
+    body: Dict[str, Any] = {"embeds": embeds}
 
     def _post() -> httpx.Response:
         return _get_client().post(url_path, headers=_bot_headers(), json=body)

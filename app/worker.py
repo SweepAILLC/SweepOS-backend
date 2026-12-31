@@ -338,28 +338,15 @@ def _dispatcher_loop() -> None:
                             db.rollback()
                         except Exception:
                             pass
-                    # Daily pipeline follow-up digest (sends once per org per day after send_hour).
+                    # The daily report: claims orgs that are due and queues the builds (RQ when enabled).
                     try:
-                        from app.services.pipeline_digest import flush_due_pipeline_digests
+                        from app.services.ads_report import flush_due_ads_reports
 
-                        n = flush_due_pipeline_digests(db)
+                        n = flush_due_ads_reports(db)
                         if n:
-                            LOG.info("pipeline follow-up digests: sent for %d org(s)", n)
+                            LOG.info("daily reports: queued %d job(s)", n)
                     except Exception:
-                        LOG.exception("pipeline digest flush failed")
-                        try:
-                            db.rollback()
-                        except Exception:
-                            pass
-                    # Weekly AI org report: claims due weeks and queues the builds (RQ when enabled).
-                    try:
-                        from app.services.org_report import flush_due_org_reports
-
-                        n = flush_due_org_reports(db)
-                        if n:
-                            LOG.info("org reports: queued %d build(s)", n)
-                    except Exception:
-                        LOG.exception("org report pass failed")
+                        LOG.exception("daily report pass failed")
                         try:
                             db.rollback()
                         except Exception:

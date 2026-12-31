@@ -253,17 +253,65 @@ def _act(ad_account_id: str) -> str:
     return ad_account_id if ad_account_id.startswith("act_") else f"act_{ad_account_id}"
 
 
-def list_campaigns(*, ad_account_id: str, token: str) -> List[Dict[str, Any]]:
-    body = _get(
+class Rows(list):
+    """Rows Meta returned. `complete` is False when some may be missing: a page failed, there were
+    too many pages, or the answer held no list at all."""
+
+    complete = False
+
+
+MAX_EXTRA_PAGES = 10
+
+
+def _all_rows(path: str, params: Dict[str, Any], token: str) -> Rows:
+    """Every page of a list. Only a missing `paging.next` means the end; a short page does not."""
+    body = _get(path, params=params, token=token)
+    out = Rows()
+    for page_no in range(MAX_EXTRA_PAGES + 1):
+        data = body.get("data")
+        if not isinstance(data, list):
+            return out
+        out.extend(data)
+        next_url = (body.get("paging") or {}).get("next")
+        if not next_url:
+            out.complete = True
+            return out
+        if page_no == MAX_EXTRA_PAGES:
+            break
+        page = _next_page(next_url, path, page_no)
+        if page is None:
+            break
+        body = page
+    logger.warning("meta_ads list cut short on %s after %d rows", path, len(out))
+    return out
+
+
+def _next_page(next_url: str, path: str, page_no: int) -> Optional[Dict[str, Any]]:
+    for attempt, backoff in enumerate((*_RATE_LIMIT_BACKOFF_SECONDS, None)):
+        try:
+            resp = httpx.get(next_url, timeout=30.0)
+        except httpx.HTTPError:
+            return None
+        try:
+            return _handle_response(resp, path)
+        except MetaAdsApiError as e:
+            if backoff is None or _rate_limit_code(e) not in _RATE_LIMIT_CODES:
+                return None
+            logger.warning("meta_ads rate limited on page %d of %s, retry %d in %ds", page_no + 1, path, attempt + 1, backoff)
+            time.sleep(backoff)
+    return None
+
+
+def list_campaigns(*, ad_account_id: str, token: str) -> Rows:
+    return _all_rows(
         f"{_act(ad_account_id)}/campaigns",
         params={"fields": "id,name,objective,status,effective_status,daily_budget", "limit": 200},
         token=token,
     )
-    return body.get("data") or []
 
 
-def list_ad_sets(*, campaign_id: str, token: str) -> List[Dict[str, Any]]:
-    body = _get(
+def list_ad_sets(*, campaign_id: str, token: str) -> Rows:
+    return _all_rows(
         f"{campaign_id}/adsets",
         params={
             "fields": "id,name,optimization_goal,status,effective_status,daily_budget,learning_stage_info",
@@ -271,11 +319,10 @@ def list_ad_sets(*, campaign_id: str, token: str) -> List[Dict[str, Any]]:
         },
         token=token,
     )
-    return body.get("data") or []
 
 
-def list_ads(*, ad_set_id: str, token: str) -> List[Dict[str, Any]]:
-    body = _get(
+def list_ads(*, ad_set_id: str, token: str) -> Rows:
+    return _all_rows(
         f"{ad_set_id}/ads",
         params={
             "fields": f"id,name,status,effective_status,created_time,creative{{{CREATIVE_FIELDS}}}",
@@ -283,7 +330,6 @@ def list_ads(*, ad_set_id: str, token: str) -> List[Dict[str, Any]]:
         },
         token=token,
     )
-    return body.get("data") or []
 
 
 # Creative fields the Messaging Matrix needs: the video to transcribe, the boosted
@@ -342,7 +388,7 @@ _INSIGHT_FIELDS = (
 )
 
 
-def get_insights(*, object_id: str, level: str, since: str, until: str, token: str) -> List[Dict[str, Any]]:
+def get_insights(*, object_id: str, level: str, since: str, until: str, token: str) -> Rows:
     """level: account | campaign | adset | ad. Paginates via `paging.next`."""
     fields = _INSIGHT_FIELDS
     if level == "ad":
@@ -358,32 +404,7 @@ def get_insights(*, object_id: str, level: str, since: str, until: str, token: s
         "fields": fields,
         "limit": 500,
     }
-    path = f"{object_id}/insights"
-    body = _get(path, params=params, token=token)
-    out: List[Dict[str, Any]] = list(body.get("data") or [])
-    next_url = (body.get("paging") or {}).get("next")
-    hops = 0
-    while next_url and hops < 10:
-        page = None
-        for attempt, backoff in enumerate((*_RATE_LIMIT_BACKOFF_SECONDS, None)):
-            try:
-                resp = httpx.get(next_url, timeout=30.0)
-            except httpx.HTTPError:
-                break
-            try:
-                page = _handle_response(resp, path)
-                break
-            except MetaAdsApiError as e:
-                if backoff is None or _rate_limit_code(e) not in _RATE_LIMIT_CODES:
-                    break
-                logger.warning("meta_ads rate limited on insights page %d, retry %d in %ds", hops, attempt + 1, backoff)
-                time.sleep(backoff)
-        if page is None:
-            break
-        out.extend(page.get("data") or [])
-        next_url = (page.get("paging") or {}).get("next")
-        hops += 1
-    return out
+    return _all_rows(f"{object_id}/insights", params, token)
 
 
 # ---- Writes: create/manage ads (all PAUSED by default) ----

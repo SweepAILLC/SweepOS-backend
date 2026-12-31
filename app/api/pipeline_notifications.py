@@ -1,10 +1,9 @@
 """
-In-app bell for pipeline follow-up notifications + the digest's settings.
+In-app bell for pipeline follow-up notifications.
 
 Every route resolves the active org from `selected_org_id` and filters by
 it; an id from another org is a 404. Read state is org-wide (a shared team
-inbox). Any org member can read and clear; only admins/owners change the
-digest settings.
+inbox). Any org member can read and clear.
 """
 from __future__ import annotations
 
@@ -17,11 +16,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.api import ads_reports as daily
 from app.api.deps import get_current_user
-from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.models.client import Client
-from app.models.organization import Organization
 from app.models.pipeline_notification import PipelineNotification
 from app.models.user import User
 
@@ -197,25 +195,14 @@ def snooze(
     return PipelineNotificationOut.model_validate(row, from_attributes=True)
 
 
-def _require_admin(db: Session, user: User, org_id: UUID) -> Organization:
-    from app.api.organizations import _require_org_admin
-
-    _require_org_admin(db, user, org_id)
-    org = db.query(Organization).filter(Organization.id == org_id).first()
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organization not found")
-    return org
+# ----- old settings routes ----------------------------------------------------------------
+# The follow-ups email is now part of the daily report. These only serve browsers still running
+# the settings page from before the merge; remove them together with api/org_reports.py.
 
 
 @router.get("/settings", response_model=DigestSettings)
-def get_digest_settings(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    from app.services.pipeline_digest import get_settings
-
-    org = db.query(Organization).filter(Organization.id == _org_id(current_user)).first()
-    return DigestSettings(**get_settings(org))
+def get_digest_settings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    return daily.get_ads_report_settings(db, current_user).model_dump()
 
 
 @router.patch("/settings", response_model=DigestSettings)
@@ -224,24 +211,8 @@ def update_digest_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    from app.services.pipeline_digest import merge_settings
-
-    org = _require_admin(db, current_user, _org_id(current_user))
-    try:
-        cfg = merge_settings(org, body.model_dump(exclude_unset=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    db.commit()
-    return DigestSettings(**cfg)
+    patch = daily.AdsReportSettingsPatch(**body.model_dump(exclude_unset=True))
+    return daily.update_ads_report_settings(patch, db, current_user).model_dump()
 
 
-@router.post("/settings/test")
-@rate_limit(max_requests=5, window_seconds=900)
-def send_test(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    from app.services.pipeline_digest import send_test_digest
-
-    org = _require_admin(db, current_user, _org_id(current_user))
-    return send_test_digest(db, org)
+router.add_api_route("/settings/test", daily.send_test_ads_report, methods=["POST"])
