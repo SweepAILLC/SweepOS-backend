@@ -113,12 +113,32 @@ def _insight_sums(db: Session, org_id: uuid.UUID, tree: "Structure", start: date
         d = {k: (None if v is None else int(v)) for k, v in zip(keys, values)}
         for k in _META_SUMS:
             d[k] = d[k] or 0
+        # Kept even when the totals below are unknown: a count from some of the days is still a sign of life.
+        d["any_event"] = any(d[k] for k in ("leads", "registrations", "schedules", "messaging_conversations"))
         if unknown_days:
             for k in _EVENT_SUMS:
                 d[k] = None
         d["lead_goal"] = tree.lead_goal(level, entity_id)
+        d["result_spend_cents"], d["result_clicks"] = d["spend_cents"], d["link_clicks"]
         out[level][entity_id] = d
+    # Meta's campaign rows count the campaign's objective (engagements, purchases), not what its ad
+    # sets were bought for (messages, leads), so a campaign's results are those of its ad sets.
+    sets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for adset_id, d in out["adset"].items():
+        sets[tree.adset_campaign.get(adset_id)].append(d)
+    for campaign_id, d in out["campaign"].items():
+        if sets.get(campaign_id):
+            d.update(_lead_results(sets[campaign_id]))
     return out
+
+
+def _lead_results(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """Results where they mean leads or sales, with the spend and clicks that bought them."""
+    leads = [r for r in rows if r["lead_goal"]]
+    clicks = [r["result_clicks"] for r in leads]
+    return {"lead_goal": bool(leads), "results": sum(r["results"] for r in leads),
+            "result_spend_cents": sum(r["result_spend_cents"] for r in leads),
+            "result_clicks": None if None in clicks else sum(clicks)}
 
 
 def _add(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
@@ -126,13 +146,7 @@ def _add(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {k: sum(r[k] for r in rows) for k in _META_SUMS}
     for k in _EVENT_SUMS:
         out[k] = None if any(r[k] is None for r in rows) else sum(r[k] for r in rows)
-    # Results count only where they mean leads or sales, against the spend and clicks that bought them.
-    leads = [r for r in rows if r["lead_goal"]]
-    out["results"] = sum(r["results"] for r in leads)
-    out["result_spend_cents"] = sum(r["spend_cents"] for r in leads)
-    out["result_clicks"] = None if any(r["link_clicks"] is None for r in leads) else sum(r["link_clicks"] for r in leads)
-    out["lead_goal"] = bool(leads)
-    return out
+    return {**out, **_lead_results(rows)}
 
 
 def metrics_for(meta: Dict[str, Any], counts: Optional[Dict[str, int]], source: str) -> Dict[str, Any]:
@@ -367,13 +381,14 @@ def _campaign_lines(tree: Structure, launch: Dict[str, Any], attr: Dict[str, Any
         found = [(meta[k] or 0, label) for k, label in (
             ("messaging_conversations", "DMs"), ("registrations", "registrations"), ("leads", "leads"))]
         n, label = max(found, key=lambda x: x[0])
+        cost_of = spend
         if not n:
-            n, label = meta["results"], "results"
+            n, label, cost_of = meta["results"], "results", meta["result_spend_cents"]
         if not meta["lead_goal"]:
             n, label = 0, "results"  # its results are follows or views, so a cost each would mislead
         lines.append({
             "id": cid, "name": tree.name("campaign", cid), "spend_cents": spend, "events": n, "event_label": label,
-            "cost_cents": _div(spend, n), "lead_goal": meta["lead_goal"],
+            "cost_cents": _div(cost_of, n), "lead_goal": meta["lead_goal"],
             "calls": counts["booked_calls"], "upcoming": counts["upcoming_calls"], "closes": counts["deals_closed"],
             "cash_cents": counts["cash_cents"],
             "roas": _roas(counts["cash_cents"], spend) if attr["ad_of"] else None,
@@ -416,10 +431,10 @@ def turn_off(tree: Structure, launch: Dict[str, Any], week: Dict[str, Any], attr
             if c["leads"] and call_target and spend >= OFF_SPEND_MULTIPLE * call_target:
                 why = (f"{c['leads']} lead{'s' if c['leads'] != 1 else ''} and not one call, "
                        f"at {spend / call_target:.1f}x {call_label}")
-            elif not c["leads"] and not meta["results"]:
+            elif not c["leads"] and not meta["results"] and not meta["any_event"]:
                 bar, label = (result_target, "the target cost per result") if result_target else (call_target, call_label)
                 if bar and spend >= OFF_SPEND_MULTIPLE * bar:
-                    why = f"no results at all, at {spend / bar:.1f}x {label}"
+                    why = f"no results tracked at all, at {spend / bar:.1f}x {label}"
             if why is None and level == "ad" and eid in kill_alerts:
                 why = kill_alerts[eid]
             if why is None:
@@ -652,11 +667,12 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Structure) ->
     from app.models.funnel import Funnel
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
     from app.services.date_window import org_tz, window_from_dates
-    from app.services.kpi_integration_sync import compute_sales_call_rates_for_window
+    from app.services.kpi_integration_sync import compute_sales_call_rates_for_window, org_conversion_dates, rate_pct
     from app.services.kpi_org_totals import fold_org_daily_totals
 
     start = day.replace(day=1)
-    lo, hi = window_from_dates(start, day, org_tz(db, org.id))
+    tz = org_tz(db, org.id)
+    lo, hi = window_from_dates(start, day, tz)
     last = hi - timedelta(microseconds=1)  # the finance helpers include their end
     with fin.payment_rows_memo(db):
         cash = fin._manual_cents_since(db, org.id, lo, last)
@@ -668,7 +684,11 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Structure) ->
     spend = int(db.query(func.coalesce(func.sum(I.spend_cents), 0)).filter(
         I.org_id == org.id, I.level == "campaign", I.date >= start, I.date <= day,
         I.entity_id.notin_(tree.foreign["campaign"])).scalar() or 0)
-    rates = compute_sales_call_rates_for_window(db, org.id, lo, hi)
+    # The shared helper places closes by UTC day, which drops the 1st for an org west of UTC. Count them
+    # by org day here, with its rule of at most one close per call taken.
+    rates = compute_sales_call_rates_for_window(db, org.id, lo, hi, conversion_dates={})
+    taken = rates["sales_calls_taken"]
+    closed = min(sum(start <= d <= day for d in org_conversion_dates(db, org.id, tz).values()), taken)
     funnels = db.query(Funnel.id).filter(Funnel.org_id == org.id)
     visitors = int(db.query(func.count(func.distinct(Event.visitor_id))).filter(
         Event.org_id == org.id, Event.funnel_id.in_(funnels), Event.visitor_id.isnot(None),
@@ -684,8 +704,8 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Structure) ->
         "roas": _roas(cash, spend), "aov_cents": _div(new_cents, new_orders), "new_orders": new_orders,
         "visitors": visitors, "conversations": convos, "booked": booked,
         "conversion_pct": conversion if conversion is not None and conversion <= 100 else None,
-        "taken": rates["sales_calls_taken"], "closed": rates["closed_count"],
-        "show_up_pct": rates["show_up_rate_pct"], "close_pct": rates["close_rate_pct"],
+        "taken": taken, "closed": closed,
+        "show_up_pct": rates["show_up_rate_pct"], "close_pct": rate_pct(closed, taken),
     }
 
 
@@ -796,7 +816,8 @@ def build_facts(db: Session, org: Organization, report_date: date, *, now: datet
         "has_target": bool(per_call or per_result),
         "staying_on": [c for c in campaigns if c["delivering"] and c["id"] not in off_ids][:4],
         "rejected": sorted(tree.name("ad", a.meta_ad_id) for a in tree.ads
-                           if (a.effective_status or "").upper() in _REJECTED),
+                           if (a.effective_status or "").upper() in _REJECTED
+                           and tree.active("adset", tree.ad_adset.get(a.meta_ad_id))),
         "lead_quality": _lead_quality(db, org.id, attr_week, tree, week_spend),
         "follow_ups": _follow_ups(db, org.id, attr_week, tree, day, now),
         "month": month_to_date(db, org, day, tree),

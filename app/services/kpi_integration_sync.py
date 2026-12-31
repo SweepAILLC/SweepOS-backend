@@ -242,7 +242,7 @@ def conversion_dates_by_client(
     )
 
 
-def org_conversion_dates(db: Session, org_id: uuid.UUID) -> Dict[uuid.UUID, date]:
+def org_conversion_dates(db: Session, org_id: uuid.UUID, tz=timezone.utc) -> Dict[uuid.UUID, date]:
     """conversion_dates_by_client for the whole org, reading only the check-ins that can
     count (closed sales calls) instead of every check-in: the sale-closed date only ever
     comes from those rows, so the result is identical."""
@@ -255,7 +255,7 @@ def org_conversion_dates(db: Session, org_id: uuid.UUID) -> Dict[uuid.UUID, date
         )
         .all()
     )
-    return conversion_dates_by_client(db, org_id, closed_calls)
+    return conversion_dates_by_client(db, org_id, closed_calls, tz)
 
 
 def rate_pct(numerator: float, denominator: float) -> Optional[float]:

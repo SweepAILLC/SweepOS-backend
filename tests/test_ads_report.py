@@ -365,6 +365,119 @@ def test_an_ad_in_a_paused_ad_set_is_not_flagged(db):
     assert not any(r["active"] for lv in f["levels"][1:] for r in lv["rows"])
 
 
+def _synced(w, key, day, objective, goal, spend, actions):
+    """Rows as the sync stores them: campaign rows know the objective, the others the ad set's goal."""
+    from app.models.meta_ad_set import MetaAdSet
+    from app.models.meta_campaign import MetaCampaign
+    from app.services.meta_ads_sync_service import _upsert_insight_row
+
+    w.db.query(MetaCampaign).filter(MetaCampaign.org_id == w.org.id, MetaCampaign.meta_campaign_id == f"c-{key}").update(
+        {"objective": objective})
+    w.db.query(MetaAdSet).filter(MetaAdSet.org_id == w.org.id, MetaAdSet.meta_adset_id == f"s-{key}").update(
+        {"optimization_goal": goal})
+    raw = {"spend": str(spend), "impressions": "1000", "clicks": "50",
+           "actions": [{"action_type": k, "value": str(v)} for k, v in actions.items()]}
+    for level, eid, g in (("campaign", f"c-{key}", None), ("adset", f"s-{key}", goal), ("ad", w.ids[key], goal)):
+        _upsert_insight_row(w.db, w.org.id, level=level, entity_id=eid, day=day, raw=raw, objective=objective,
+                            **({"optimization_goal": g} if g else {}))
+    w.db.flush()
+    w.db.expire_all()
+
+
+DM = "onsite_conversion.messaging_conversation_started_7d"
+
+
+@needs_pg
+@pytest.mark.parametrize("objective,goal,actions,results", [
+    ("OUTCOME_LEADS", "CONVERSATIONS", {DM: 40, "link_click": 100}, 40),
+    ("OUTCOME_SALES", "OFFSITE_CONVERSIONS", {"offsite_conversion.fb_pixel_lead": 40, "link_click": 100}, 40),
+    ("OUTCOME_ENGAGEMENT", "CONVERSATIONS", {"post_engagement": 800, DM: 20, "link_click": 100}, 20),
+])
+def test_campaign_results_are_what_its_ad_sets_were_bought_for(db, objective, goal, actions, results):
+    w = World(db)
+    w.account.target_cpr_cents = 1000
+    _synced(w, "win", DAY, objective, goal, 400, actions)
+    f = w.build()
+    assert f["turn_off"] == []
+    assert {r["events"]["cost_per_result"] for lv in f["levels"] for r in lv["rows"]} == {results}
+    week = f["account"]["week"]["values"]
+    assert week["cost_per_result"] == 40000 // results and week["conversion"] == results
+    assert (f["tracking_gap"] or {"results": results})["results"] == results
+
+
+@needs_pg
+def test_a_campaign_with_nothing_tracked_is_flagged(db):
+    w = World(db)
+    w.account.target_cpr_cents = 1000
+    _synced(w, "lose", DAY, "OUTCOME_LEADS", "CONVERSATIONS", 400, {"link_click": 100})
+    assert [(x["id"], x["why"][:29]) for x in w.build()["turn_off"]] == [("c-lose", "no results tracked at all, at")]
+
+
+def _pay(w, client, at, cents):
+    from app.models.manual_payment import ManualPayment
+
+    w.db.add(ManualPayment(org_id=w.org.id, client_id=client.id, amount_cents=cents,
+                           payment_date=at.replace(tzinfo=timezone.utc)))
+    w.db.flush()
+
+
+@needs_pg
+def test_payments_reach_roas_aov_closes_and_the_scale_pick(db):
+    from app.models.meta_ad_set import MetaAdSet
+
+    w = World(db)
+    for key in ("win", "lose"):
+        w.spend(key, DAY, 10000, results=5)
+    for i in range(2):
+        c = w.lead("win", DAY - timedelta(days=2), name=f"Buyer{i}")
+        w.call(c, datetime(2026, 12, 29, 16 + i), completed=True)
+        _pay(w, c, datetime(2026, 12, 30, 1), 30000)  # 7 PM on Dec 29 in Chicago
+    _pay(w, c, datetime(2026, 12, 30, 2), 5000)  # a second payment: cash, not a new customer
+    f = w.build()
+    assert f["scoreboard"]["cash_cents"] == 65000 and f["scoreboard"]["roas"] == 3.25
+    assert {r["id"]: r["cash_cents"] for r in f["campaigns"]} == {"c-win": 65000, "c-lose": 0}
+    m = f["month"]
+    assert (m["cash_cents"], m["aov_cents"], m["new_orders"], m["closed"], m["close_pct"]) == (65000, 30000, 2, 2, 100.0)
+    assert f["closes"]["total"] == 2 and all(x["new"] for x in f["closes"]["items"])
+    tree = F.Structure(db, w.org.id, w.account.id)
+    launch = F._insight_sums(db, w.org.id, tree, DAY, DAY)
+    attr = F.attribute(db, w.org.id, tree, DAY - timedelta(days=6), DAY)
+    assert [p["id"] for p in F.scale(tree, launch, launch, attr, 2.0, {}, [])["picks"]] == ["s-win"]
+    assert F.scale(tree, launch, launch, attr, 9.0, {}, [])["picks"] == []
+    assert [p["why"] for p in F.scale(tree, launch, launch, attr, 9.0, {"s-lose": "steady"}, [])["picks"]] == ["steady"]
+    db.query(MetaAdSet).filter(MetaAdSet.org_id == w.org.id).update({"learning_stage": "LEARNING"})
+    db.expire_all()
+    learning = F.Structure(db, w.org.id, w.account.id)
+    assert F.scale(learning, launch, launch, attr, 2.0, {}, [])["picks"] == []
+
+
+@needs_pg
+def test_a_close_on_the_first_counts_for_an_org_west_of_utc(db):
+    w = World(db)
+    w.spend("win", date(2026, 12, 1), 1000, results=1)
+    c = w.lead("win", date(2026, 12, 1))
+    w.call(c, datetime(2026, 12, 1, 16), completed=True, sale_closed=True)
+    late = w.lead("win", date(2026, 12, 1))
+    w.call(late, datetime(2026, 12, 3, 3), completed=True, sale_closed=True)  # still Dec 2 in Chicago
+    m = w.build(date(2026, 12, 2))["month"]
+    assert (m["taken"], m["closed"], m["close_pct"]) == (1, 1, 100.0)
+    assert w.build(date(2026, 12, 3))["month"]["closed"] == 2
+
+
+@needs_pg
+def test_only_rejected_ads_that_could_be_running_are_listed(db):
+    from app.models.meta_ad import MetaAd
+    from app.models.meta_campaign import MetaCampaign
+
+    w = World(db)
+    w.spend("win", DAY, 1000, results=1)
+    db.query(MetaAd).filter(MetaAd.org_id == w.org.id).update({"effective_status": "DISAPPROVED"})
+    db.query(MetaCampaign).filter(MetaCampaign.org_id == w.org.id, MetaCampaign.meta_campaign_id == "c-lose").update(
+        {"effective_status": "PAUSED"})
+    db.expire_all()
+    assert w.build()["rejected"] == ["win ad"]
+
+
 # ----- settings and sending -------------------------------------------------------------------
 
 
@@ -520,7 +633,10 @@ def test_a_partly_delivered_email_is_recorded(db, sending, monkeypatch):
     w.R.merge_settings(w.org, {"recipients": ["a@b.test", "c@b.test"]}, now=NOW)
     db.flush()
     monkeypatch.setattr(w.R, "send_html", lambda *_a: 1)
+    w.discord_ok = [(False, "HTTP 503")]
     (job,) = w.flush(NOW)
+    assert w.R.run_report(db, *job, now=NOW) == "generated"
+    (job,) = w.flush(NOW + timedelta(minutes=10))
     assert w.R.run_report(db, *job, now=NOW) == "sent"
     assert w.row().error == "email reached 1 of 2 recipients"
 

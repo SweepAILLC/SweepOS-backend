@@ -39,6 +39,7 @@ RUN_LEASE_MINUTES = 30  # a run that crashed is picked up again after this
 NEW_CLAIMS_PER_PASS = 25  # claims only queue jobs; most orgs share the 8 AM default
 SYNC_SETTLED_HOUR = 3  # an ad account west of the org ends its day up to about 3 hours later
 RETENTION_DAYS = 90
+PARTIAL_EMAIL = "email reached"
 _OPEN = (S.PENDING, S.GENERATED)
 _EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+$")
 
@@ -208,7 +209,7 @@ def _send_email(db: Session, row: AdsDailyReport, org: Organization) -> Optional
         row.email_status = S.SENT
     db.commit()
     if sent and sent < len(recipients):
-        return f"email reached {sent} of {len(recipients)} recipients"
+        return f"{PARTIAL_EMAIL} {sent} of {len(recipients)} recipients"
     return None if sent else "email send failed"
 
 
@@ -239,7 +240,9 @@ def _send_discord(db: Session, row: AdsDailyReport, org: Organization) -> Option
 
 def _finish(db: Session, row: AdsDailyReport, errors: List[str], now: datetime) -> str:
     states = (row.email_status, row.discord_status)
-    row.error = "; ".join(errors)[:1000] or None
+    # A partly delivered email is not sent again, so its note outlives the retries of the other channel.
+    kept = [e for e in (row.error or "").split("; ") if e.startswith(PARTIAL_EMAIL) and e not in errors]
+    row.error = "; ".join(kept + errors)[:1000] or None
     if S.PENDING in states and row.run_no < MAX_RUNS:
         row.next_attempt_at = now + _backoff(row.run_no)
         db.commit()
