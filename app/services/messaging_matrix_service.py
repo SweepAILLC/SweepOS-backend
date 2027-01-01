@@ -821,7 +821,11 @@ def list_matrix(
         .group_by(MessagingAngleSource.angle_id.is_(None))
         .all()
     )
+    from app.services.org_sales_theme_service import ensure_org_sales_content_themes_table
+
     try:
+        # Commits the first time in a process, which would close the savepoint below.
+        ensure_org_sales_content_themes_table(db)
         with db.begin_nested():
             demand_by_angle, gaps = demand.demand_and_gaps(db, org_id)
     except Exception:  # noqa: BLE001 - the scored table still loads without demand
