@@ -599,6 +599,8 @@ class ReadRequest(BaseModel):
 
 class LeadRequest(BaseModel):
     is_lead: bool
+    # False when the person was not told that a card would be deleted: a 409 then, not a deletion.
+    allow_card_removal: bool = True
 
 
 class LeadResponse(BaseModel):
@@ -811,7 +813,7 @@ def set_thread_lead(
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     with _card_conflicts(db, org_id, thread_id):
-        change = pipeline.set_lead(db, org_id, conv, body.is_lead)
+        change = pipeline.set_lead(db, org_id, conv, body.is_lead, body.allow_card_removal)
     db.refresh(conv)
     return LeadResponse(
         thread=_thread_summary(db, org_id, conv),

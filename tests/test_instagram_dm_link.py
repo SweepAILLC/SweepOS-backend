@@ -1254,3 +1254,63 @@ def test_lead_filter_combines_with_the_others(db):
     db.query(InstagramConversation).filter_by(org_id=org.id, id=uuid.UUID(one["id"])).update({"source_type": "ad"})
     db.commit()
     assert ids(from_ads=True, filter="awaiting_reply") == ids(filter="ads") == {one["id"]}
+
+
+@pg
+def test_a_stale_profile_save_keeps_a_combined_card_safe_from_lead_off(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    made = db.get(Client, uuid.UUID(_stage(c, t["id"])))
+    before = dict(made.meta)
+    other = _card(db, org, last_name="Doe", lifecycle_state=LifecycleState.COLD_LEAD)
+    _board_merge(db, org, made, other)
+    update_client(made.id, ClientUpdate(meta=before), db=db, current_user=_user_ns(org))
+    assert _lead_off(c, t["id"])["card_kept_reason"] == "it was combined with another card"
+
+
+@pg
+def test_a_combined_chat_card_still_gives_its_handle_back(db):
+    """Combining on the board does not hide that the chat made the card."""
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    made = db.get(Client, uuid.UUID(_stage(c, t["id"])))
+    _board_merge(db, org, made, _card(db, org, lifecycle_state=LifecycleState.COLD_LEAD))
+    real = _card(db, org, first_name="Jane", lifecycle_state=LifecycleState.COLD_LEAD)
+    assert _put(c, t["id"], real.id, merge_card_id=str(made.id)).status_code == 200
+    _put(c, t["id"], None)
+    db.refresh(real)
+    assert real.instagram is None
+
+
+@pg
+def test_lead_off_does_not_delete_a_card_it_was_not_allowed_to(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    card = _stage(c, t["id"])
+    url = f"/inbox/threads/{t['id']}/lead"
+    assert c.put(url, json={"is_lead": False, "allow_card_removal": False}).status_code == 409
+    thread = c.get(f"/inbox/threads/{t['id']}").json()["thread"]
+    assert thread["is_lead"] and thread["client_id"] == card
+    assert c.put(url, json={"is_lead": False, "allow_card_removal": True}).json()["card_removed"]
+
+
+@pg
+def test_lead_off_keeps_a_card_with_a_program_or_a_close_survey(db):
+    from datetime import datetime
+
+    from app.models.sales_call_form import SalesCallForm
+
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    card = db.get(Client, uuid.UUID(_stage(c, t["id"])))
+    card.program_start_date = datetime(2027, 1, 1)
+    db.commit()
+    url = f"/inbox/threads/{t['id']}/lead-off"
+    assert c.get(url).json()["card_kept_reason"] == "someone added details to it"
+    db.add(SalesCallForm(org_id=org.id, client_id=card.id, outcome="no_close"))
+    db.commit()
+    assert c.get(url).json()["card_kept_reason"] == "they have a Close Survey"

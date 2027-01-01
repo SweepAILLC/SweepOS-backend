@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.client import CREDIT_META, LINKS_META, Client, LifecycleState, changes_link_records
+from app.models.client import CREDIT_META, LINKS_META, MERGED_META, Client, LifecycleState, changes_link_records
 from app.models.client_checkin import ClientCheckIn
 from app.models.event import Event
 from app.models.fathom_call_record import FathomCallRecord
@@ -205,7 +205,7 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     )
     from app.services.client_automation import get_follow_up_due_at
     from app.services.client_delete_service import purge_client_dependencies
-    from app.services.instagram_dm_pipeline import CHAT_CARD_META, MERGED_CARD
+    from app.services.instagram_dm_pipeline import CHAT_CARD_META
 
     keep_id = keep.id
     remove_ids = [c.id for c in to_remove]
@@ -276,7 +276,8 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     )
     if _meta(keep).get(CHAT_CARD_META) or on_cards.first():
         # No longer just a chat's lead: turning Lead off in the chat must not delete it.
-        keep.meta = {**_meta(keep), CHAT_CARD_META: MERGED_CARD}
+        changes_link_records(keep)
+        keep.meta = {**_meta(keep), MERGED_META: True}
 
     # Without a date of its own the window counts from the card's age, now that of the oldest card.
     merged_ends = get_follow_up_due_at(keep)

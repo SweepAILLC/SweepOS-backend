@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models.client import Client, LifecycleState
+from app.models.client import MERGED_META, Client, LifecycleState
 from app.models.instagram_conversation import InstagramConversation
 
 logger = logging.getLogger(__name__)
@@ -75,10 +75,8 @@ def _handle(username: Optional[str]) -> Optional[str]:
     return h or None
 
 
-# Client.meta key on a card created from a conversation: that conversation's id, or MERGED_CARD
-# once the card was combined with another one (client_merge_service).
+# Client.meta key on a card created from a conversation: that conversation's id.
 CHAT_CARD_META = "instagram_card_thread"
-MERGED_CARD = "merged"
 
 
 def made_from_chat(client: Client, conv: InstagramConversation) -> bool:
@@ -246,7 +244,7 @@ def card_kept_reason(
     # Taking this chat off the card it made and putting it back is not a link to someone else's card.
     if hand_linked_threads(client) - ({str(conv.id)} if mark == str(conv.id) else set()):
         return "it was linked by hand"
-    if mark == MERGED_CARD:
+    if meta.get(MERGED_META):
         return "it was combined with another card"
     if (
         db.query(InstagramConversation.id)
@@ -280,14 +278,25 @@ def card_kept_reason(
     return None
 
 
-def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lead: bool) -> LeadChange:
+def set_lead(
+    db: Session,
+    org_id: uuid.UUID,
+    conv: InstagramConversation,
+    is_lead: bool,
+    allow_card_removal: bool = True,
+) -> LeadChange:
     """Turn the lead toggle on or off. Off removes the thread's pipeline card when the card is
-    only this chat's lead; any other card stays and is only unlinked (card_kept_reason)."""
+    only this chat's lead; any other card stays and is only unlinked (card_kept_reason).
+    Without allow_card_removal it raises LinkError instead of deleting a card."""
     from app.services.client_delete_service import purge_client_dependencies
-    from app.services.instagram_dm_link import lock_cards, undo_link
+    from app.services.instagram_dm_link import LinkError, lock_cards, undo_link
 
     change = LeadChange()
     cards = {} if is_lead else lock_cards(db, org_id, conv)
+    client = cards.get(conv.client_id) if conv.client_id else None
+    reason = card_kept_reason(db, org_id, client, conv) if client is not None else None
+    if client is not None and not reason and not allow_card_removal:
+        raise LinkError(409, "Their Pipeline card changed in the meantime. Nothing was changed. Try again.")
     conv.is_lead = bool(is_lead)
     if not is_lead:
         from app.services.dm_sales_signal_service import forget_thread
@@ -295,10 +304,8 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
         # Friends and family: their messages stop counting toward DM themes and stall points.
         forget_thread(db, conv)
     if not is_lead and conv.client_id:
-        client = cards.get(conv.client_id)
         conv.client_id = None
         if client is not None:
-            reason = card_kept_reason(db, org_id, client, conv)
             if reason:
                 change.card_kept_reason = reason
                 undo_link(db, client, conv)

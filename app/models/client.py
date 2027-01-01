@@ -125,7 +125,10 @@ LINKS_META = "instagram_links"
 # Client.meta key: the setter credit those conversations gave, newest last, as
 # [[thread id, user id or None], ...]. The first entry has no thread: the setter from before.
 CREDIT_META = "instagram_credit"
-LINK_KEYS = (LINKS_META, CREDIT_META)
+# Client.meta key: True once the card was combined with another one that had, or itself had, an
+# Instagram conversation, so it is no longer only a chat's lead.
+MERGED_META = "instagram_merged"
+LINK_KEYS = (LINKS_META, CREDIT_META, MERGED_META)
 
 
 class Client(Base):
