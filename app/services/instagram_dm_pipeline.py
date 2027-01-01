@@ -270,6 +270,7 @@ def card_kept_reason(
         or (client.notes or "").strip()
         or client.offer_enrollment
         or client.dialed_at
+        or client.stripe_customer_id
         or client.lead_priority_override
         or client.estimated_mrr
         or client.program_start_date

@@ -1299,8 +1299,6 @@ def test_lead_off_does_not_delete_a_card_it_was_not_allowed_to(db):
 
 @pg
 def test_lead_off_keeps_a_card_with_a_program_or_a_close_survey(db):
-    from datetime import datetime
-
     from app.models.sales_call_form import SalesCallForm
 
     org = _org(db)
@@ -1314,3 +1312,36 @@ def test_lead_off_keeps_a_card_with_a_program_or_a_close_survey(db):
     db.add(SalesCallForm(org_id=org.id, client_id=card.id, outcome="no_close"))
     db.commit()
     assert c.get(url).json()["card_kept_reason"] == "they have a Close Survey"
+
+
+@pg
+def test_combining_in_a_card_a_chat_once_made_keeps_the_result(db):
+    """The chat was taken off its card first, so no conversation is on either card."""
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    made = db.get(Client, uuid.UUID(_stage(c, t["id"])))
+    _put(c, t["id"], None)
+    db.refresh(made)
+    assert made.meta["instagram_card_thread"] == t["id"]
+    keep = _card(
+        db, org, first_name="dana_s", instagram="dana_s", lifecycle_state=LifecycleState.COLD_LEAD,
+        created_at=datetime(2020, 1, 1),
+    )
+    keep_id = keep.id
+    assert _board_merge(db, org, keep, made).id == keep_id
+    assert _stage(c, t["id"]) == str(keep_id)
+    assert _lead_off(c, t["id"])["card_kept_reason"] == "it was combined with another card"
+
+
+@pg
+def test_lead_off_keeps_a_card_with_a_stripe_customer(db):
+    org = _org(db)
+    c, t = _thread(db, org)
+    _set_username(db, t["id"], "dana_s")
+    card = db.get(Client, uuid.UUID(_stage(c, t["id"])))
+    card.stripe_customer_id = "cus_1"
+    db.commit()
+    url = f"/inbox/threads/{t['id']}/lead"
+    off = c.put(url, json={"is_lead": False, "allow_card_removal": False})
+    assert off.status_code == 200 and off.json()["card_kept_reason"] == "someone added details to it"

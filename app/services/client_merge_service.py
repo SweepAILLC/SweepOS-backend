@@ -274,7 +274,8 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     on_cards = db.query(InstagramConversation.id).filter(
         InstagramConversation.org_id == org_id, InstagramConversation.client_id.in_([keep_id] + remove_ids)
     )
-    if _meta(keep).get(CHAT_CARD_META) or on_cards.first():
+    had_chat = any(_meta(c).get(CHAT_CARD_META) or _meta(c).get(MERGED_META) for c in [keep] + to_remove)
+    if had_chat or on_cards.first():
         # No longer just a chat's lead: turning Lead off in the chat must not delete it.
         changes_link_records(keep)
         keep.meta = {**_meta(keep), MERGED_META: True}
