@@ -205,6 +205,7 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
     )
     from app.services.client_automation import get_follow_up_due_at
     from app.services.client_delete_service import purge_client_dependencies
+    from app.services.instagram_dm_pipeline import CHAT_CARD_META, MERGED_CARD
 
     keep_id = keep.id
     remove_ids = [c.id for c in to_remove]
@@ -270,6 +271,12 @@ def merge_into(db: Session, org_id: UUID, keep: Client, to_remove: List[Client])
         changes_link_records(keep)
         keep.meta = {**_meta(keep), LINKS_META: links}
         flag_modified(keep, "meta")
+    on_cards = db.query(InstagramConversation.id).filter(
+        InstagramConversation.org_id == org_id, InstagramConversation.client_id.in_([keep_id] + remove_ids)
+    )
+    if _meta(keep).get(CHAT_CARD_META) or on_cards.first():
+        # No longer just a chat's lead: turning Lead off in the chat must not delete it.
+        keep.meta = {**_meta(keep), CHAT_CARD_META: MERGED_CARD}
 
     # Without a date of its own the window counts from the card's age, now that of the oldest card.
     merged_ends = get_follow_up_due_at(keep)
