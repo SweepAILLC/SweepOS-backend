@@ -25,6 +25,7 @@ from app.models.event_error import EventError
 from app.models.funnel import Funnel
 from app.models.funnel_ad_spend import FunnelAdSpend
 from app.services.funnel_scorecard import compute_scorecard, scorecard_weeks, weekly_metric_values
+from app.services.funnel_tracking_rules import real_events
 from app.services.kpi_integration_sync import (
     FunnelFacts,
     collect_funnel_facts,
@@ -177,7 +178,7 @@ def _tracking_status(db: Session, funnel_ids: Set[uuid.UUID], now: datetime) -> 
         return {"status": "no_funnels", "last_event_at": None, "errors_24h": 0}
     last = (
         db.query(func.max(func.coalesce(Event.received_at, Event.occurred_at)))
-        .filter(Event.funnel_id.in_(list(funnel_ids)))
+        .filter(Event.funnel_id.in_(list(funnel_ids)), real_events())
         .scalar()
     )
     if last is not None and last.tzinfo is None:
@@ -354,6 +355,7 @@ def _vsl_watch_time(
             Event.funnel_id.in_(list(scope_funnel_ids)),
             Event.occurred_at >= start,
             Event.occurred_at <= end,
+            real_events(),
             cast(Event.event_metadata, JSONB).has_key("watched_seconds"),
         )
         .all()

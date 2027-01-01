@@ -79,7 +79,7 @@ def _as_metadata() -> dict:
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": list(svc.SUPPORTED_AUTH_METHODS),
-        "scopes_supported": svc.mcp_scopes() + ["offline_access"],
+        "scopes_supported": svc.advertised_scopes() + ["offline_access"],
         "revocation_endpoint_auth_methods_supported": ["none"],
         "resource_indicators_supported": True,
     }
@@ -92,7 +92,7 @@ def oauth_protected_resource(path: str = ""):
     return {
         "resource": resource,
         "authorization_servers": [svc.mcp_issuer()],
-        "scopes_supported": svc.mcp_scopes(),
+        "scopes_supported": svc.advertised_scopes(),
         "bearer_methods_supported": ["header"],
     }
 

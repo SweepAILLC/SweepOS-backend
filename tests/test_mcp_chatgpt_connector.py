@@ -70,6 +70,10 @@ def test_only_email_send_scorecard_eod_and_transcribe_writes_are_not_read_only()
         "transcribe_instagram_post",
         "recreate_messaging_angle",  # saves an unapproved draft; spends LLM budget
         "save_funnel_snapshot",  # stores a what-if model; gated like the scorecard writes
+        # Funnel building (off per org until an admin turns it on; stays inside SweepOS)
+        "save_funnel",
+        "replace_funnel_steps",
+        "mark_funnel_test_events",
         # Intelligence tab edits (owners/admins only; stay inside SweepOS)
         "update_intelligence_profile",
         "update_offer_ladder",

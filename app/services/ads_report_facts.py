@@ -26,6 +26,7 @@ from app.models.meta_ad_insight_daily import MetaAdInsightDaily as I
 from app.models.meta_ad_set import MetaAdSet
 from app.models.meta_campaign import MetaCampaign
 from app.models.organization import Organization
+from app.services.funnel_tracking_rules import real_events
 
 LOG = logging.getLogger(__name__)
 
@@ -300,7 +301,7 @@ def attribute(db: Session, org_id: uuid.UUID, tree: Structure, start: date, end:
     upcoming = {cid for (cid,) in db.query(ClientCheckIn.client_id).join(Client, Client.id == ClientCheckIn.client_id).filter(
         ClientCheckIn.org_id == org_id, Client.org_id == org_id, Client.source_channel == "paid",
         ClientCheckIn.is_sales_call.is_(True), ClientCheckIn.cancelled.is_(False),
-        ClientCheckIn.start_time >= window_end).distinct()} - set(facts.booked)
+        ClientCheckIn.start_time >= window_end).distinct()} - set(facts.booked) - facts.test_ids
     ids = upcoming | set(facts.opt_ins) | set(facts.booked) | set(facts.showed) | set(facts.closed)
     ids |= {cid for cid, _ts, _c in facts.cash if cid}
     resolver = AdResolver(tree.ads)
@@ -678,7 +679,7 @@ def month_to_date(db: Session, org: Organization, day: date, tree: Optional[Stru
     funnels = db.query(Funnel.id).filter(Funnel.org_id == org.id)
     visitors = int(db.query(func.count(func.distinct(Event.visitor_id))).filter(
         Event.org_id == org.id, Event.funnel_id.in_(funnels), Event.visitor_id.isnot(None),
-        Event.occurred_at >= lo, Event.occurred_at < hi).scalar() or 0)
+        Event.occurred_at >= lo, Event.occurred_at < hi, real_events()).scalar() or 0)
     convos = sum(int(d.new_conversations or 0) for d in fold_org_daily_totals(
         db.query(OrgKpiDailyEntry).filter(
             OrgKpiDailyEntry.org_id == org.id, OrgKpiDailyEntry.entry_date >= start,

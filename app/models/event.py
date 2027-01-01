@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, ForeignKey, JSON
+from sqlalchemy import Boolean, Column, String, DateTime, ForeignKey, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 import uuid
@@ -19,6 +19,8 @@ class Event(Base):
     session_id = Column(String, nullable=True, index=True)  # Session identifier
     payload = Column(JSON, nullable=True)  # Event payload (backward compatibility)
     event_metadata = Column(JSON, nullable=True)  # Additional event metadata (for funnel events) - renamed from 'metadata' to avoid SQLAlchemy reserved name
+    # Test traffic: kept, but left out of every funnel number. NULL and false count as real.
+    is_test = Column(Boolean, nullable=True)
     occurred_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     received_at = Column(DateTime, default=datetime.utcnow, nullable=False)  # When event was received by API
 

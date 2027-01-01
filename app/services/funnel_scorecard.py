@@ -38,6 +38,7 @@ from app.models.event import Event
 from app.models.funnel_ad_spend import FunnelAdSpend
 from app.models.funnel_scorecard_override import FunnelScorecardOverride
 from app.models.meta_ad_insight_daily import MetaAdInsightDaily
+from app.services.funnel_tracking_rules import real_events
 from app.services.kpi_integration_sync import FunnelFacts, collect_funnel_facts, count_sales_calls
 
 
@@ -240,8 +241,10 @@ def set_override(
     value: Optional[float],
     user_id: Optional[uuid.UUID],
     source: str = "human_ui",
-) -> None:
-    """Upsert one cell; value None reverts it to the computed number. Commits."""
+    commit: bool = True,
+) -> Optional[float]:
+    """Upsert one cell; value None reverts it to the computed number. Commits unless told
+    not to (a list of cells is saved all or nothing). Returns the edit it replaced, if any."""
     if metric_key not in EDITABLE_FIELDS:
         raise ValueError(f"'{metric_key}' is calculated from other rows and can't be edited")
     week = _monday(week_start)
@@ -250,11 +253,13 @@ def set_override(
         .filter(FunnelScorecardOverride.week_start == week, FunnelScorecardOverride.metric_key == metric_key)
         .first()
     )
+    previous = float(row.value) if row is not None else None
     if value is None:
         if row is not None:
             db.delete(row)
-            db.commit()
-        return
+            if commit:
+                db.commit()
+        return previous
     if row is None:
         row = FunnelScorecardOverride(
             org_id=org_id,
@@ -268,7 +273,9 @@ def set_override(
     row.updated_by_user_id = user_id
     row.source = source
     row.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    if commit:
+        db.commit()
+    return previous
 
 
 def _mean(values: List[Optional[float]]) -> Optional[float]:
@@ -350,6 +357,7 @@ def _week_bases(
                     Event.visitor_id.isnot(None),
                     Event.occurred_at >= start.replace(tzinfo=None),
                     Event.occurred_at <= end.replace(tzinfo=None),
+                    real_events(),
                 )
                 .group_by(week_col)
                 .all()
@@ -371,7 +379,7 @@ def _week_bases(
             b.leads += respondents
 
     # Call counts come from the same count_sales_calls Sales KPIs uses, so the two
-    # tabs agree. Query lower bound only: a booking made inside the window can be
+    # tabs agree (except calls booked by test leads, which only count there). Query lower bound only: a booking made inside the window can be
     # for a call after it (booking always precedes the call).
     scope = facts.scope_ids
     scoped_calls = [
@@ -383,7 +391,7 @@ def _week_bases(
             ClientCheckIn.start_time >= start,
         )
         .all()
-        if c.client_id and (scope is None or c.client_id in scope)
+        if c.client_id and c.client_id not in facts.test_ids and (scope is None or c.client_id in scope)
     ]
     for wk, b in bases.items():
         counts = count_sales_calls(

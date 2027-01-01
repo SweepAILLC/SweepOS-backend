@@ -69,7 +69,7 @@ router = APIRouter()
 
 SERVER_INFO = {
     "name": "sweepos",
-    "version": "1.14.1",
+    "version": "1.15.0",
     "protocolVersion": "2025-03-26",
 }
 
@@ -510,8 +510,8 @@ TOOLS = [
         "name": "list_funnel_leads",
         "description": (
             "Leads captured by one funnel (the funnel Leads tab): contact, lead source, step "
-            "reached, live pipeline stage, new-vs-existing client, captured_at, and quiz/opt-in "
-            "answers. Newest first."
+            "reached, live pipeline stage, new-vs-existing client, is_test (a test submission, left "
+            "out of the numbers), captured_at, and quiz/opt-in answers. Newest first."
         ),
         "inputSchema": {
             "type": "object",
@@ -562,7 +562,8 @@ TOOLS = [
             "WRITE. Hand-edit one count row of the Funnels scorecard grid for one week (visitors, "
             "leads, booked_calls, calls_on_calendar, live_calls, deals_closed, or cash_collected). "
             "value=null reverts the cell to the computed number. For ad spend / ads / angles, use "
-            "update_funnel_ad_spend instead. Gated: funnels:write scope + org write opt-in."
+            "update_funnel_ad_spend instead. To fix several cells, pass edits: all are saved, or "
+            "none if one is invalid. Gated: funnels:write scope + org write opt-in."
         ),
         "inputSchema": {
             "type": "object",
@@ -588,8 +589,22 @@ TOOLS = [
                     "maximum": 1000000000,
                     "description": "null reverts the cell to the computed value",
                 },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "description": "Several cells of this view; use instead of week_start/metric_key/value",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "week_start": {"type": "string"},
+                            "metric_key": {"type": "string"},
+                            "value": {"type": ["number", "null"]},
+                        },
+                        "required": ["week_start", "metric_key", "value"],
+                    },
+                },
             },
-            "required": ["week_start", "metric_key"],
         },
     },
     {
@@ -1117,6 +1132,14 @@ TOOLS.extend(BREVO_TOOLS)
 # System owners: run any read-only tool above against a client org they oversee.
 from app.mcp.owner_proxy import OWNER_PROXY_TOOL, run_owner_query  # noqa: E402
 
+from app.mcp.funnel_builder_tools import (  # noqa: E402
+    FUNNEL_BUILDER_TOOL_NAMES,
+    FUNNEL_BUILDER_TOOLS,
+    FUNNEL_BUILDER_WRITE_TOOLS,
+    run_funnel_builder_tool,
+)
+
+TOOLS.extend(FUNNEL_BUILDER_TOOLS)
 TOOLS.append(OWNER_PROXY_TOOL)
 
 
@@ -1138,7 +1161,11 @@ _WRITE_TOOLS = (
 # The SOP library writes change platform content inside SweepOS only, so they are
 # draft-style writes too; deleting a SOP is the one destructive tool.
 _DRAFT_WRITE_TOOLS = (
-    {"recreate_messaging_angle"} | GROWTH_WRITE_TOOLS | INTELLIGENCE_WRITE_TOOLS | SOP_WRITE_TOOLS
+    {"recreate_messaging_angle"}
+    | GROWTH_WRITE_TOOLS
+    | INTELLIGENCE_WRITE_TOOLS
+    | SOP_WRITE_TOOLS
+    | FUNNEL_BUILDER_WRITE_TOOLS
 )
 for _tool in TOOLS:
     # No "title": it only repeated the name and cost ~1.5k tokens across the list.
@@ -1150,7 +1177,7 @@ for _tool in TOOLS:
 
 
 def _www_authenticate() -> str:
-    from app.services.mcp_oauth_service import mcp_issuer, mcp_resource
+    from app.services.mcp_oauth_service import advertised_scopes, mcp_issuer, mcp_resource
 
     issuer = mcp_issuer()
     resource = mcp_resource()
@@ -1161,7 +1188,7 @@ def _www_authenticate() -> str:
             meta = f"{meta}/{suffix}"
     return (
         f'Bearer realm="SweepOS", resource_metadata="{meta}", '
-        f'scope="clients:read marketing:read terminal:read kpi:read instagram:read email:send"'
+        f'scope="{" ".join(advertised_scopes())}"'
     )
 
 
@@ -1283,18 +1310,15 @@ def _require_system_owner(db: Session, user_id: Optional[uuid.UUID]):
 
 
 # Scope required for the funnel-scorecard write tools. Deliberately NOT part of the
-# server's default mcp_scopes() list — a connecting client must explicitly request it
-# in its OAuth `scope` param, so existing Claude/ChatGPT connections never get it for free.
+# server's default mcp_scopes() list — it is advertised (advertised_scopes), and a client gets
+# it only by requesting it, so connections made before that need to reconnect.
 FUNNEL_WRITE_SCOPE = "funnels:write"
 
 
-def _require_funnel_write_access(db: Session, org_id: uuid.UUID, auth_ctx: Optional[dict]):
-    """
-    Gate for the funnel-scorecard write tools. Returns an error result unless BOTH:
-    the token's scope includes FUNNEL_WRITE_SCOPE, and the org has opted in via
-    Organization.mcp_scorecard_write_enabled (off by default; a human flips it on
-    in Integrations settings). Returns None when the write is allowed.
-    """
+def _require_funnel_scope_and_switch(
+    db: Session, org_id: uuid.UUID, auth_ctx: Optional[dict], switch: str, error: str, message: str
+):
+    """None when the token has FUNNEL_WRITE_SCOPE and the org turned `switch` on, else an error result."""
     from app.models.organization import Organization
 
     granted_scopes = ((auth_ctx or {}).get("scope") or "").split()
@@ -1309,17 +1333,31 @@ def _require_funnel_write_access(db: Session, org_id: uuid.UUID, auth_ctx: Optio
             }
         )
     org = db.query(Organization).filter(Organization.id == org_id).first()
-    if not org or not org.mcp_scorecard_write_enabled:
-        return _text_result(
-            {
-                "error": "scorecard_writes_disabled",
-                "message": (
-                    "Automated scorecard writes are off for this org. A human must enable "
-                    "them in Integrations settings before this tool can write."
-                ),
-            }
-        )
+    if not org or not getattr(org, switch):
+        return _text_result({"error": error, "message": message})
     return None
+
+
+def _require_funnel_write_access(db: Session, org_id: uuid.UUID, auth_ctx: Optional[dict]):
+    """
+    Gate for the funnel-scorecard write tools: FUNNEL_WRITE_SCOPE on the token plus the
+    org's opt-in (Organization.mcp_scorecard_write_enabled, off by default; a human flips
+    it on in Integrations settings). Returns None when the write is allowed.
+    """
+    return _require_funnel_scope_and_switch(
+        db, org_id, auth_ctx, "mcp_scorecard_write_enabled", "scorecard_writes_disabled",
+        "Automated scorecard writes are off for this org. A human must enable "
+        "them in Integrations settings before this tool can write.",
+    )
+
+
+def _require_funnel_build_access(db: Session, org_id: uuid.UUID, auth_ctx: Optional[dict]):
+    """Same gate for the funnel-building tools, behind their own org switch."""
+    return _require_funnel_scope_and_switch(
+        db, org_id, auth_ctx, "mcp_funnel_build_enabled", "funnel_building_disabled",
+        "Funnel building by AI agents is off for this org. A human must enable it in "
+        "Integrations settings before this tool can change funnels.",
+    )
 
 
 def _page_sales_signals(signals: Any, args: dict) -> Any:
@@ -1410,6 +1448,8 @@ def _run_tool(
         return run_intelligence_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in SOP_TOOL_NAMES:
         return run_sop_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
+    if name in FUNNEL_BUILDER_TOOL_NAMES:
+        return run_funnel_builder_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name in BREVO_TOOL_NAMES:
         return run_brevo_tool(name, args, org_id, db, user_id=user_id, auth_ctx=auth_ctx)
     if name == OWNER_PROXY_TOOL["name"]:
@@ -1969,6 +2009,7 @@ def _run_funnel_team_tool(
                 "slug": f.slug,
                 "domain": f.domain,
                 "env": f.env,
+                "steps_changed_at": f.steps_changed_at.isoformat() if f.steps_changed_at else None,
                 "client_id": str(f.client_id) if f.client_id else None,
                 "created_at": f.created_at.isoformat() if f.created_at else None,
                 "steps": steps_by_funnel.get(f.id, []),
@@ -2213,7 +2254,8 @@ def _run_funnel_write_tool(
 
     from app.api.funnels import _parse_channel, _require_org_funnel
     from app.schemas.funnel import FunnelAdSpendIn, FunnelScorecardOverrideIn
-    from app.services.funnel_dashboard import upsert_ad_spend
+    from app.mcp.intelligence_tools import _note_before
+    from app.services.funnel_dashboard import upsert_ad_spend, week_start_for
     from app.services.funnel_scorecard import EDITABLE_FIELDS, set_override
 
     if name == "update_funnel_ad_spend":
@@ -2254,45 +2296,91 @@ def _run_funnel_write_tool(
         )
 
     if name == "set_funnel_scorecard_metric":
-        try:
-            body = FunnelScorecardOverrideIn(
-                **{k: v for k, v in args.items() if k in FunnelScorecardOverrideIn.model_fields}
-            )
-        except ValidationError as exc:
-            return _text_result({"error": "invalid_input", "detail": str(exc)})
-        if body.metric_key in _AD_SPEND_METRIC_KEYS:
+        many = args.get("edits") is not None
+        if many and any(k in args for k in ("week_start", "metric_key", "value")):
             return _text_result(
-                {
-                    "error": "wrong_tool",
-                    "message": f"'{body.metric_key}' is set via update_funnel_ad_spend, not this tool.",
-                }
+                {"error": "invalid_input", "detail": "Pass either edits or a single week_start/metric_key/value"}
             )
+        cells = args["edits"] if many else [args]
+        if not isinstance(cells, list) or not 1 <= len(cells) <= 100:
+            return _text_result({"error": "invalid_input", "detail": "edits must be a list of 1 to 100 cells"})
+
+        # Check every cell before saving any.
+        bodies = []
+        seen = set()
+        for i, cell in enumerate(cells):
+            where = {"edit": i + 1} if many else {}
+            if not isinstance(cell, dict) or (many and "value" not in cell):
+                return _text_result({"error": "invalid_input", "detail": "each edit needs week_start, metric_key and value", **where})
+            fields = {k: v for k, v in cell.items() if k in FunnelScorecardOverrideIn.model_fields}
+            if many:
+                fields.update(funnel_id=args.get("funnel_id"), channel=args.get("channel"))
+            try:
+                body = FunnelScorecardOverrideIn(**fields)
+            except ValidationError as exc:
+                return _text_result({"error": "invalid_input", "detail": str(exc), **where})
+            if body.metric_key in _AD_SPEND_METRIC_KEYS:
+                return _text_result(
+                    {
+                        "error": "wrong_tool",
+                        "message": f"'{body.metric_key}' is set via update_funnel_ad_spend, not this tool.",
+                        **where,
+                    }
+                )
+            if many and body.metric_key not in EDITABLE_FIELDS:
+                return _text_result(
+                    {"error": f"'{body.metric_key}' is calculated from other rows and can't be edited", **where}
+                )
+            cell_key = (week_start_for(body.week_start), body.metric_key)
+            if cell_key in seen:
+                return _text_result({"error": "invalid_input", "detail": "the same week and metric is listed twice", **where})
+            seen.add(cell_key)
+            bodies.append(body)
+
+        first = bodies[0]
         try:
-            _require_org_funnel(db, org_id, body.funnel_id)
+            _require_org_funnel(db, org_id, first.funnel_id)
+            channel = _parse_channel(first.channel)
         except HTTPException as exc:
             return _text_result({"error": exc.detail})
+        replaced = []
         try:
-            channel = _parse_channel(body.channel)
-        except HTTPException as exc:
-            return _text_result({"error": exc.detail})
-        try:
-            set_override(db, org_id, body.funnel_id, channel, body.week_start, body.metric_key, body.value, user_id, source="mcp_agent")
+            for body in bodies:
+                previous = set_override(
+                    db, org_id, body.funnel_id, channel, body.week_start, body.metric_key, body.value,
+                    user_id, source="mcp_agent", commit=not many,
+                )
+                replaced.append(
+                    {"week_start": body.week_start.isoformat(), "metric_key": body.metric_key, "value": previous}
+                )
+            if many:
+                db.commit()
         except ValueError as exc:
+            if many:
+                db.rollback()
             return _text_result({"error": str(exc)})
-        logger.info(
-            "mcp scorecard write tool=set_funnel_scorecard_metric org=%s user=%s funnel=%s week=%s metric=%s value=%s",
-            org_id, user_id, body.funnel_id, body.week_start, body.metric_key, body.value,
-        )
-        return _text_result(
+        except Exception:
+            if many:
+                db.rollback()
+            raise
+        view = {"funnel_id": str(first.funnel_id) if first.funnel_id else None, "channel": channel or "all"}
+        # value null = the cell had no hand edit before.
+        _note_before({**view, "edits": replaced})
+        for body in bodies:
+            logger.info(
+                "mcp scorecard write tool=set_funnel_scorecard_metric org=%s user=%s funnel=%s week=%s metric=%s value=%s",
+                org_id, user_id, body.funnel_id, body.week_start, body.metric_key, body.value,
+            )
+        saved = [
             {
-                "funnel_id": str(body.funnel_id) if body.funnel_id else None,
-                "channel": channel or "all",
                 "week_start": body.week_start.isoformat(),
                 "metric_key": body.metric_key,
                 "value": body.value,
                 "editable": body.metric_key in EDITABLE_FIELDS,
             }
-        )
+            for body in bodies
+        ]
+        return _text_result({**view, "saved": len(saved), "edits": saved} if many else {**view, **saved[0]})
 
     return _text_result({"error": f"Unknown tool: {name}"})
 
