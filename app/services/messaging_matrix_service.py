@@ -1063,23 +1063,22 @@ def recreate_angle(
     examples = _source_texts(db, org_id, sources[:4])[:2]
     prospect_examples: List[str] = []
     dm_quotes: List[str] = []
+    dm_theme_keys: List[str] = []
+    dm_account = None
     if not examples:
         # An angle added from a gap has no posts yet: draft from what prospects ask instead.
         from app.services.dm_sales_signal_service import connected_account
 
-        # DM themes go into the prompt only when the draft could be kept (a known account).
-        prospect_examples, dm_quotes = demand.theme_examples_with_dm_quotes(
-            db, org_id, angle.id, include_dm=bool(connected_account(db, org_id))
+        # DM quotes go into the prompt only when the draft could be kept (a known account);
+        # otherwise a DM theme brings its anonymous label alone.
+        dm_account = connected_account(db, org_id)
+        prospect_examples, dm_quotes, dm_theme_keys = demand.theme_examples(
+            db, org_id, angle.id, dm_quotes=bool(dm_account)
         )
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
-    uses_dm = any("(dm)" in text.split("\n", 1)[0] for text in prospect_examples)
-    dm_account = None
-    if uses_dm:
-        from app.services.dm_sales_signal_service import connected_account
-
-        dm_account = connected_account(db, org_id)
+    uses_dm = bool(dm_theme_keys)
     parsed = chat_json(
         SWEEPBOT_SYSTEM,
         build_recreate_prompt(angle, examples, fmt)
@@ -1110,9 +1109,13 @@ def recreate_angle(
         "created_by_user_id": str(user_id) if user_id else None,
     }
     if uses_dm:
-        from app.services.dm_sales_signal_service import dm_output_still_allowed
+        from app.services.dm_sales_signal_service import dm_learnings_still_current, dm_output_still_allowed
 
-        if not dm_output_still_allowed(db, org_id, dm_account, dm_quotes):
+        if dm_account:
+            keep = dm_output_still_allowed(db, org_id, dm_account, dm_quotes)
+        else:
+            keep = dm_learnings_still_current(db, org_id, dm_theme_keys)
+        if not keep:
             raise ValueError("Instagram DMs changed while drafting (disconnected, or a message was withdrawn). Try again.")
     angle.last_draft = draft
     db.commit()

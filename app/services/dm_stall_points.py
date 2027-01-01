@@ -332,8 +332,11 @@ _COUNTS_SQL = text(
 
 def recount(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> int:
     """Set every point's counts from this org's threads; drop points with no threads.
-    Returns how many points remain."""
-    now = now or datetime.now(timezone.utc)
+    Returns how many points remain. Without `now`, points age against learning_clock: a
+    disconnected org keeps the points it had."""
+    from app.services.dm_sales_signal_service import learning_clock
+
+    now = now or learning_clock(db, org_id)
     from app.services.dm_stall import excluded_lifecycle_values
 
     params = {"org": str(org_id), "cutoff": _lookback_cutoff(now), "excluded": excluded_lifecycle_values()}

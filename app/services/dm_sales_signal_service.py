@@ -614,6 +614,68 @@ def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:
     return str(row[0]) if row[0] else ""
 
 
+# After a disconnect (owner decision 2027-01-01) the org keeps the anonymous learnings already
+# drawn from its DMs: theme and stall point labels with counts, each backed by several threads.
+# No quote, name or message text reaches a model, and no thread is read or mined again. A Meta
+# deletion request removes the learnings too (purge_org).
+
+
+def learning_clock(db: Session, org_id: uuid.UUID, now: Optional[datetime] = None) -> datetime:
+    """The time DM learnings are aged against: now while connected, else when the org's DMs were
+    last mined, so learnings do not expire just because nothing new can come in."""
+    from sqlalchemy import func
+
+    now = now or datetime.now(timezone.utc)
+    if still_connected(db, org_id):
+        return now
+    last = (
+        db.query(func.max(InstagramConversationSignal.mined_at))
+        .filter(InstagramConversationSignal.org_id == org_id)
+        .scalar()
+    )
+    if last is None:
+        return now
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return min(last, now)
+
+
+def dm_learnings_still_current(
+    db: Session, org_id: uuid.UUID, theme_keys: List[str], stall_keys: Optional[List[str]] = None
+) -> bool:
+    """Just before saving output written from anonymous learnings (no quotes, no connected
+    account): every theme and stall point the prompt carried must still exist. A Meta deletion
+    or forgotten thread during the model call may have removed them. The rows are held FOR SHARE
+    until the caller commits, so a purge waits for the save and then drops it. NOWAIT: when a
+    purge already holds them, fail closed instead of waiting (and never deadlock)."""
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    themes = {k for k in theme_keys if k}
+    stalls = {k for k in (stall_keys or []) if k}
+    if not themes and not stalls:
+        return False
+    try:
+        with db.begin_nested():
+            found_stalls = {
+                k for (k,) in db.query(OrgDmStallPoint.key)
+                .filter(OrgDmStallPoint.org_id == org_id, OrgDmStallPoint.key.in_(stalls))
+                .with_for_update(read=True, nowait=True)
+            } if stalls else set()
+            found_themes = {
+                k for (k,) in db.query(OrgSalesContentTheme.theme_key)
+                .filter(
+                    OrgSalesContentTheme.org_id == org_id,
+                    OrgSalesContentTheme.source == "dm",
+                    OrgSalesContentTheme.theme_key.in_(themes),
+                )
+                .with_for_update(read=True, nowait=True)
+            } if themes else set()
+        return themes <= found_themes and stalls <= found_stalls
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning("dm signals: learnings re-check failed org=%s", org_id, exc_info=True)
+        return False
+
+
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:
     """Mine up to `limit` due threads of one org. Never raises for one thread's failure."""
     stats = {"mined": 0, "skipped": 0, "failed": 0}

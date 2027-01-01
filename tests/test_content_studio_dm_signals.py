@@ -3,6 +3,8 @@ signals, the "DM signal:" citation, evidence on concepts with a link to the DM t
 the Instagram-connection gate. The model is never called here."""
 import uuid
 
+import pytest
+
 from app.api.content_studio import _parse_bundle_dict
 from app.services import content_studio_bundle as B
 from tests.test_dm_sales_signal_service import ANSWER, NOW, STALLED, _thread, fakes  # noqa: F401  (fixtures)
@@ -165,7 +167,7 @@ def test_signals_carry_validated_dm_themes_while_connected(db, fakes):
 
 
 @pg
-def test_disconnected_org_sends_no_dm_signals_to_content_studio(db, fakes):
+def test_disconnected_org_sends_only_anonymous_dm_learnings_to_content_studio(db, fakes):
     from app.models.oauth_token import OAuthProvider, OAuthToken
     from app.services.content_studio_fathom_context import collect_fathom_sales_signals
     from app.services.dm_sales_signal_service import quote_threads
@@ -175,7 +177,10 @@ def test_disconnected_org_sends_no_dm_signals_to_content_studio(db, fakes):
     db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
     db.flush()
     sig = collect_fathom_sales_signals(db, org.id)
-    assert sig["dm_themes"] == [] and sig["dm_stall_points"] == []
+    (theme,) = sig["dm_themes"]
+    assert theme["label"] and theme["threads"] == 3 and theme["sample_quotes"] == []
+    assert all(p["description"] == "" for p in sig["dm_stall_points"])
+    assert sig["dm_account"] is None
     assert quote_threads(db, org.id, ["anything"]) == {}
 
 
@@ -242,6 +247,52 @@ def test_disconnect_during_bundle_generation_saves_nothing(db, monkeypatch):
     monkeypatch.setattr(api, "draft_content_studio_bundle_llm", draft_then_disconnect)
     api._regenerate_bundle_outside_session(org.id, user.id, "fp")
     assert css.get_latest_generation_row(db, org.id) is None
+
+
+@pg
+@pytest.mark.parametrize("deleted", [False, True])
+def test_disconnected_bundle_is_kept_unless_the_learnings_were_deleted(db, fakes, monkeypatch, deleted):
+    from app.api import content_studio as api
+    from app.db import session as db_session
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.models.user import User
+    from app.services import content_studio_service as css
+    from app.services.dm_sales_signal_service import purge_org
+
+    org = _org(db)
+    _mine_validated_dm_theme(db, org, fakes)
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    user = User(id=uuid.uuid4(), org_id=org.id, email=f"{uuid.uuid4().hex[:8]}@example.test")
+    db.add(user)
+    db.flush()
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(db_session, "SessionLocal", lambda: db)
+    monkeypatch.setattr(api, "llm_available", lambda: True)
+
+    def draft(d, o, urow, signals, fingerprint):
+        if deleted:
+            purge_org(db, org.id)
+        return {"version": 12, "dm_grounded": True, "batch_id": str(uuid.uuid4()), "stages": []}
+
+    monkeypatch.setattr(api, "draft_content_studio_bundle_llm", draft)
+    api._regenerate_bundle_outside_session(org.id, user.id, "fp")
+    assert (css.get_latest_generation_row(db, org.id) is None) is deleted
+    purge_org(db, org.id)  # a later Meta deletion request removes the stored ideas too
+    assert css.get_latest_generation_row(db, org.id) is None
+
+
+@pg
+def test_mcp_themes_lose_dm_quotes_after_a_disconnect(db, fakes):
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services.marketing_intel_bundle import list_org_sales_themes_for_mcp
+
+    org = _org(db)
+    _mine_validated_dm_theme(db, org, fakes)
+    assert list_org_sales_themes_for_mcp(db, org.id, source="dm")["themes"][0]["sample_quotes"]
+    db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
+    db.flush()
+    (theme,) = list_org_sales_themes_for_mcp(db, org.id, source="dm")["themes"]
+    assert theme["label"] and theme["distinct_client_count"] == 3 and theme["sample_quotes"] == []
 
 
 def _regen_with_real_signals(db, org, monkeypatch, during_call):

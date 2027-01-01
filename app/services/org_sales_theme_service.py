@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlalchemy.orm import Session
 
 from app.db.runtime_schema import ensure_columns, ensure_index
@@ -436,10 +436,18 @@ def list_validated_themes_payload(
     ensure_org_sales_content_themes_table(db)
     days = int(getattr(settings, "ORG_SALES_THEME_LOOKBACK_DAYS", 120) or 120)
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    dm_cutoff = cutoff
+    if "dm" in sources:
+        from app.services.dm_sales_signal_service import learning_clock
+
+        dm_cutoff = learning_clock(db, org_id) - timedelta(days=days)  # a disconnect freezes DM themes
     filters = [
         OrgSalesContentTheme.org_id == org_id,
         OrgSalesContentTheme.source.in_(list(sources) or ["check_in"]),
-        OrgSalesContentTheme.last_seen_at >= cutoff,
+        or_(
+            OrgSalesContentTheme.last_seen_at >= cutoff,
+            and_(OrgSalesContentTheme.source == "dm", OrgSalesContentTheme.last_seen_at >= dm_cutoff),
+        ),
     ]
     if kind:
         filters.append(OrgSalesContentTheme.kind == kind)
@@ -452,7 +460,7 @@ def list_validated_themes_payload(
     )
     out: List[Dict[str, Any]] = []
     for r in rows:
-        if not _is_validated_row(r, cutoff):
+        if not _is_validated_row(r, dm_cutoff if r.source == "dm" else cutoff):
             continue
         item: Dict[str, Any] = {
             "theme_key": r.theme_key,

@@ -323,7 +323,12 @@ def list_org_sales_themes_for_mcp(
     if source == "calls":
         themes = list_validated_themes_payload(db, org_id, kind=kind_filter)
     else:
+        from app.services.dm_sales_signal_service import still_connected
+
         themes = list_validated_themes_payload(db, org_id, kind=kind_filter, sources=THEME_SOURCES[source])
+        if not still_connected(db, org_id):
+            # Instagram disconnected: DM themes stay as anonymous labels and counts.
+            themes = [{**t, "sample_quotes": []} if t.get("source") == "dm" else t for t in themes]
     if not themes and not validated_only and kind_filter is None and source == "calls":
         # Reuse collect path which already falls back to top recurring themes
         themes = collect_fathom_sales_signals(db, org_id).get("themes") or []
