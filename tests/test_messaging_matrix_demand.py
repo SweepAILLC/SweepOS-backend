@@ -211,11 +211,14 @@ def test_dm_demand_does_not_expire_after_a_disconnect(db, tagger):
 def test_first_matrix_load_in_a_process_still_shows_demand(db, tagger, monkeypatch):
     """The theme table check commits once per process; inside the demand savepoint that closed
     it, so the first load after a restart lost all demand."""
+    from sqlalchemy.orm import Session
+
     from app.services import org_sales_theme_service as themes
 
     org = _org(db)
     _theme(db, org, "Do I need to be on camera", kind="question")
     D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+    monkeypatch.setattr(db, "commit", lambda: Session.commit(db))  # the fixture's commit only flushes
     monkeypatch.setattr(themes, "_TABLES_ENSURED", False)
     assert [g["label"] for g in mm.list_matrix(db, org.id)["gaps"]] == ["Do I need to be on camera"]
 

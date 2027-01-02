@@ -61,7 +61,7 @@ def _dm_quotes_allowed(db: Session, org_id: uuid.UUID) -> bool:
 
 def demand_themes(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> List[OrgSalesContentTheme]:
     """Validated questions and objections from calls and DMs seen in the demand window, most
-    raised first. For a disconnected org the DM window ends when its DMs were last mined. DM
+    raised first. For a disconnected org the DM window ends at the disconnect. DM
     rows carry their quotes: callers leave those out unless _dm_quotes_allowed."""
     from app.services.dm_sales_signal_service import learning_clock
     from app.services.org_sales_theme_service import _is_validated_row, ensure_org_sales_content_themes_table
