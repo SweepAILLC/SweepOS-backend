@@ -194,15 +194,17 @@ def pick_examples(samples: Sequence[str], limit: int = VOICE_EXAMPLE_LIMIT) -> L
 
 
 def load_voice_samples(db: Session, org_id: uuid.UUID) -> Tuple[List[str], int]:
-    """The org's own human-written DMs, preferring threads that reached a pitch.
+    """The org's own human-written DMs, preferring threads that reached a pitch. Only from the
+    account connected now: threads of one the org switched away from are left out.
 
     Returns (redacted samples, total human-sent DM count). Only outbound text is read; the
     lead's side of the conversation never enters the playbook.
     """
     from app.core.encryption import decrypt_token
-    from app.services.dm_sales_signal_service import still_connected
+    from app.services.dm_sales_signal_service import connected_account
 
-    if not still_connected(db, org_id):
+    account = connected_account(db, org_id)
+    if not account:
         return [], 0  # disconnected: no DM text goes into a rebuilt playbook
     senders = list(HUMAN_SENDERS)
     rows = db.execute(
@@ -214,11 +216,12 @@ def load_voice_samples(db: Session, org_id: uuid.UUID) -> Tuple[List[str], int]:
             where e.org_id = :org and e.direction = 'outbound'
               and e.text_encrypted is not null
               and coalesce(e.sent_by, 'business') = any(:senders)
+              and coalesce(c.ig_account_id, :account) = :account
             order by (c.pitched_at is not null) desc, e.sent_at desc
             limit :lim
             """
         ),
-        {"org": org_id, "senders": senders, "lim": VOICE_SAMPLE_POOL},
+        {"org": org_id, "senders": senders, "account": account, "lim": VOICE_SAMPLE_POOL},
     ).fetchall()
     total = db.execute(
         text(

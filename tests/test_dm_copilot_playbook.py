@@ -447,7 +447,8 @@ def test_meta_deletion_clears_the_built_playbook_and_keeps_the_coachs_edits(db, 
 
 
 @pg
-def test_a_build_that_outlives_the_connection_is_not_stored(db, monkeypatch):
+@pytest.mark.parametrize("has_row", [False, True])
+def test_a_build_that_outlives_the_connection_is_not_stored(db, monkeypatch, has_row):
     from app.api.instagram_dm_webhooks import delete_account_data
     from app.services import llm_client
 
@@ -460,5 +461,35 @@ def test_a_build_that_outlives_the_connection_is_not_stored(db, monkeypatch):
 
     monkeypatch.setattr(llm_client, "llm_available", lambda: True)
     monkeypatch.setattr(llm_client, "chat_json", deleted_meanwhile)
-    assert P.build_playbook(db, org.id) == (None, False)
-    assert P.get_row(db, org.id) is None
+    if has_row:
+        db.add(P.DmCopilotPlaybook(org_id=org.id, playbook={}, overrides={"offer": {"name": "Lean"}}))
+        db.flush()
+    _, rebuilt = P.build_playbook(db, org.id)
+    assert not rebuilt
+    db.expire_all()
+    row = P.get_row(db, org.id)
+    assert (row.playbook, row.overrides) == ({}, {"offer": {"name": "Lean"}}) if has_row else row is None
+
+
+@pg
+def test_an_account_the_org_switched_away_from_is_not_sampled_and_its_deletion_clears_the_playbook(db, monkeypatch):
+    from app.api.instagram_dm_webhooks import delete_account_data, record_disconnect
+    from app.models.instagram_conversation import InstagramConversation
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+    from app.services import llm_client
+
+    monkeypatch.setattr(llm_client, "llm_available", lambda: False)
+    org = _org(db)
+    _seed(db, org)
+    db.query(InstagramConversation).filter_by(org_id=org.id).update({"ig_account_id": IG})
+    row, _ = P.build_playbook(db, org.id)
+    assert row.playbook["voice"]["examples"]
+    record_disconnect(db, org.id, IG)
+    db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).update(
+        {"account_id": "17841400000000997"})
+    db.flush()
+    assert P.load_voice_samples(db, org.id)[0] == []
+    delete_account_data(db, IG)
+    db.expire_all()
+    assert P.get_row(db, org.id).playbook == {}
+    assert db.query(OAuthToken).filter_by(org_id=org.id, provider=OAuthProvider.INSTAGRAM_DM).count() == 1
