@@ -614,6 +614,80 @@ def connected_account(db: Session, org_id: uuid.UUID) -> Optional[str]:
     return str(row[0]) if row[0] else ""
 
 
+# After a disconnect (owner decision 2027-01-01) the org keeps the anonymous learnings already
+# drawn from its DMs: theme and stall point labels with counts, each backed by several threads.
+# No quote, name or message text reaches a model, and no thread is read or mined again. A Meta
+# deletion request removes the learnings too (purge_org).
+
+
+def learning_clock(db: Session, org_id: uuid.UUID, now: Optional[datetime] = None) -> datetime:
+    """The time DM learnings are aged against: now while connected, else when the org last
+    disconnected, so what counted then keeps counting although nothing new can come in (and
+    what had already expired stays expired). Without a recorded disconnect, the last mining."""
+    from sqlalchemy import func
+
+    from app.api.instagram_dm_webhooks import last_disconnect_at
+
+    now = now or datetime.now(timezone.utc)
+    if still_connected(db, org_id):
+        return now
+    last = last_disconnect_at(db, org_id) or (
+        db.query(func.max(InstagramConversationSignal.mined_at))
+        .filter(InstagramConversationSignal.org_id == org_id)
+        .scalar()
+    )
+    if last is None:
+        return now
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return min(last, now)
+
+
+def dm_learnings_still_current(
+    db: Session, org_id: uuid.UUID, theme_keys: List[str], stall_keys: Optional[List[str]] = None,
+    *, as_patterns: bool = False,
+) -> bool:
+    """Just before saving output written from anonymous learnings (no quotes, no connected
+    account): every theme and stall point the prompt carried must still exist. A Meta deletion
+    or forgotten thread during the model call may have removed them. The rows are held FOR SHARE
+    until the caller commits, so a purge waits for the save and then drops it. NOWAIT: when a
+    purge already holds them, fail closed instead of waiting (and never deadlock).
+    `as_patterns`: each must also still have enough threads behind it to be a pattern, for
+    output that presents it as one (a thread marked not a lead may have taken it below)."""
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+
+    from app.services.dm_stall_points import MIN_THREADS_FOR_PATTERN
+
+    min_themes = int(getattr(settings, "ORG_SALES_THEME_MIN_DISTINCT_CLIENTS", 3) or 3) if as_patterns else 0
+    min_stalls = MIN_THREADS_FOR_PATTERN if as_patterns else 0
+    themes = {k for k in theme_keys if k}
+    stalls = {k for k in (stall_keys or []) if k}
+    if not themes and not stalls:
+        return False
+    try:
+        with db.begin_nested():
+            found_stalls = {
+                k for k, n in db.query(OrgDmStallPoint.key, OrgDmStallPoint.reached_count)
+                .filter(OrgDmStallPoint.org_id == org_id, OrgDmStallPoint.key.in_(stalls))
+                .with_for_update(read=True, nowait=True)
+                if int(n or 0) >= min_stalls
+            } if stalls else set()
+            found_themes = {
+                k for k, n in db.query(OrgSalesContentTheme.theme_key, OrgSalesContentTheme.distinct_client_count)
+                .filter(
+                    OrgSalesContentTheme.org_id == org_id,
+                    OrgSalesContentTheme.source == "dm",
+                    OrgSalesContentTheme.theme_key.in_(themes),
+                )
+                .with_for_update(read=True, nowait=True)
+                if int(n or 0) >= min_themes
+            } if themes else set()
+        return themes <= found_themes and stalls <= found_stalls
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning("dm signals: learnings re-check failed org=%s", org_id, exc_info=True)
+        return False
+
+
 def mine_org(db: Session, org_id: uuid.UUID, *, limit: int, now: Optional[datetime] = None) -> Dict[str, int]:
     """Mine up to `limit` due threads of one org. Never raises for one thread's failure."""
     stats = {"mined": 0, "skipped": 0, "failed": 0}
@@ -792,7 +866,8 @@ def purge_org(db: Session, org_id: uuid.UUID) -> None:
 def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
     """Drop stored output that was written from DM text, so no DM wording is served (app or
     MCP) once Instagram is disconnected, the account changes, or Meta asks for deletion: the
-    Content Studio bundle built with DM signals (it regenerates from calls on the next visit)
+    Content Studio bundle built with DM signals (it regenerates on the next visit, from calls and,
+    unless they were deleted too, anonymous DM labels and counts)
     and Matrix Recreate drafts written from DM themes. Caller commits."""
     from app.models.content_studio_generation import ContentStudioGeneration
     from app.models.messaging_angle import MessagingAngle

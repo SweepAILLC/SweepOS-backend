@@ -821,7 +821,11 @@ def list_matrix(
         .group_by(MessagingAngleSource.angle_id.is_(None))
         .all()
     )
+    from app.services.org_sales_theme_service import ensure_org_sales_content_themes_table
+
     try:
+        # Commits the first time in a process, which would close the savepoint below.
+        ensure_org_sales_content_themes_table(db)
         with db.begin_nested():
             demand_by_angle, gaps = demand.demand_and_gaps(db, org_id)
     except Exception:  # noqa: BLE001 - the scored table still loads without demand
@@ -830,7 +834,7 @@ def list_matrix(
     if not channel:
         # Angles with no content yet follow the scored ones: those with demand, and those a
         # person adopted from a gap, which stay listed even when their theme no longer counts
-        # (it aged out, or it came from DMs and Instagram was disconnected).
+        # (it aged out).
         adopted = {
             r[0]
             for r in db.query(MessagingAngleSource.angle_id).filter(
@@ -858,7 +862,8 @@ def list_matrix(
         "demand_note": (
             "Demand: how many DM threads and calls have raised this angle's questions and objections, "
             f"counted over each theme's whole history; only themes raised in the last "
-            f"{demand.DEMAND_WINDOW_DAYS} days count. Gap counts work the same way. Not part of the overall score."
+            f"{demand.DEMAND_WINDOW_DAYS} days count (for DMs, the last {demand.DEMAND_WINDOW_DAYS} days before "
+            "Instagram was disconnected, if it is). Gap counts work the same way. Not part of the overall score."
         ),
         "total_angles": len(rows),
         "tagged_items": int(counts.get(False, 0)),
@@ -1063,23 +1068,22 @@ def recreate_angle(
     examples = _source_texts(db, org_id, sources[:4])[:2]
     prospect_examples: List[str] = []
     dm_quotes: List[str] = []
+    dm_theme_keys: List[str] = []
+    dm_account = None
     if not examples:
         # An angle added from a gap has no posts yet: draft from what prospects ask instead.
         from app.services.dm_sales_signal_service import connected_account
 
-        # DM themes go into the prompt only when the draft could be kept (a known account).
-        prospect_examples, dm_quotes = demand.theme_examples_with_dm_quotes(
-            db, org_id, angle.id, include_dm=bool(connected_account(db, org_id))
+        # DM quotes go into the prompt only when the draft could be kept (a known account);
+        # otherwise a DM theme brings its anonymous label alone.
+        dm_account = connected_account(db, org_id)
+        prospect_examples, dm_quotes, dm_theme_keys = demand.theme_examples(
+            db, org_id, angle.id, dm_quotes=bool(dm_account)
         )
         if not prospect_examples:
             raise ValueError("This angle has no transcripts to build from yet")
     fmt = "Instagram reel" if channel == "organic" else "Meta video ad"
-    uses_dm = any("(dm)" in text.split("\n", 1)[0] for text in prospect_examples)
-    dm_account = None
-    if uses_dm:
-        from app.services.dm_sales_signal_service import connected_account
-
-        dm_account = connected_account(db, org_id)
+    uses_dm = bool(dm_theme_keys)
     parsed = chat_json(
         SWEEPBOT_SYSTEM,
         build_recreate_prompt(angle, examples, fmt)
@@ -1110,9 +1114,13 @@ def recreate_angle(
         "created_by_user_id": str(user_id) if user_id else None,
     }
     if uses_dm:
-        from app.services.dm_sales_signal_service import dm_output_still_allowed
+        from app.services.dm_sales_signal_service import dm_learnings_still_current, dm_output_still_allowed
 
-        if not dm_output_still_allowed(db, org_id, dm_account, dm_quotes):
+        if dm_account:
+            keep = dm_output_still_allowed(db, org_id, dm_account, dm_quotes)
+        else:
+            keep = dm_learnings_still_current(db, org_id, dm_theme_keys)
+        if not keep:
             raise ValueError("Instagram DMs changed while drafting (disconnected, or a message was withdrawn). Try again.")
     angle.last_draft = draft
     db.commit()

@@ -38,6 +38,7 @@ NATIVE_ENUMS = [
         "no_show", "ENGAGED", "NO_SHOW", "no_close", "NO_CLOSE",
     ]),
     ("userrole", "users", "role", ["OWNER", "ADMIN", "member"]),
+    ("treasurytransactionstatus", "stripe_treasury_transactions", "status", ["open", "posted", "void"]),
 ]
 
 # Native enums create_all does make, but with the Python member names (UPPERCASE) as labels;

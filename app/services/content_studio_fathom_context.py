@@ -122,17 +122,24 @@ DM_STALL_POINTS_MAX = 5
 SALES_CALL_QUESTIONS_MAX = 10
 
 
-def _dm_themes_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
+def _dm_themes_payload(db: Session, org_id: uuid.UUID, *, quotes: bool) -> List[Dict[str, Any]]:
     """Validated questions and objections mined from the org's own Instagram DM threads, with
     two redacted sample quotes each. `threads` is how many lead threads raised it (a DM theme
-    counts each thread once). Callers check the Instagram connection first."""
+    counts each thread once). `quotes=False` (Instagram disconnected) leaves every quote out."""
     try:
         ensure_org_sales_content_themes_table(db)
     except Exception as e:
         logger.debug("content_studio dm_themes table: %s", e)
         return []
+    try:
+        with db.begin_nested():  # a failure rolls back this savepoint, not the caller's work
+            themes = list_validated_themes_payload(db, org_id, detail=True, sources=("dm",))
+    except Exception:
+        # A DM read failure must not take call-only Content Studio and MCP down with it.
+        logger.exception("content_studio: DM theme read failed org=%s", org_id)
+        return []
     out: List[Dict[str, Any]] = []
-    for t in list_validated_themes_payload(db, org_id, detail=True, sources=("dm",)):
+    for t in themes:
         kind = t.get("kind")
         if kind not in ("question", "objection"):
             continue
@@ -144,19 +151,23 @@ def _dm_themes_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
                 "threads": int(t.get("distinct_client_count") or 0),
                 # Prospect-written (already redacted at write): stripped of control characters
                 # and capped before it reaches any prompt.
-                "sample_quotes": [sanitize_llm_text(str(q), 280) for q in (t.get("sample_quotes") or [])[:2] if q],
+                "sample_quotes": [
+                    sanitize_llm_text(str(q), 280) for q in (t.get("sample_quotes") or [])[:2] if q
+                ] if quotes else [],
             }
         )
     return out[:DM_THEMES_MAX]
 
 
-def _dm_stall_points_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, Any]]:
-    """The org's own DM stall points with enough threads behind them to be a pattern."""
+def _dm_stall_points_payload(db: Session, org_id: uuid.UUID, *, descriptions: bool) -> List[Dict[str, Any]]:
+    """The org's own DM stall points with enough threads behind them to be a pattern.
+    `descriptions=False` (Instagram disconnected) leaves out the description, which may
+    paraphrase one thread."""
     from app.services.dm_stall_points import list_points_payload
 
     try:
         with db.begin_nested():  # a failure rolls back this savepoint, not the caller's work
-            points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2)
+            points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2, patterns_only=True)
     except Exception as e:
         from sqlalchemy.exc import ProgrammingError
 
@@ -172,7 +183,7 @@ def _dm_stall_points_payload(db: Session, org_id: uuid.UUID) -> List[Dict[str, A
             {
                 "key": p.get("key"),
                 "label": p.get("label") or "",
-                "description": p.get("description") or "",
+                "description": (p.get("description") or "") if descriptions else "",
                 "reached_count": p.get("reached_count") or 0,
                 "stalled_count": p.get("stalled_count") or 0,
                 "revived_count": p.get("revived_count") or 0,
@@ -195,8 +206,8 @@ def _sales_call_questions_payload(db: Session, org_id: uuid.UUID) -> List[Dict[s
 
 
 def _dm_data_allowed(db: Session, org_id: uuid.UUID) -> bool:
-    """DM-derived themes feed prompts only while the org is connected to Instagram: the privacy
-    policy promises that disconnecting stops every use of DM content by an AI."""
+    """DM quotes and descriptions feed prompts only while the org is connected to Instagram.
+    After a disconnect only anonymous learnings (labels and counts) do."""
     from app.services.dm_sales_signal_service import still_connected
 
     try:
@@ -379,20 +390,17 @@ def collect_fathom_sales_signals(db: Session, org_id: uuid.UUID) -> Dict[str, An
     won_deal_objection_handling = _won_deal_objection_handling_payload(db, org_id)
     client_faq_themes = _client_faq_themes_payload(db, org_id)
     sales_call_questions = _sales_call_questions_payload(db, org_id)
-    dm_themes: List[Dict[str, Any]] = []
-    dm_stall_points: List[Dict[str, Any]] = []
     dm_account: Optional[str] = None
     if _dm_data_allowed(db, org_id):
         from app.services.dm_sales_signal_service import connected_account
 
         # Output built from DM data is saved only if this account is still connected then;
-        # a token with no account id gets no DM data (its output could never be kept).
+        # a token with no account id gets no DM quotes (output with them could never be kept).
         dm_account = connected_account(db, org_id) or None
-        if dm_account:
-            dm_themes = _dm_themes_payload(db, org_id)
-            dm_stall_points = _dm_stall_points_payload(db, org_id)
-        if not (dm_themes or dm_stall_points):
-            dm_account = None
+    dm_themes = _dm_themes_payload(db, org_id, quotes=bool(dm_account))
+    dm_stall_points = _dm_stall_points_payload(db, org_id, descriptions=bool(dm_account))
+    if not (dm_themes or dm_stall_points):
+        dm_account = None
     has_call_signals = bool(
         themes or insights or summaries or active_insights
         or won_deal_objection_handling or client_faq_themes

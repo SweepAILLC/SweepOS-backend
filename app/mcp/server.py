@@ -1421,8 +1421,8 @@ def _dm_source_guard(source: str, auth_ctx: Optional[dict]) -> str:
 
 
 def _dm_data_allowed(db: Session, org_id: uuid.UUID) -> bool:
-    """DM-derived data (themes with quotes, stall points) is served only while the org is
-    still connected to Instagram: disconnecting stops every use of DM content by an AI."""
+    """DM quotes and descriptions are served only while the org is still connected to
+    Instagram. After a disconnect an AI gets anonymous learnings only (labels and counts)."""
     from app.services.dm_sales_signal_service import still_connected
 
     return still_connected(db, org_id)
@@ -1552,10 +1552,6 @@ def _run_tool(
         return _text_result(_page_sales_signals(get_org_sales_signals_for_mcp(db, org_id), args))
     if name == "list_org_sales_themes":
         source = _dm_source_guard(str(args.get("source") or "calls"), auth_ctx)
-        if source != "calls" and not _dm_data_allowed(db, org_id):
-            # Owner decision 2026-12-21: calls and DMs share one themes report, so a
-            # disconnected org asking for DM themes gets its call themes instead of nothing.
-            source = "calls"
         return _text_result(
             list_org_sales_themes_for_mcp(
                 db,
@@ -1569,9 +1565,14 @@ def _run_tool(
     if name == "get_dm_stall_points":
         from app.services.dm_stall_points import list_points_payload
 
-        if not _dm_data_allowed(db, org_id):
-            return _text_result({"stall_points": [], "note": "Instagram is disconnected."})
-        return _text_result({"stall_points": list_points_payload(db, org_id, limit=int(args.get("limit") or 20))})
+        allowed = _dm_data_allowed(db, org_id)
+        points = list_points_payload(db, org_id, limit=int(args.get("limit") or 20), patterns_only=not allowed)
+        if not allowed:
+            return _text_result({
+                "stall_points": [{**p, "description": None} for p in points if p.get("enough_data")],
+                "note": "Instagram is disconnected: anonymous patterns from before, no longer updated.",
+            })
+        return _text_result({"stall_points": points})
     if name == "get_org_intelligence_profile":
         from app.services.marketing_intel_bundle import compact_sales_signals
 

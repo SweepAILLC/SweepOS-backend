@@ -11,8 +11,8 @@ source_type="theme" (source_id = the theme row). From them:
   person can add as a new, unscored angle.
 
 Tagging never creates angles: a theme that fits none is a gap, not a new angle. DM themes
-take part only while the org is connected to Instagram (the privacy policy promise: after a
-disconnect no DM content reaches a model), and their text is sanitised before the prompt.
+bring their quotes only while the org is connected to Instagram; after a disconnect only their
+anonymous labels and counts take part. All theme text is sanitised before the prompt.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -51,16 +52,18 @@ def _channel(theme: OrgSalesContentTheme) -> str:
     return "dm" if theme.source == "dm" else "calls"
 
 
-def _dm_allowed(db: Session, org_id: uuid.UUID) -> bool:
-    """DM themes only while an Instagram account with a known id is connected."""
+def _dm_quotes_allowed(db: Session, org_id: uuid.UUID) -> bool:
+    """DM quotes only while an Instagram account with a known id is connected."""
     from app.services.dm_sales_signal_service import connected_account
 
     return bool(connected_account(db, org_id))
 
 
 def demand_themes(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None) -> List[OrgSalesContentTheme]:
-    """Validated questions and objections from calls (and DMs while Instagram is connected)
-    seen in the demand window, most raised first. One query."""
+    """Validated questions and objections from calls and DMs seen in the demand window, most
+    raised first. For a disconnected org the DM window ends at the disconnect. DM
+    rows carry their quotes: callers leave those out unless _dm_quotes_allowed."""
+    from app.services.dm_sales_signal_service import learning_clock
     from app.services.org_sales_theme_service import _is_validated_row, ensure_org_sales_content_themes_table
 
     ensure_org_sales_content_themes_table(db)
@@ -68,20 +71,33 @@ def demand_themes(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = N
     lookback = int(getattr(settings, "ORG_SALES_THEME_LOOKBACK_DAYS", 120) or 120)
     validated_cutoff = now - timedelta(days=lookback)
     window = now - timedelta(days=DEMAND_WINDOW_DAYS)
-    sources = list(CALL_SOURCES) + (["dm"] if _dm_allowed(db, org_id) else [])
+    dm_now = learning_clock(db, org_id, now)
+    dm_validated_cutoff = dm_now - timedelta(days=lookback)
+    dm_window = dm_now - timedelta(days=DEMAND_WINDOW_DAYS)
     rows = (
         db.query(OrgSalesContentTheme)
         .filter(
             OrgSalesContentTheme.org_id == org_id,
-            OrgSalesContentTheme.source.in_(sources),
             OrgSalesContentTheme.kind.in_(DEMAND_KINDS),
-            OrgSalesContentTheme.last_seen_at >= window,
+            or_(
+                and_(OrgSalesContentTheme.source.in_(CALL_SOURCES), OrgSalesContentTheme.last_seen_at >= window),
+                and_(OrgSalesContentTheme.source == "dm", OrgSalesContentTheme.last_seen_at >= dm_window),
+            ),
         )
         .order_by(OrgSalesContentTheme.distinct_client_count.desc(), OrgSalesContentTheme.occurrence_count.desc())
         .limit(MAX_DEMAND_THEMES * 2)
         .all()
     )
-    return [r for r in rows if _is_validated_row(r, validated_cutoff)][:MAX_DEMAND_THEMES]
+    return [
+        r for r in rows if _is_validated_row(r, dm_validated_cutoff if r.source == "dm" else validated_cutoff)
+    ][:MAX_DEMAND_THEMES]
+
+
+def _quotes(theme: OrgSalesContentTheme, dm_quotes: bool) -> List[str]:
+    """The theme's sample quotes, or none for a DM theme when `dm_quotes` is off."""
+    if theme.source == "dm" and not dm_quotes:
+        return []
+    return [str(q) for q in (theme.sample_quotes or []) if q]
 
 
 def _theme_hash(theme: OrgSalesContentTheme) -> str:
@@ -101,14 +117,14 @@ def _tag_hash(theme: OrgSalesContentTheme, matched: bool, angle_set: str) -> str
     return hashlib.sha256(f"{_theme_hash(theme)}|{angle_set}".encode()).hexdigest()
 
 
-def _theme_line(i: int, theme: OrgSalesContentTheme) -> str:
-    quotes = [sanitize_llm_text(str(q), 160) for q in (theme.sample_quotes or [])[:1] if q]
+def _theme_line(i: int, theme: OrgSalesContentTheme, dm_quotes: bool) -> str:
+    quotes = [sanitize_llm_text(q, 160) for q in _quotes(theme, dm_quotes)[:1]]
     sample = f' | e.g. "{quotes[0]}"' if quotes else ""
     return f"{i}. [{theme.kind}] {sanitize_llm_text(theme.label or theme.theme_key, 160)}{sample}"
 
 
-def build_theme_tag_prompt(themes: List[OrgSalesContentTheme], angle_lines: str) -> str:
-    lines = "\n".join(_theme_line(i, t) for i, t in enumerate(themes, start=1))
+def build_theme_tag_prompt(themes: List[OrgSalesContentTheme], angle_lines: str, *, dm_quotes: bool) -> str:
+    lines = "\n".join(_theme_line(i, t, dm_quotes) for i, t in enumerate(themes, start=1))
     return (
         f"# version: {THEME_TAG_PROMPT_VERSION}\n"
         "Match each prospect THEME (a question or objection prospects raise in sales calls or DMs) "
@@ -211,7 +227,7 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
     try:
         parsed = chat_json(
             SWEEPBOT_SYSTEM,
-            build_theme_tag_prompt(batch, angle_lines),
+            build_theme_tag_prompt(batch, angle_lines, dm_quotes=_dm_quotes_allowed(db, org_id)),
             temperature=0.1,
             timeout=60.0,
             org_id=org_id,
@@ -248,21 +264,14 @@ def tag_themes(db: Session, org_id: uuid.UUID, angles: List[MessagingAngle], *, 
     return stats
 
 
-def _sample_quote(theme: OrgSalesContentTheme) -> Optional[str]:
-    for q in theme.sample_quotes or []:
-        if q:
-            return str(q)[:280]
-    return None
-
-
-def theme_out(theme: OrgSalesContentTheme) -> Dict[str, Any]:
+def theme_out(theme: OrgSalesContentTheme, *, dm_quotes: bool) -> Dict[str, Any]:
     return {
         "theme_id": str(theme.id),
         "label": theme.label or theme.theme_key,
         "kind": theme.kind,
         "channel": _channel(theme),
         "count": int(theme.distinct_client_count or 0) if theme.source != "sales_call" else int(theme.occurrence_count or 0),
-        "sample_quote": _sample_quote(theme),
+        "sample_quote": next((q[:280] for q in _quotes(theme, dm_quotes)), None),
     }
 
 
@@ -277,6 +286,7 @@ def demand_and_gaps(db: Session, org_id: uuid.UUID) -> Tuple[Dict[uuid.UUID, Dic
     if not themes:
         return {}, []
     rows = _theme_rows(db, org_id)
+    dm_quotes = _dm_quotes_allowed(db, org_id)
     ids: Dict[uuid.UUID, Dict[str, set]] = {}
     unattributed: Dict[uuid.UUID, int] = {}
     n_themes: Dict[uuid.UUID, int] = {}
@@ -286,7 +296,7 @@ def demand_and_gaps(db: Session, org_id: uuid.UUID) -> Tuple[Dict[uuid.UUID, Dic
         if row is None:
             continue  # not tagged yet: neither demand nor a gap until the next refresh
         if row.angle_id is None:
-            gaps.append(theme_out(theme))
+            gaps.append(theme_out(theme, dm_quotes=dm_quotes))
             continue
         bucket = ids.setdefault(row.angle_id, {"dm": set(), "calls": set()})
         n_themes[row.angle_id] = n_themes.get(row.angle_id, 0) + 1
@@ -307,8 +317,9 @@ def demand_and_gaps(db: Session, org_id: uuid.UUID) -> Tuple[Dict[uuid.UUID, Dic
 def angle_themes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[Dict[str, Any]]:
     """The demand themes tagged to one angle, for its detail view."""
     themes = {t.id: t for t in demand_themes(db, org_id)}
+    dm_quotes = _dm_quotes_allowed(db, org_id)
     out = [
-        theme_out(themes[s.source_id])
+        theme_out(themes[s.source_id], dm_quotes=dm_quotes)
         for s in db.query(MessagingAngleSource).filter(
             MessagingAngleSource.org_id == org_id,
             MessagingAngleSource.source_type == SOURCE_THEME,
@@ -320,34 +331,31 @@ def angle_themes(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID) -> List[Di
     return out
 
 
-def theme_examples(db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, include_dm: bool = True) -> List[str]:
-    """Prospect language behind an angle, for Recreate when the angle has no posts yet."""
-    return theme_examples_with_dm_quotes(db, org_id, angle_id, include_dm=include_dm)[0]
-
-
-def theme_examples_with_dm_quotes(
-    db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, include_dm: bool = True
-) -> Tuple[List[str], List[str]]:
-    """theme_examples, plus the DM quotes those examples carry, read from the same rows: the
-    Recreate save checks exactly these are still current (none withdrawn during the call)."""
+def theme_examples(
+    db: Session, org_id: uuid.UUID, angle_id: uuid.UUID, *, dm_quotes: bool
+) -> Tuple[List[str], List[str], List[str]]:
+    """Prospect language behind an angle, for Recreate when the angle has no posts yet, plus the
+    DM quotes and DM theme keys those examples carry, read from the same rows: the Recreate save
+    checks exactly these are still current (none withdrawn during the call)."""
     themes = {t.id: t for t in demand_themes(db, org_id)}
-    out: List[Tuple[str, List[str]]] = []
+    out: List[Tuple[str, List[str], Optional[str]]] = []
     for s in db.query(MessagingAngleSource).filter(
         MessagingAngleSource.org_id == org_id,
         MessagingAngleSource.source_type == SOURCE_THEME,
         MessagingAngleSource.angle_id == angle_id,
     ):
         theme = themes.get(s.source_id)
-        if theme is None or (theme.source == "dm" and not include_dm):
+        if theme is None:
             continue
-        quotes = [sanitize_llm_text(str(q), 280) for q in (theme.sample_quotes or [])[:3] if q]
+        quotes = [sanitize_llm_text(q, 280) for q in _quotes(theme, dm_quotes)[:3]]
         text = (
             f"Prospect {theme.kind} ({_channel(theme)}): {sanitize_llm_text(theme.label or '', 160)}\n"
             + "\n".join(f"- {q}" for q in quotes)
         )
-        out.append((text, quotes if theme.source == "dm" else []))
+        is_dm = theme.source == "dm"
+        out.append((text, quotes if is_dm else [], theme.theme_key if is_dm else None))
     out = out[:3]
-    return [t for t, _ in out], [q for _, qs in out for q in qs]
+    return [t for t, _, _ in out], [q for _, qs, _ in out for q in qs], [k for _, _, k in out if k]
 
 
 class GapAlreadyAdded(LookupError):

@@ -62,3 +62,58 @@ def test_disconnect_during_a_dm_bundle_save_still_removes_it():
             own_rows.query(Organization).filter_by(id=org_id).delete()
             own_rows.commit()
         engine.dispose()
+
+
+@pg
+def test_meta_deletion_during_a_disconnected_save_still_removes_it():
+    """No token to lock once disconnected: the save holds the learnings themselves instead."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models.content_studio_generation import ContentStudioGeneration
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+    from app.models.organization import Organization
+    from app.services.dm_sales_signal_service import dm_learnings_still_current, purge_org
+
+    engine = create_engine(PG_URL)
+    org_id, now = uuid.uuid4(), datetime.now(timezone.utc)
+    with Session(engine) as setup:
+        setup.add(Organization(id=org_id, name=f"race-{org_id.hex[:6]}", timezone="UTC"))
+        setup.flush()
+        setup.add(OrgSalesContentTheme(
+            org_id=org_id, theme_key="k", source="dm", kind="question", label="L", occurrence_count=3,
+            distinct_client_count=3, closed_won_count=0, contributing_client_ids=[], sample_quotes=[],
+            first_seen_at=now, last_seen_at=now))
+        setup.commit()
+    saver, purger = Session(engine), Session(engine)
+    try:
+        assert dm_learnings_still_current(saver, org_id, ["k"])
+        saver.add(ContentStudioGeneration(org_id=org_id, batch_id=uuid.uuid4(),
+                                          ideas_json={"version": 12, "dm_grounded": True, "stages": []}))
+        saver.flush()
+
+        def purge():
+            purge_org(purger, org_id)
+            purger.commit()
+
+        t = threading.Thread(target=purge)
+        t.start()
+        time.sleep(0.5)
+        assert t.is_alive()  # waiting on the saver's lock
+        saver.commit()
+        t.join(timeout=10)
+        assert not t.is_alive()
+        with Session(engine) as check:
+            assert check.query(ContentStudioGeneration).filter_by(org_id=org_id).count() == 0
+        assert not dm_learnings_still_current(saver, org_id, ["k"])
+    finally:
+        saver.close()
+        purger.close()
+        with Session(engine) as own_rows:
+            own_rows.query(ContentStudioGeneration).filter_by(org_id=org_id).delete()
+            own_rows.query(OrgSalesContentTheme).filter_by(org_id=org_id).delete()
+            own_rows.query(Organization).filter_by(id=org_id).delete()
+            own_rows.commit()
+        engine.dispose()

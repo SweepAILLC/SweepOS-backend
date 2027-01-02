@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlalchemy.orm import Session
 
 from app.db.runtime_schema import ensure_columns, ensure_index
@@ -432,14 +432,27 @@ def list_validated_themes_payload(
 
     `detail=True` adds kind, closed_won_count and first/last seen dates for the Sales Dashboard.
     LLM prompt callers leave it off so their prompts do not grow.
+
+    While Instagram is disconnected, DM themes carry no quotes: only labels and counts stay in
+    use until the org reconnects.
     """
     ensure_org_sales_content_themes_table(db)
     days = int(getattr(settings, "ORG_SALES_THEME_LOOKBACK_DAYS", 120) or 120)
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    dm_cutoff = cutoff
+    dm_quotes = False
+    if "dm" in sources:
+        from app.services.dm_sales_signal_service import learning_clock, still_connected
+
+        dm_quotes = still_connected(db, org_id)
+        dm_cutoff = learning_clock(db, org_id) - timedelta(days=days)  # a disconnect freezes DM themes
     filters = [
         OrgSalesContentTheme.org_id == org_id,
         OrgSalesContentTheme.source.in_(list(sources) or ["check_in"]),
-        OrgSalesContentTheme.last_seen_at >= cutoff,
+        or_(
+            OrgSalesContentTheme.last_seen_at >= cutoff,
+            and_(OrgSalesContentTheme.source == "dm", OrgSalesContentTheme.last_seen_at >= dm_cutoff),
+        ),
     ]
     if kind:
         filters.append(OrgSalesContentTheme.kind == kind)
@@ -452,14 +465,14 @@ def list_validated_themes_payload(
     )
     out: List[Dict[str, Any]] = []
     for r in rows:
-        if not _is_validated_row(r, cutoff):
+        if not _is_validated_row(r, dm_cutoff if r.source == "dm" else cutoff):
             continue
         item: Dict[str, Any] = {
             "theme_key": r.theme_key,
             "label": r.label or "",
             "distinct_client_count": r.distinct_client_count,
             "occurrence_count": r.occurrence_count,
-            "sample_quotes": (r.sample_quotes or [])[:5],
+            "sample_quotes": (r.sample_quotes or [])[:5] if r.source != "dm" or dm_quotes else [],
         }
         if tuple(sources) != ("check_in",):
             # Only when DM themes may be mixed in; default shape unchanged. With both pools the

@@ -237,16 +237,25 @@ def _regenerate_bundle_outside_session(
                 return
             bundle = default_bundle_placeholder(fingerprint)
         if bundle.get("dm_grounded"):
-            from app.services.dm_sales_signal_service import dm_output_still_allowed
+            from app.services.dm_sales_signal_service import dm_learnings_still_current, dm_output_still_allowed
 
             dm_quotes = [
                 q for t in (signals.get("dm_themes") or []) if isinstance(t, dict)
                 for q in (t.get("sample_quotes") or [])
             ]
-            if not dm_output_still_allowed(db2, org_id, signals.get("dm_account"), dm_quotes):
+            if signals.get("dm_account") or dm_quotes:
+                keep = dm_output_still_allowed(db2, org_id, signals.get("dm_account"), dm_quotes)
+            else:  # anonymous learnings only (Instagram disconnected)
+                keep = dm_learnings_still_current(
+                    db2, org_id,
+                    [t.get("theme_key") for t in (signals.get("dm_themes") or []) if isinstance(t, dict)],
+                    [p.get("key") for p in (signals.get("dm_stall_points") or []) if isinstance(p, dict)],
+                    as_patterns=True,
+                )
+            if not keep:
                 # Instagram was disconnected or switched, or a quoted thread was forgotten,
                 # during the model call: drop this draft; the next visit regenerates.
-                logger.info("content studio: dropped DM-grounded bundle after disconnect org=%s", org_id)
+                logger.info("content studio: dropped DM-grounded bundle, its DM data changed org=%s", org_id)
                 return
         bid = uuid.UUID(str(bundle["batch_id"]))
         css.upsert_generation(db2, org_id, urow.id if urow else user_id, bid, bundle)

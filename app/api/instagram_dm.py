@@ -693,10 +693,17 @@ def get_dm_stall_points(
     current_user: User = Depends(get_current_user),
 ):
     """Where the org's DM conversations go quiet, learned from its own threads. Each thread
-    counts once, at its most recent stall point."""
+    counts once, at its most recent stall point. While Instagram is disconnected only real
+    patterns are listed, without the description (it may paraphrase one thread)."""
+    from app.services.dm_sales_signal_service import still_connected
     from app.services.dm_stall_points import list_points_payload
 
-    return {"stall_points": list_points_payload(db, _org_id(current_user), limit=limit)}
+    org_id = _org_id(current_user)
+    connected = still_connected(db, org_id)
+    points = list_points_payload(db, org_id, limit=limit, patterns_only=not connected)
+    if not connected:
+        points = [{**p, "description": None} for p in points]
+    return {"stall_points": points}
 
 
 @router.delete("/disconnect")
