@@ -56,7 +56,7 @@ def _org_with_calls(db, calls):
                 completed=completed, no_show=no_show, cancelled=False,
             )
         )
-    db.flush()
+    db.commit()  # the endpoint may roll back after a failed query; keep these rows (still undone at the end)
     return org, user
 
 
