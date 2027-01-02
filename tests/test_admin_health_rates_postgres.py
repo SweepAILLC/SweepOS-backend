@@ -75,9 +75,10 @@ def _client(db, user):
 
 def test_health_rates_match_the_shared_engine(db):
     from app.api import admin
+    from app.models.client_checkin import ClientCheckIn
 
     now = datetime.now(timezone.utc)
-    _, user = _org_with_calls(db, [
+    org, user = _org_with_calls(db, [
         (now - timedelta(days=3), True, False),
         (now - timedelta(days=4), True, False),
         (now - timedelta(days=5), False, True),
@@ -88,6 +89,9 @@ def test_health_rates_match_the_shared_engine(db):
     assert r.status_code == 200, r.text
     body = r.json()
 
+    # No query in the endpoint may fail: its handlers roll back and report zero, which would
+    # also drop the calls added above.
+    assert db.query(ClientCheckIn).filter(ClientCheckIn.org_id == org.id).count() == 3
     (expected,) = admin._platform_sales_call_rates(db, [(now - timedelta(days=30), now)], now)
     assert expected["sales_calls_booked"] >= 4
     assert body["show_up_rate_last_30d_pct"] == expected["show_up_rate_pct"]

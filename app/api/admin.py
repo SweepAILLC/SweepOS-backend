@@ -20,7 +20,7 @@ from app.models.funnel import Funnel, FunnelStep
 from app.models.event import Event
 from app.models.stripe_payment import StripePayment
 from app.models.stripe_subscription import StripeSubscription
-from app.models.stripe_treasury_transaction import StripeTreasuryTransaction, TreasuryTransactionStatus
+from app.models.stripe_treasury_transaction import StripeTreasuryTransaction
 from app.models.oauth_token import OAuthToken, OAuthProvider
 from app.models.client import LifecycleState
 from app.schemas.organization import (
@@ -103,6 +103,10 @@ from app.core.config import settings
 from app.core.rate_limit import rate_limit, check_sliding_window
 import uuid
 from datetime import date, datetime, timedelta, timezone
+
+# The column is a Postgres enum with lowercase labels, but the model binds the member name
+# ("POSTED"), which Postgres rejects. Same cast as app/api/stripe.py.
+_TREASURY_POSTED = "stripe_treasury_transactions.status = 'posted'::treasurytransactionstatus"
 
 router = APIRouter()
 
@@ -284,7 +288,7 @@ def _org_cash_usd_window(
     if uses_treasury:
         tsum = db.query(func.coalesce(func.sum(StripeTreasuryTransaction.amount), 0)).filter(
             StripeTreasuryTransaction.org_id == org_id,
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
             StripeTreasuryTransaction.posted_at >= effective_start,
             StripeTreasuryTransaction.posted_at < ce,
@@ -311,7 +315,7 @@ def _org_cash_total_since_onboarding(
     if uses_treasury:
         tsum = db.query(func.coalesce(func.sum(StripeTreasuryTransaction.amount), 0)).filter(
             StripeTreasuryTransaction.org_id == org_id,
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
             StripeTreasuryTransaction.posted_at >= org_created_naive,
             StripeTreasuryTransaction.posted_at <= now_naive,
@@ -336,7 +340,7 @@ def _org_cash_all_time(
     if uses_treasury:
         tsum = db.query(func.coalesce(func.sum(StripeTreasuryTransaction.amount), 0)).filter(
             StripeTreasuryTransaction.org_id == org_id,
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
             StripeTreasuryTransaction.posted_at <= now_naive,
         ).scalar()
@@ -934,7 +938,7 @@ def get_global_health(
     treasury_30 = 0.0
     try:
         tsum = db.query(func.sum(StripeTreasuryTransaction.amount)).filter(
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
             StripeTreasuryTransaction.posted_at >= thirty_days_ago,
             StripeTreasuryTransaction.posted_at <= now,
@@ -948,7 +952,7 @@ def get_global_health(
     treasury_all_time_usd = 0.0
     try:
         tsum_all = db.query(func.coalesce(func.sum(StripeTreasuryTransaction.amount), 0)).filter(
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
         ).scalar()
         treasury_all_time_usd = float(tsum_all or 0) / 100.0
@@ -1426,7 +1430,7 @@ def get_organization_dashboard(
     if treasury_count:
         last_30_days_revenue = db.query(func.sum(StripeTreasuryTransaction.amount)).filter(
             StripeTreasuryTransaction.org_id == org_id,
-            StripeTreasuryTransaction.status == TreasuryTransactionStatus.POSTED,
+            text(_TREASURY_POSTED),
             StripeTreasuryTransaction.amount > 0,
             StripeTreasuryTransaction.posted_at >= thirty_days_ago,
             StripeTreasuryTransaction.posted_at <= datetime.utcnow()
