@@ -148,9 +148,9 @@ def _set(client: Client, links: dict, credit: list) -> None:
     flag_modified(client, "meta")
 
 
-def is_linked_by_hand(client: Client) -> bool:
-    """A person put a conversation on this card, so the card did not come from the chat."""
-    return bool(_links(client))
+def hand_linked_threads(client: Client) -> set:
+    """Ids of the conversations a person put on this card."""
+    return set(_links(client))
 
 
 def _text(user_id: Optional[uuid.UUID]) -> Optional[str]:

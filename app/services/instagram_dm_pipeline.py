@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models.client import Client, LifecycleState
+from app.models.client import MERGED_META, Client, LifecycleState
 from app.models.instagram_conversation import InstagramConversation
 
 logger = logging.getLogger(__name__)
@@ -208,16 +208,22 @@ _LEAD_STATES = {
 }
 
 
-def _card_history(
+def card_kept_reason(
     db: Session, org_id: uuid.UUID, client: Client, conv: InstagramConversation
 ) -> Optional[str]:
-    """Why the card must not be deleted, or None when it is a bare lead card."""
+    """Why the card stays on the Pipeline when Lead is turned off for conv, or None when it goes.
+
+    One rule: a card goes only when it exists just because of this chat. It stays when a person
+    linked a conversation to it or combined it with another card, when another conversation is
+    still on it, and when it holds anything the chat did not put there. Renaming a card the chat
+    made does not change that it is only this chat's lead."""
     from app.models.client_checkin import ClientCheckIn
     from app.models.fathom_call_record import FathomCallRecord
     from app.models.manual_payment import ManualPayment
     from app.models.stripe_payment import StripePayment
+    from app.models.sales_call_form import SalesCallForm
     from app.models.whop_payment import WhopPayment
-    from app.services.instagram_dm_link import is_linked_by_hand
+    from app.services.instagram_dm_link import hand_linked_threads
 
     state = getattr(client.lifecycle_state, "value", client.lifecycle_state)
     if state not in _LEAD_STATES:
@@ -231,37 +237,67 @@ def _card_history(
         FathomCallRecord.org_id == org_id, FathomCallRecord.client_id == client.id
     ).first():
         return "they have recorded calls"
-    if is_linked_by_hand(client):
-        return "it was linked by hand"
-    # Not made from the chat alone: a form, a booking, an import or a person filled it in.
+    if db.query(SalesCallForm.id).filter(SalesCallForm.org_id == org_id, SalesCallForm.client_id == client.id).first():
+        return "they have a Close Survey"
     meta = client.meta if isinstance(client.meta, dict) else {}
+    mark = meta.get(CHAT_CARD_META)
+    # Taking this chat off the card it made and putting it back is not a link to someone else's card.
+    if hand_linked_threads(client) - ({str(conv.id)} if mark == str(conv.id) else set()):
+        return "it was linked by hand"
+    if meta.get(MERGED_META):
+        return "it was combined with another card"
+    if (
+        db.query(InstagramConversation.id)
+        .filter(
+            InstagramConversation.org_id == org_id,
+            InstagramConversation.client_id == client.id,
+            InstagramConversation.id != conv.id,
+        )
+        .first()
+    ):
+        return "another conversation is on it"
+    # Not made from the chat alone: a form, a booking, an import or a person filled it in.
     if client.source_funnel_id or client.opted_in_at or meta.get("prospect") or meta.get("ghl_contact_id"):
         return "they came in through a form"
     if client.get_all_emails_normalized() or (client.phone or "").strip():
         return "it has their contact details"
-    # A card made from the chat is named after the handle. Any other name was typed by a person.
+    # Cards from before the mark existed are recognized by their name, which was the handle: any
+    # other name there may mean a person made the card.
     made_names = {"instagram lead", _handle(client.instagram), _handle(conv.participant_username)}
+    named_by_hand = _handle(client.first_name) not in made_names or (client.last_name or "").strip()
     if (
-        _handle(client.first_name) not in made_names
-        or (client.last_name or "").strip()
+        (not mark and named_by_hand)
         or (client.notes or "").strip()
         or client.offer_enrollment
         or client.dialed_at
+        or client.stripe_customer_id
         or client.lead_priority_override
+        or client.estimated_mrr
+        or client.program_start_date
     ):
         return "someone added details to it"
     return None
 
 
-def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lead: bool) -> LeadChange:
-    """Turn the lead toggle on or off. Off removes the thread's pipeline card, unless the
-    card holds more than the chat (a client, payments, calls, contact details, a form, a
-    link made by hand); then it is only unlinked."""
+def set_lead(
+    db: Session,
+    org_id: uuid.UUID,
+    conv: InstagramConversation,
+    is_lead: bool,
+    allow_card_removal: bool = True,
+) -> LeadChange:
+    """Turn the lead toggle on or off. Off removes the thread's pipeline card when the card is
+    only this chat's lead; any other card stays and is only unlinked (card_kept_reason).
+    Without allow_card_removal it raises LinkError instead of deleting a card."""
     from app.services.client_delete_service import purge_client_dependencies
-    from app.services.instagram_dm_link import lock_cards, undo_link
+    from app.services.instagram_dm_link import LinkError, lock_cards, undo_link
 
     change = LeadChange()
     cards = {} if is_lead else lock_cards(db, org_id, conv)
+    client = cards.get(conv.client_id) if conv.client_id else None
+    reason = card_kept_reason(db, org_id, client, conv) if client is not None else None
+    if client is not None and not reason and not allow_card_removal:
+        raise LinkError(409, "Their Pipeline card changed in the meantime. Nothing was changed. Try again.")
     conv.is_lead = bool(is_lead)
     if not is_lead:
         from app.services.dm_sales_signal_service import forget_thread
@@ -269,18 +305,12 @@ def set_lead(db: Session, org_id: uuid.UUID, conv: InstagramConversation, is_lea
         # Friends and family: their messages stop counting toward DM themes and stall points.
         forget_thread(db, conv)
     if not is_lead and conv.client_id:
-        client = cards.get(conv.client_id)
         conv.client_id = None
         if client is not None:
-            reason = _card_history(db, org_id, client, conv)
             if reason:
                 change.card_kept_reason = reason
                 undo_link(db, client, conv)
             else:
-                # Other threads tagged onto the same card lose the link, not their history.
-                db.query(InstagramConversation).filter(
-                    InstagramConversation.org_id == org_id, InstagramConversation.client_id == client.id
-                ).update({InstagramConversation.client_id: None}, synchronize_session=False)
                 purge_client_dependencies(db, org_id, client.id)
                 db.query(Client).filter(Client.id == client.id, Client.org_id == org_id).delete(
                     synchronize_session=False
