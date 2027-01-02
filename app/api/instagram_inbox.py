@@ -374,6 +374,9 @@ def _parse_assignee(assignee: Optional[str], user: User) -> Optional[uuid.UUID]:
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     filter: str = Query("all"),
+    # Only leads, or only people who are not; combines with every other filter.
+    lead: Optional[bool] = Query(None),
+    from_ads: bool = Query(False),
     q: Optional[str] = Query(None, max_length=100),
     # Repeat to filter by several stages (any of them) and several tags (any of them); with
     # both, a thread must be in one of the stages and have one of the tags.
@@ -400,9 +403,11 @@ def list_threads(
     org_id = _org_id(current_user)
     query = _threads_query(db, org_id)
     if filter == "not_leads":
-        query = query.filter(InstagramConversation.is_lead.is_(False))
+        lead = False
+    if lead is not None:
+        query = query.filter(InstagramConversation.is_lead.is_(lead))
     elif filter != "all":
-        # Unread, needs-reply and ads views are for leads only.
+        # Unread, needs-reply and ads views are for leads unless asked otherwise.
         query = query.filter(InstagramConversation.is_lead.is_(True))
     if filter in ("awaiting_reply", "unread"):
         query = query.filter(InstagramDmEvent.direction == "inbound")
@@ -413,7 +418,7 @@ def list_threads(
                 InstagramConversation.read_at < InstagramConversation.last_inbound_at,
             )
         )
-    elif filter == "ads":
+    if filter == "ads" or from_ads:
         query = query.filter(InstagramConversation.source_type == "ad")
     if stages:
         states = {st for s in stages for st in pipeline.states_for_stage(s)}
@@ -594,6 +599,8 @@ class ReadRequest(BaseModel):
 
 class LeadRequest(BaseModel):
     is_lead: bool
+    # False when the person was not told that a card would be deleted: a 409 then, not a deletion.
+    allow_card_removal: bool = True
 
 
 class LeadResponse(BaseModel):
@@ -801,18 +808,44 @@ def set_thread_lead(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Lead toggle. Off (friends and family) removes the pipeline card and drops the thread
-    from stats and automatic KPIs; a card with payments, calls or a client is only unlinked."""
+    """Lead toggle. Off (friends and family) drops the thread from stats and automatic KPIs, and
+    removes the pipeline card if it is only this chat's lead; any other card is only unlinked."""
     org_id = _org_id(current_user)
     conv = _get_conv(db, org_id, thread_id)
     with _card_conflicts(db, org_id, thread_id):
-        change = pipeline.set_lead(db, org_id, conv, body.is_lead)
+        change = pipeline.set_lead(db, org_id, conv, body.is_lead, body.allow_card_removal)
     db.refresh(conv)
     return LeadResponse(
         thread=_thread_summary(db, org_id, conv),
         card_removed=change.card_removed,
         card_kept_reason=change.card_kept_reason,
     )
+
+
+class LeadOffPreview(BaseModel):
+    # None when the thread is on no card, or when turning Lead off removes the card.
+    card_kept_reason: Optional[str] = None
+    card_removed: bool = False
+
+
+@router.get("/threads/{thread_id}/lead-off", response_model=LeadOffPreview)
+def preview_lead_off(
+    thread_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """What turning Lead off would do to the thread's pipeline card, to ask before it happens."""
+    org_id = _org_id(current_user)
+    conv = _get_conv(db, org_id, thread_id)
+    client = (
+        db.query(Client).filter(Client.id == conv.client_id, Client.org_id == org_id).first()
+        if conv.client_id
+        else None
+    )
+    if client is None:
+        return LeadOffPreview()
+    reason = pipeline.card_kept_reason(db, org_id, client, conv)
+    return LeadOffPreview(card_kept_reason=reason, card_removed=reason is None)
 
 
 class LinkCandidate(BaseModel):
