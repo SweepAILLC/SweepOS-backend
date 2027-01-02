@@ -185,21 +185,39 @@ def test_disconnected_org_keeps_anonymous_dm_demand_without_quotes(db, tagger):
 
 @pg
 def test_dm_demand_does_not_expire_after_a_disconnect(db, tagger):
-    from app.models.dm_sales_signals import InstagramConversationSignal
+    """Themes that counted at the disconnect keep counting; ones already expired stay expired."""
+    from sqlalchemy import text
+
+    from app.api.instagram_dm_webhooks import record_disconnect
     from app.models.oauth_token import OAuthProvider, OAuthToken
-    from tests.test_dm_sales_signal_service import STALLED, _thread
 
     org = _org(db)
     now = datetime.now(timezone.utc)
     _theme(db, org, "Price feels too high from a DM", source="dm", days_ago=200)
+    _theme(db, org, "Expired before the disconnect", source="dm", days_ago=400)
     _theme(db, org, "Old call theme", days_ago=200)
-    conv = _thread(db, org, STALLED)
-    db.add(InstagramConversationSignal(org_id=org.id, conversation_id=conv.id, mined_at=now - timedelta(days=199)))
-    db.flush()
     assert D.demand_themes(db, org.id) == []  # connected: old themes age out as before
+    record_disconnect(db, org.id, "17841400000000001")
+    db.execute(
+        text("UPDATE audit_logs SET created_at = :at WHERE org_id = :org AND resource_type = 'instagram_dm_account'"),
+        {"at": (now - timedelta(days=190)).replace(tzinfo=None), "org": org.id},
+    )
     db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
     db.flush()
     assert [t.label for t in D.demand_themes(db, org.id)] == ["Price feels too high from a DM"]
+
+
+@pg
+def test_first_matrix_load_in_a_process_still_shows_demand(db, tagger, monkeypatch):
+    """The theme table check commits once per process; inside the demand savepoint that closed
+    it, so the first load after a restart lost all demand."""
+    from app.services import org_sales_theme_service as themes
+
+    org = _org(db)
+    _theme(db, org, "Do I need to be on camera", kind="question")
+    D.tag_themes(db, org.id, [_angle(db, org, "Price is a value problem")], can_llm=True)
+    monkeypatch.setattr(themes, "_TABLES_ENSURED", False)
+    assert [g["label"] for g in mm.list_matrix(db, org.id)["gaps"]] == ["Do I need to be on camera"]
 
 
 def _disconnected_dm_angle(db, org):

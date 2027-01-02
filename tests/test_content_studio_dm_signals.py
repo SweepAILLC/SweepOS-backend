@@ -166,6 +166,75 @@ def test_signals_carry_validated_dm_themes_while_connected(db, fakes):
     assert "sales_call_questions" in sig
 
 
+def _stall_point(db, org, label, *, reached):
+    from datetime import datetime, timezone
+
+    from app.models.dm_sales_signals import OrgDmStallPoint
+
+    now = datetime.now(timezone.utc)
+    p = OrgDmStallPoint(org_id=org.id, key=uuid.uuid4().hex[:24], label=label, description="one thread's words",
+                        reached_count=reached, stalled_count=reached, first_seen_at=now, last_seen_at=now)
+    db.add(p)
+    db.flush()
+    return p
+
+
+@pg
+def test_dashboard_hides_quotes_and_descriptions_while_disconnected(db, fakes):
+    """The Sales Dashboard DMs tab: quotes and descriptions while connected, labels and counts
+    after a disconnect, and the quotes again after a reconnect (they are hidden, not deleted)."""
+    from types import SimpleNamespace
+
+    from app.api.auth import get_my_org_sales_content_themes
+    from app.api.instagram_dm import get_dm_stall_points
+    from app.models.oauth_token import OAuthProvider, OAuthToken
+
+    org = _org(db)
+    user = SimpleNamespace(org_id=org.id, selected_org_id=org.id)
+    _mine_validated_dm_theme(db, org, fakes)
+    pattern, thin = _stall_point(db, org, "after the price", reached=4), _stall_point(db, org, "one chat", reached=1)
+
+    def load():
+        themes = get_my_org_sales_content_themes(detail=True, kind=None, source="dm", current_user=user, db=db)["themes"]
+        points = get_dm_stall_points(limit=20, db=db, current_user=user)["stall_points"]
+        return themes, {p["key"]: p for p in points}
+
+    (theme,), points = load()
+    assert theme["sample_quotes"] and points[pattern.key]["description"] and thin.key in points
+
+    token = db.query(OAuthToken).filter(
+        OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
+    saved = {c.name: getattr(token.one(), c.key) for c in OAuthToken.__table__.columns}
+    token.delete()
+    db.flush()
+    (after,), points = load()
+    assert after["label"] == theme["label"] and after["distinct_client_count"] == 3 and after["sample_quotes"] == []
+    assert points[pattern.key]["description"] is None and thin.key not in points
+
+    db.expunge_all()
+    db.add(OAuthToken(**saved))
+    db.flush()
+    (back,), _ = load()
+    assert back["sample_quotes"] == theme["sample_quotes"]
+
+
+@pg
+def test_a_learning_that_stopped_being_a_pattern_is_not_saved(db, fakes):
+    from app.models.org_sales_content_theme import OrgSalesContentTheme
+    from app.services.dm_sales_signal_service import dm_learnings_still_current
+
+    org = _org(db)
+    _mine_validated_dm_theme(db, org, fakes)
+    theme = db.query(OrgSalesContentTheme).filter_by(org_id=org.id, source="dm").first()
+    point = _stall_point(db, org, "after the price", reached=3)
+    args = (db, org.id, [theme.theme_key], [point.key])
+    assert dm_learnings_still_current(*args, as_patterns=True)
+    theme.distinct_client_count = 2  # a thread was marked not a lead during the model call
+    db.flush()
+    assert not dm_learnings_still_current(*args, as_patterns=True)
+    assert dm_learnings_still_current(*args)  # an adopted angle only needs it to exist
+
+
 @pg
 def test_disconnected_org_sends_only_anonymous_dm_learnings_to_content_studio(db, fakes):
     from app.models.oauth_token import OAuthProvider, OAuthToken
@@ -174,12 +243,14 @@ def test_disconnected_org_sends_only_anonymous_dm_learnings_to_content_studio(db
 
     org = _org(db)
     _mine_validated_dm_theme(db, org, fakes)
+    _stall_point(db, org, "after the price", reached=4)
     db.query(OAuthToken).filter(OAuthToken.org_id == org.id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM).delete()
     db.flush()
     sig = collect_fathom_sales_signals(db, org.id)
     (theme,) = sig["dm_themes"]
     assert theme["label"] and theme["threads"] == 3 and theme["sample_quotes"] == []
-    assert all(p["description"] == "" for p in sig["dm_stall_points"])
+    assert ("after the price", "") in [(p["label"], p["description"]) for p in sig["dm_stall_points"]]
+    assert not any(p["description"] for p in sig["dm_stall_points"])
     assert sig["dm_account"] is None
     assert quote_threads(db, org.id, ["anything"]) == {}
 

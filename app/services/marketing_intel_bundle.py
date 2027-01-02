@@ -320,13 +320,15 @@ def list_org_sales_themes_for_mcp(
 
     kind_filter = None if kind in (None, "all") else kind
     source = source if source in THEME_SOURCES else "calls"
+    frozen = False
     if source == "calls":
         themes = list_validated_themes_payload(db, org_id, kind=kind_filter)
     else:
         from app.services.dm_sales_signal_service import still_connected
 
+        frozen = not still_connected(db, org_id)
         themes = list_validated_themes_payload(db, org_id, kind=kind_filter, sources=THEME_SOURCES[source])
-        if not still_connected(db, org_id):
+        if frozen:
             # Instagram disconnected: DM themes stay as anonymous labels and counts.
             themes = [{**t, "sample_quotes": []} if t.get("source") == "dm" else t for t in themes]
     if not themes and not validated_only and kind_filter is None and source == "calls":
@@ -340,6 +342,8 @@ def list_org_sales_themes_for_mcp(
         "source": source,
         "themes": themes[:lim],
         "count": min(len(themes), lim),
+        **({"note": "Instagram is disconnected: DM themes are anonymous patterns from before, no longer updated."}
+           if frozen else {}),
     }
 
 

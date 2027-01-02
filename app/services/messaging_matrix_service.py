@@ -834,7 +834,7 @@ def list_matrix(
     if not channel:
         # Angles with no content yet follow the scored ones: those with demand, and those a
         # person adopted from a gap, which stay listed even when their theme no longer counts
-        # (it aged out, or it came from DMs and Instagram was disconnected).
+        # (it aged out).
         adopted = {
             r[0]
             for r in db.query(MessagingAngleSource.angle_id).filter(
@@ -862,7 +862,8 @@ def list_matrix(
         "demand_note": (
             "Demand: how many DM threads and calls have raised this angle's questions and objections, "
             f"counted over each theme's whole history; only themes raised in the last "
-            f"{demand.DEMAND_WINDOW_DAYS} days count. Gap counts work the same way. Not part of the overall score."
+            f"{demand.DEMAND_WINDOW_DAYS} days count (for DMs, the last {demand.DEMAND_WINDOW_DAYS} days before "
+            "Instagram was disconnected, if it is). Gap counts work the same way. Not part of the overall score."
         ),
         "total_angles": len(rows),
         "tagged_items": int(counts.get(False, 0)),

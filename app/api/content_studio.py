@@ -250,6 +250,7 @@ def _regenerate_bundle_outside_session(
                     db2, org_id,
                     [t.get("theme_key") for t in (signals.get("dm_themes") or []) if isinstance(t, dict)],
                     [p.get("key") for p in (signals.get("dm_stall_points") or []) if isinstance(p, dict)],
+                    as_patterns=True,
                 )
             if not keep:
                 # Instagram was disconnected or switched, or a quoted thread was forgotten,

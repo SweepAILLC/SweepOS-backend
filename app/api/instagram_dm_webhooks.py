@@ -385,8 +385,6 @@ def claim_unrecorded_threads(db: Session, org_id: uuid.UUID, ig_user_id: str, *,
 def _same_connection_since(db: Session, org_id: uuid.UUID):
     """When the org's current Instagram connection began: the later of the token's creation
     and the org's last recorded Instagram disconnect. None without a token."""
-    from sqlalchemy import text
-
     token_created = (
         db.query(OAuthToken.created_at)
         .filter(OAuthToken.org_id == org_id, OAuthToken.provider == OAuthProvider.INSTAGRAM_DM)
@@ -394,14 +392,21 @@ def _same_connection_since(db: Session, org_id: uuid.UUID):
     )
     if token_created is None:
         return None
-    last_disconnect = db.execute(
+    last_disconnect = last_disconnect_at(db, org_id)
+    return max(token_created, last_disconnect) if last_disconnect else token_created
+
+
+def last_disconnect_at(db: Session, org_id: uuid.UUID):
+    """When the org last disconnected Instagram DMs (record_disconnect), or None."""
+    from sqlalchemy import text
+
+    return db.execute(
         text(
             "SELECT max(created_at) FROM audit_logs WHERE org_id = :org "
             "AND event_type = CAST('oauth_disconnected' AS auditeventtype) AND resource_type = :rt"
         ),
         {"org": org_id, "rt": _DISCONNECT_RESOURCE},
     ).scalar()
-    return max(token_created, last_disconnect) if last_disconnect else token_created
 
 
 def _disconnected_org_ids(db: Session, ig_user_id: str) -> set:
