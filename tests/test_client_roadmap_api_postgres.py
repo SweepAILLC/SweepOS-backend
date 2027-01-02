@@ -80,6 +80,14 @@ def _months_ago(n: int) -> date:
     return rm.add_months(date.today().replace(day=1), -n)
 
 
+@pytest.fixture()
+def mid_month(monkeypatch):
+    """Today is the 15th, for tests that need past days in this month: on the 1st there are none."""
+    from app.services import client_roadmap_view as view
+
+    monkeypatch.setattr(view, "org_today", lambda db, org_id: START.replace(day=15))
+
+
 def _build(db, world, publish=True):
     org, user = world["a"]
     coach = _app(db, user)
@@ -243,7 +251,7 @@ def test_pacing_reads_kpi_cash(db, world, monkeypatch):
     assert v["header"]["current_monthly_revenue_cents"] == 9_000_000
 
 
-def test_actuals_do_not_double_count_per_host_rows(db, world):
+def test_actuals_do_not_double_count_per_host_rows(db, world, mid_month):
     """Calendar sync writes org totals to the org row and per-host counts to each
     closer's row; the roadmap must fold them, not sum them."""
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
@@ -264,7 +272,7 @@ def test_actuals_do_not_double_count_per_host_rows(db, world):
     assert v["pacing"]["actual_to_date_cents"] == 100_000
 
 
-def test_month_to_date_builds_week_by_week_and_resets_each_month(db, world):
+def test_month_to_date_builds_week_by_week_and_resets_each_month(db, world, mid_month):
     from app.models.org_kpi_daily_entry import OrgKpiDailyEntry
 
     org, user, coach, base = _build(db, world)
@@ -333,7 +341,7 @@ def test_client_card_dates_drive_the_roadmap(db, world):
     assert v["months"][-1]["end"] == org.program_end_date.isoformat()
 
 
-def test_changing_goal_rescales_only_current_and_future_months(db, world):
+def test_changing_goal_rescales_only_current_and_future_months(db, world, mid_month):
     org, user = world["a"]
     coach = _app(db, user)
     base = f"/admin/organizations/{org.id}/roadmap"
