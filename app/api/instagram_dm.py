@@ -699,9 +699,10 @@ def get_dm_stall_points(
     from app.services.dm_stall_points import list_points_payload
 
     org_id = _org_id(current_user)
-    points = list_points_payload(db, org_id, limit=limit)
-    if not still_connected(db, org_id):
-        points = [{**p, "description": None} for p in points if p["enough_data"]]
+    connected = still_connected(db, org_id)
+    points = list_points_payload(db, org_id, limit=limit, patterns_only=not connected)
+    if not connected:
+        points = [{**p, "description": None} for p in points]
     return {"stall_points": points}
 
 

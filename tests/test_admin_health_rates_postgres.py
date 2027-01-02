@@ -103,3 +103,25 @@ def test_health_rates_match_the_shared_engine(db):
     (month,) = admin._platform_sales_call_rates(db, [(month_start, now)], now)
     assert periods[-1]["show_up_rate_pct"] == month["show_up_rate_pct"]
     assert periods[-1]["close_rate_pct"] == month["close_rate_pct"]
+
+
+def test_only_posted_treasury_credits_count_as_cash(db):
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import text
+
+    from app.api import admin
+
+    org, _ = _org_with_calls(db, [])
+    now = datetime.utcnow()
+    for status, cents in (("posted", 12500), ("open", 900), ("posted", -400)):
+        db.execute(
+            text("INSERT INTO stripe_treasury_transactions (id, org_id, stripe_transaction_id, amount, currency, "
+                 "status, created, posted_at, created_at, updated_at) VALUES (:id, :org, :tx, :amt, 'usd', "
+                 f"'{status}', :at, :at, :at, :at)"),
+            {"id": uuid.uuid4(), "org": org.id, "tx": uuid.uuid4().hex, "amt": cents, "at": now - timedelta(days=2)},
+        )
+    start = now - timedelta(days=30)
+    assert admin._org_cash_usd_window(db, org.id, start, start, now, True, now) == 125.0
+    assert admin._org_cash_total_since_onboarding(db, org.id, start, True, now) == 125.0
+    assert admin._org_cash_all_time(db, org.id, True, now) == 125.0

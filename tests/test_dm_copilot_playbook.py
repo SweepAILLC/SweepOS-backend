@@ -5,6 +5,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from app.services import dm_copilot_playbook as P
 from tests.test_instagram_dm_ingest import IG, _encryption_key, _msg, _org, db, pg  # noqa: F401  (fixtures)
 
@@ -419,3 +421,44 @@ def test_filler_values_from_the_model_are_stored_empty():
     )
     assert pb["offer"] == {"name": "", "one_liner": "", "call_name": "strategy call"}
     assert pb["voice"]["description"] == ""
+
+
+@pg
+@pytest.mark.parametrize("disconnected_first", [False, True])
+def test_meta_deletion_clears_the_built_playbook_and_keeps_the_coachs_edits(db, monkeypatch, disconnected_first):
+    from app.api.instagram_dm_webhooks import delete_account_data, disconnect_account
+    from app.services import llm_client
+
+    monkeypatch.setattr(llm_client, "llm_available", lambda: False)
+    org = _org(db)
+    _seed(db, org)
+    row, _ = P.build_playbook(db, org.id)
+    assert row.playbook["voice"]["examples"]  # the org's own sent DMs
+    row.overrides = {"offer": {"name": "Lean"}}
+    db.flush()
+    if disconnected_first:
+        disconnect_account(db, IG)
+    delete_account_data(db, IG)
+    db.expire_all()
+    row = P.get_row(db, org.id)
+    assert row.playbook == {} and row.built_at is None and row.inputs_hash is None
+    eff = P.effective_playbook(row)
+    assert eff["voice"]["examples"] == [] and eff["offer"]["name"] == "Lean"
+
+
+@pg
+def test_a_build_that_outlives_the_connection_is_not_stored(db, monkeypatch):
+    from app.api.instagram_dm_webhooks import delete_account_data
+    from app.services import llm_client
+
+    org = _org(db)
+    _seed(db, org)
+
+    def deleted_meanwhile(*a, **kw):
+        delete_account_data(db, IG)
+        return {"confidence": 0.9}
+
+    monkeypatch.setattr(llm_client, "llm_available", lambda: True)
+    monkeypatch.setattr(llm_client, "chat_json", deleted_meanwhile)
+    assert P.build_playbook(db, org.id) == (None, False)
+    assert P.get_row(db, org.id) is None

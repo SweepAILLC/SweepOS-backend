@@ -306,12 +306,12 @@ def test_mcp_serves_only_anonymous_stall_points_after_instagram_is_disconnected(
     with patch.object(mcp_server, "_dm_data_allowed", return_value=False), \
             patch("app.services.dm_stall_points.list_points_payload", return_value=[
                 {"key": "a", "label": "After the price", "description": "one thread's words", "enough_data": True},
-                {"key": "b", "label": "After one chat", "description": "x", "enough_data": False},
-            ]):
+            ]) as listed:
         out = mcp_server._run_tool("get_dm_stall_points", {}, org_id, db)
         assert json.loads(out["content"][0]["text"])["stall_points"] == [
             {"key": "a", "label": "After the price", "description": None, "enough_data": True}
         ]
+        assert listed.call_args.kwargs["patterns_only"] is True
     with patch.object(mcp_server, "_dm_data_allowed", return_value=True), \
             patch.object(mcp_server, "list_org_sales_themes_for_mcp", return_value={}) as lst:
         mcp_server._run_tool("list_org_sales_themes", {"source": "dm"}, org_id, db)

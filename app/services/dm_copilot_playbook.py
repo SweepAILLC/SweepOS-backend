@@ -599,9 +599,21 @@ def get_row(db: Session, org_id: uuid.UUID) -> Optional[DmCopilotPlaybook]:
     return db.query(DmCopilotPlaybook).filter(DmCopilotPlaybook.org_id == org_id).first()
 
 
+def forget_built_playbook(db: Session, org_id: uuid.UUID) -> None:
+    """Meta data deletion: drop the built playbook, which quotes the org's sent DMs. The coach's
+    own edits stay, and the next build starts from the SOP and calls. Caller commits."""
+    db.query(DmCopilotPlaybook).filter(DmCopilotPlaybook.org_id == org_id).update(
+        {DmCopilotPlaybook.playbook: {}, DmCopilotPlaybook.inputs_hash: None, DmCopilotPlaybook.built_at: None},
+        synchronize_session=False,
+    )
+
+
 def build_playbook(db: Session, org_id: uuid.UUID, *, force: bool = False) -> Tuple[Optional[DmCopilotPlaybook], bool]:
     """Rebuild the org's playbook when its inputs changed (or a coach asked). Returns
     (row, rebuilt). Coach overrides are never touched."""
+    from app.services.dm_sales_signal_service import connected_account, dm_output_still_allowed
+
+    account = connected_account(db, org_id)
     row = get_row(db, org_id)
     if row is not None and force and not needs_rebuild(row, "", force=True):
         return row, False
@@ -610,6 +622,8 @@ def build_playbook(db: Session, org_id: uuid.UUID, *, force: bool = False) -> Tu
     if not needs_rebuild(row, new_hash, force=force):
         return row, False
     playbook = distil(org_id, inputs)
+    if inputs.get("samples") and not dm_output_still_allowed(db, org_id, account):
+        return row, False  # disconnected or deleted during the model call: do not store its DMs
     if row is None:
         row = DmCopilotPlaybook(org_id=org_id, overrides={})
         db.add(row)

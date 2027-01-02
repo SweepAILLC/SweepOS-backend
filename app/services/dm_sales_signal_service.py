@@ -866,7 +866,8 @@ def purge_org(db: Session, org_id: uuid.UUID) -> None:
 def forget_dm_derived_output(db: Session, org_id: uuid.UUID) -> Dict[str, int]:
     """Drop stored output that was written from DM text, so no DM wording is served (app or
     MCP) once Instagram is disconnected, the account changes, or Meta asks for deletion: the
-    Content Studio bundle built with DM signals (it regenerates from calls on the next visit)
+    Content Studio bundle built with DM signals (it regenerates on the next visit, from calls and,
+    unless they were deleted too, anonymous DM labels and counts)
     and Matrix Recreate drafts written from DM themes. Caller commits."""
     from app.models.content_studio_generation import ContentStudioGeneration
     from app.models.messaging_angle import MessagingAngle

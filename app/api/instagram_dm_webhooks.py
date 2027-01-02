@@ -454,6 +454,7 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         # Organic posts and insights came from this account through the same connection.
         purge_instagram_cache(db, org_id)
     from app.services.dm_sales_signal_service import connected_account
+    from app.services.dm_copilot_playbook import forget_built_playbook
     from app.services.dm_sales_signal_service import purge_org as purge_dm_signals
 
     for org_id in org_ids:
@@ -467,6 +468,7 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
             from app.services.dm_sales_signal_service import forget_dm_derived_output
 
             forget_dm_derived_output(db, org_id)
+            forget_built_playbook(db, org_id)
             continue
         # Lock the threads first, the order a mining store takes locks in (thread, then its
         # signals and themes), so the two wait for each other instead of deadlocking.
@@ -480,6 +482,7 @@ def delete_account_data(db: Session, ig_user_id: str) -> int:
         # Again after the threads are gone: a mining store that held a thread's row lock has
         # committed by now, and any theme row it added is visible to this delete.
         purge_dm_signals(db, org_id)
+        forget_built_playbook(db, org_id)
         db.query(InboundWebhookEvent).filter(
             InboundWebhookEvent.org_id == org_id, InboundWebhookEvent.provider == PROVIDER
         ).delete(synchronize_session=False)

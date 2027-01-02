@@ -374,12 +374,16 @@ def build_org(db: Session, org_id: uuid.UUID, *, now: Optional[datetime] = None,
     return n
 
 
-def list_points_payload(db: Session, org_id: uuid.UUID, *, limit: int = 20) -> List[Dict[str, Any]]:
-    """The org's stall points for the API and MCP, most threads still silent first."""
+def list_points_payload(
+    db: Session, org_id: uuid.UUID, *, limit: int = 20, patterns_only: bool = False
+) -> List[Dict[str, Any]]:
+    """The org's stall points for the API and MCP, most threads still silent first.
+    `patterns_only` leaves out those with too few threads to be a pattern (before the limit)."""
+    least = MIN_THREADS_FOR_PATTERN if patterns_only else 1
     lim = max(1, min(int(limit or 20), 50))
     rows = (
         db.query(OrgDmStallPoint)
-        .filter(OrgDmStallPoint.org_id == org_id, OrgDmStallPoint.reached_count > 0)
+        .filter(OrgDmStallPoint.org_id == org_id, OrgDmStallPoint.reached_count >= least)
         .order_by(OrgDmStallPoint.stalled_count.desc(), OrgDmStallPoint.reached_count.desc(), OrgDmStallPoint.label)
         .limit(lim)
         .all()

@@ -167,7 +167,7 @@ def _dm_stall_points_payload(db: Session, org_id: uuid.UUID, *, descriptions: bo
 
     try:
         with db.begin_nested():  # a failure rolls back this savepoint, not the caller's work
-            points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2)
+            points = list_points_payload(db, org_id, limit=DM_STALL_POINTS_MAX * 2, patterns_only=True)
     except Exception as e:
         from sqlalchemy.exc import ProgrammingError
 

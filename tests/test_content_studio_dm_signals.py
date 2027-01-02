@@ -210,6 +210,10 @@ def test_dashboard_hides_quotes_and_descriptions_while_disconnected(db, fakes):
     (after,), points = load()
     assert after["label"] == theme["label"] and after["distinct_client_count"] == 3 and after["sample_quotes"] == []
     assert points[pattern.key]["description"] is None and thin.key not in points
+    pattern.stalled_count = 0  # all came back: sorts below the thin point, which must not use up the limit
+    db.flush()
+    [only] = get_dm_stall_points(limit=1, db=db, current_user=user)["stall_points"]
+    assert only["key"] == pattern.key
 
     db.expunge_all()
     db.add(OAuthToken(**saved))

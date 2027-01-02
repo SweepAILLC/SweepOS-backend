@@ -1565,8 +1565,9 @@ def _run_tool(
     if name == "get_dm_stall_points":
         from app.services.dm_stall_points import list_points_payload
 
-        points = list_points_payload(db, org_id, limit=int(args.get("limit") or 20))
-        if not _dm_data_allowed(db, org_id):
+        allowed = _dm_data_allowed(db, org_id)
+        points = list_points_payload(db, org_id, limit=int(args.get("limit") or 20), patterns_only=not allowed)
+        if not allowed:
             return _text_result({
                 "stall_points": [{**p, "description": None} for p in points if p.get("enough_data")],
                 "note": "Instagram is disconnected: anonymous patterns from before, no longer updated.",
